@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-import asq.policy as policy_module
-from asq.policy import (
+import asw.policy as policy_module
+from asw.policy import (
     assert_cross_vendor,
     build_isolated_env,
     build_shared_prefix,
@@ -22,7 +22,7 @@ from asq.policy import (
     resolve_harness,
     strip_vendor_labels,
 )
-from asq.schema import EnforcementGrade
+from asw.schema import EnforcementGrade
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -194,10 +194,10 @@ def test_isolated_env_assigns_separate_temporary_paths_and_ports(tmp_path):
     first = build_isolated_env("mission", "first", "token-1", 0, tmp_path)
     second = build_isolated_env("mission", "second", "token-2", 1, tmp_path)
     assert first == {
-        "ASQ_MISSION_ID": "mission", "ASQ_ROLE": "first", "ASQ_SPAWN_TOKEN": "token-1",
+        "ASW_MISSION_ID": "mission", "ASW_ROLE": "first", "ASW_SPAWN_TOKEN": "token-1",
         "TMPDIR": str(tmp_path / "first"), "PORT_OFFSET": "0",
     }
-    assert second["ASQ_SPAWN_TOKEN"] == "token-2"
+    assert second["ASW_SPAWN_TOKEN"] == "token-2"
     assert second["TMPDIR"] == str(tmp_path / "second")
     assert second["PORT_OFFSET"] == "100"
     assert Path(first["TMPDIR"]).is_dir() and Path(second["TMPDIR"]).is_dir()

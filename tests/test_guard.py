@@ -7,8 +7,8 @@ from xml.etree import ElementTree
 
 import pytest
 
-import asq.guard as guard
-from asq.guard import (
+import asw.guard as guard
+from asw.guard import (
     GUARD_ENFORCEMENT_NOTE,
     UNTRUSTED_CLOSE_TAG,
     UNTRUSTED_OPEN_TAG,
@@ -16,7 +16,7 @@ from asq.guard import (
     scan_untrusted_output,
     wrap_untrusted_output,
 )
-from asq.schema import ClaimRecord, ClaimVerdict, WorkerResult, WorkerStatus, worker_result_from_dict
+from asw.schema import ClaimRecord, ClaimVerdict, WorkerResult, WorkerStatus, worker_result_from_dict
 
 
 def test_wrap_neutralizes_boundary_and_system_tags():
@@ -157,7 +157,7 @@ def test_scan_bounds_runtime_on_repeated_command_prefixes(fragment):
     script = """
 import sys
 from time import perf_counter
-from asq.guard import scan_untrusted_output
+from asw.guard import scan_untrusted_output
 
 text = sys.argv[1] * 40_000
 start = perf_counter()

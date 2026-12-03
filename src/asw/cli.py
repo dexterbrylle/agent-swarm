@@ -1,4 +1,4 @@
-"""``asq`` control-plane CLI and the ``agent-swarm`` Herdr launcher (stdlib only)."""
+"""``asw`` control-plane CLI and the ``agent-swarm`` Herdr launcher (stdlib only)."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
-from asq.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
-from asq.policy import (
+from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
+from asw.policy import (
     assert_cross_vendor,
     build_shared_prefix,
     build_worker_policy,
@@ -23,7 +23,7 @@ from asq.policy import (
     load_config,
     resolve_harness,
 )
-from asq.schema import (
+from asw.schema import (
     ClaimVerdict,
     EventType,
     EvidenceMode,
@@ -32,7 +32,7 @@ from asq.schema import (
     MissionState,
     to_canonical_json,
 )
-from asq.spawn import (
+from asw.spawn import (
     BudgetExceededError,
     PremiseStopError,
     SpawnRecord,
@@ -45,7 +45,7 @@ from asq.spawn import (
     validate_budget,
     wait_worker,
 )
-from asq.store import (
+from asw.store import (
     DB_NAME,
     LedgerStore,
     active_workers,
@@ -58,7 +58,7 @@ from asq.store import (
     write_result_json,
     write_resume_md,
 )
-from asq.verify import (
+from asw.verify import (
     bundle_digest,
     evaluate_all_gates,
     git_head,
@@ -172,7 +172,7 @@ def _pin_bundle(tx: Any, mission_id: str, bundle: str) -> str:
         state = _state_in(tx, mission_id)
         if state.spawns_used or state.workers:
             raise ValueError(
-                "No pre-dispatch pin for the held-out bundle: run `asq plan --held-out-bundle` "
+                "No pre-dispatch pin for the held-out bundle: run `asw plan --held-out-bundle` "
                 "before any worker is spawned"
             )
         tx.append(mission_id, EventType.MISSION_PLAN, {BUNDLE_PIN: digest})
@@ -424,7 +424,7 @@ def render_dashboard(state: MissionState, now: str, replayed: set[str] | None = 
         for name, gate in sorted(gates.items())
     )
     lines = [
-        f"asq  {one_line(state.mission_id)}  [{one_line(state.status)}]  "
+        f"asw  {one_line(state.mission_id)}  [{one_line(state.status)}]  "
         f"{one_line(state.playbook)}  events={state.event_count}",
         f"objective: {one_line(state.objective)[:100]}",
         f"gates: {marks}  spawns: {state.spawns_used}/{state.budget.max_spawns}",
@@ -450,7 +450,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         raise ValueError("--interval must be positive")
     try:
         while True:
-            # The watch pane starts before `asq init`, so a missing ledger is not an error.
+            # The watch pane starts before `asw init`, so a missing ledger is not an error.
             try:
                 if not (Path(args.squad_dir) / DB_NAME).is_file():
                     raise ValueError("no ledger yet")
@@ -458,7 +458,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 events = store.events(_resolve_mission(store, args.mission_id))
                 frame = render_dashboard(mission_state(events), utc_now(), replayed_claims(events))
             except (ValueError, sqlite3.OperationalError) as exc:
-                frame = f"asq watch: waiting ({one_line(exc)})"
+                frame = f"asw watch: waiting ({one_line(exc)})"
             if args.once:
                 print(frame, flush=True)
                 return EXIT_OK
@@ -631,7 +631,7 @@ def cmd_reap(args: argparse.Namespace) -> int:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="asq", description="agent-swarm control plane")
+    parser = argparse.ArgumentParser(prog="asw", description="agent-swarm control plane")
     commands = parser.add_subparsers(dest="command", required=True)
 
     def add(name: str, handler: Any, mission: str | None = "required") -> argparse.ArgumentParser:
@@ -776,7 +776,7 @@ def build_launch_plan(
         f"PYTHONPATH={Path(__file__).resolve().parents[1]}",
         sys.executable,
         "-m",
-        "asq.cli",
+        "asw.cli",
         "watch",
         "--squad-dir",
         squad_path,

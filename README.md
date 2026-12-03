@@ -1,15 +1,28 @@
 ---
 title: agent-swarm
 eyebrow: MULTI-AGENT CONTROL PLANE
-lead: A Python standard-library control plane and Herdr workspace launcher for Claude Code, Codex, Antigravity, and Pi. It stores mission state in SQLite WAL and checks four finish gates before a mission closes.
+lead: A Python standard-library control plane (`asw`) and Herdr workspace launcher (`agent-swarm`) for Claude Code, Codex, Antigravity, and Pi. It stores mission state in SQLite WAL and checks four finish gates before a mission closes.
 metrics: Modules=7, Runtime Dependencies=0, Invariants=11, Tests=296
 ---
 
 # agent-swarm
 
-`agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs. Those CLIs are Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `asq` and `agent-swarm`. It uses only the Python standard library and SQLite, and it runs no background daemons.
+`agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs. Those CLIs are Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, and it runs no background daemons.
 
-## Install and run
+## What `asw` is
+
+`asw` is the command-line control plane for `agent-swarm`. It reads and writes a local SQLite WAL file at `.squad/ledger.db`. `asw` is not an LLM and it runs no background server. Every `asw` command performs one deterministic step and prints JSON.
+
+The two installed commands have different jobs:
+
+- Run `agent-swarm` when you want to start a new mission workspace in Herdr.
+- Run `asw` when you want to inspect a mission, watch live progress, or drive the control plane directly.
+
+## How to use this tool
+
+You can start a mission in two ways. Both ways use the same `asw` ledger and finish gates.
+
+### Option 1. Start a Herdr workspace from a terminal
 
 1. Install the development dependencies and run the test suite.
 
@@ -18,16 +31,22 @@ uv sync
 uv run pytest -q
 ```
 
-2. Install the `asq` and `agent-swarm` commands in editable mode.
+2. Install the `agent-swarm` and `asw` commands in editable mode.
 
 ```bash
 uv tool install --editable .
 ```
 
-3. Start a two-pane Herdr workspace with a lead pane and a live `asq watch` pane.
+3. Start a two-pane Herdr workspace with a lead pane and a live `asw watch` pane.
 
 ```bash
 agent-swarm "fix auth race in api"
+```
+
+To pick a different lead CLI, pass `--lead`.
+
+```bash
+agent-swarm --lead codex "fix auth race in api"
 ```
 
 If you want to inspect the launch commands without changing your terminal layout, run the dry-run command.
@@ -36,85 +55,140 @@ If you want to inspect the launch commands without changing your terminal layout
 agent-swarm --dry-run
 ```
 
-## Run a mission with `asq`
+### Option 2. Start from an existing chat
+
+Open Claude Code, Codex, Antigravity, or Pi and ask for a multi-agent investigation, implementation, arena, or adversarial review. Because `skills/squad` is symlinked into all four CLIs, your active chat becomes the lead. The lead selects one playbook and runs `asw` commands for you.
+
+## How `asw` is used
+
+In normal use, the lead agent runs `asw` commands while you monitor `asw watch`. You can also run `asw` commands directly in a terminal or a script.
 
 1. Create a local SQLite WAL ledger for the mission.
 
 ```bash
-asq init --mission-id m-auth --objective "Fix token race" --done "Held-out G3 passes"
+asw init --mission-id m-auth --objective "Fix token race" --done "Held-out G3 passes"
 ```
 
-2. If the mission uses held-out tests, lock the test bundle outside the worker worktrees and pin it before you spawn the first worker. `asq` rejects a bundle pin after a worker spawns.
+2. If the mission uses held-out tests, lock the test bundle outside the worker worktrees and pin it before you spawn the first worker. `asw` rejects a bundle pin after a worker spawns.
 
 ```bash
-asq plan --mission-id m-auth \
+asw plan --mission-id m-auth \
 	--pair anthropic:deepseek \
 	--pair openai:google \
 	--held-out-bundle /Volumes/Codex/worktrees/m-auth-heldout
 ```
 
-3. Spawn a worker. `asq spawn` writes a `WORKER_SPAWNING` event to the ledger before it starts the worker process.
+3. Spawn a worker. `asw spawn` writes a `WORKER_SPAWNING` event to the ledger before it starts the worker process.
 
 ```bash
-asq spawn --mission-id m-auth --role coder --domain codebase_write \
+asw spawn --mission-id m-auth --role coder --domain codebase_write \
 	--provider openai --model codex --work-dir /Volumes/Codex/worktrees/m-auth-coder \
 	--slice "Fix race in src/auth.py"
 ```
 
-4. Wait for the worker process with wall-clock and silence timeouts. If a timeout expires, `asq wait` kills the worker process group.
+4. Wait for the worker process with wall-clock and silence timeouts. If a timeout expires, `asw wait` kills the worker process group.
 
 ```bash
-asq wait --mission-id m-auth --role coder --wall-timeout 1800 --stall 300
+asw wait --mission-id m-auth --role coder --wall-timeout 1800 --stall 300
 ```
 
-5. Record the worker result file.
+5. Record the worker result file. `asw complete` validates the JSON schema and scans the text for prompt-injection anomalies.
 
 ```bash
-asq complete --mission-id m-auth --role coder --result-file .squad/m-auth/results/coder.json
+asw complete --mission-id m-auth --role coder --result-file .squad/m-auth/results/coder.json
 ```
 
-6. Replay the evidence command on both the base tree and the head tree.
+6. Replay the proof command on both the base tree and the head tree without calling an LLM.
 
 ```bash
-asq verify --mission-id m-auth --role coder --claim-id c1 \
+asw verify --mission-id m-auth --role coder --claim-id c1 \
 	--base-dir /path/to/base --head-dir /path/to/head --command "pytest -q tests/test_auth.py"
 ```
 
-7. View the live mission status in a terminal pane.
+7. View live mission progress in a terminal pane.
 
 ```bash
-asq watch --mission-id m-auth
+asw watch --mission-id m-auth
 ```
 
 8. Close the mission through gates G1 through G4.
 
 ```bash
-asq finish --mission-id m-auth \
+asw finish --mission-id m-auth \
 	--base-repo /path/to/base --head-repo /path/to/merged \
 	--held-out-bundle /Volumes/Codex/worktrees/m-auth-heldout \
 	--g3-cmd-json '["pytest", "-q"]'
 ```
 
+## How this is measured
+
+Measurement has two active layers today and one open gap.
+
+- **Control-plane correctness and safety.** The test suite in `tests/` runs 296 tests (`uv run pytest -q`, about 16 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, and a 360 KB regex backtracking payload.
+- **Per-mission operational metrics.** The ledger records `spawns_used`, `tokens_used`, `cost_usd`, worker elapsed time, retry counts per role, and gate results for G1 through G4. `asw watch` displays these numbers live, and `asw finish` writes them to `result.json`.
+- **What is not measured yet.** Live end-to-end LLM wall-clock speed and token-cost savings against a single-agent baseline have not been benchmarked yet. Any speedup estimates in `docs/agent-swarm-plan.md` are design targets, not measured production benchmarks.
+
+## Doctrine, principles, and skills
+
+`agent-swarm` separates short operator rules (`doctrine/`) from workflow routing (`skills/`). That keeps prompts small and consistent across all four agent CLIs.
+
+### Worker doctrine (`doctrine/worker.md`)
+
+`doctrine/worker.md` is a single-paragraph contract under 200 tokens. The lead places it on line 1 of every worker brief inside the byte-identical shared prefix. It sets six rules for every worker:
+
+1. Stay inside the assigned files and domain.
+2. Report `WorkerStatus` (`PASS`, `ISSUES`, or `BLOCKED`) separately from each `ClaimVerdict` (`VERIFIED`, `NOT_VERIFIED`, or `INCONCLUSIVE`).
+3. Include runnable evidence for every verified claim.
+4. Pin git revisions or absolute time windows so `asw verify` can replay the check.
+5. Never run irreversible actions.
+6. Write the JSON result to the assigned path and stop.
+
+### Engineering principles (`doctrine/principles.md`)
+
+`doctrine/principles.md` lists ten one-line operational triggers that guide leads and workers during a mission:
+
+- **Attack the Premise.** Stop after two failed fixes on the same gate and question the underlying assumption.
+- **Prove It Works.** Run a check that can disprove the claim and record the output.
+- **Fix Root Causes.** Trace a failure to the first broken assumption and fix it there.
+- **Boundary Discipline.** Keep each worker inside its assigned files, domain, and tool list.
+- **Separate Before Serializing.** Store execution status and claim verdict as separate fields.
+- **Guard the Context Window.** Keep at most 2,000 characters per worker and 6,000 characters per wave inline, and write overflow to disk.
+- **Subtract Before You Add.** Reuse or delete existing code before adding a new component.
+- **Sequence Verifiable Units.** Give each wave one testable outcome and order waves by dependency.
+- **Laziness Protocol.** Reuse existing evidence when it covers the same claim and inputs.
+- **Test Behavior Not Implementation.** Assert observable behavior through the real entry point.
+
+### Squad skill and playbooks (`skills/`)
+
+`skills/squad/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/squad`), Codex (`~/.codex/skills/squad`), Antigravity (`~/.gemini/config/skills/squad`), and Pi (`~/.pi/agent/skills/squad`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), pins any held-out bundle with `asw plan --held-out-bundle`, and picks one of four playbooks under `skills/playbooks/`:
+
+| Playbook | File | Workflow |
+| --- | --- | --- |
+| Investigate | `skills/playbooks/investigate.md` | A read-only cartographer maps domains into a Wave 0 checklist. Read-only workers test independent slices with disconfirming checks. `asw verify` replays evidence, and a cross-vendor challenger tests the strongest claim. |
+| Implement | `skills/playbooks/implement.md` | Pin the base and outside-worktree held-out bundle before spawning. Dispatch one coding wave with disjoint file ownership and isolated worktrees. Merge changes onto a clean base and run G3. |
+| Arena | `skills/playbooks/arena.md` | Assign the same task to multiple vendors in separate worktrees. Strip vendor labels and send the anonymized candidates to an independent judge with a private rubric. Assemble the winning base and grafts, then run G3. |
+| Interrogate | `skills/playbooks/interrogate.md` | Assign independent read-only adversaries whose provider family differs from the author. Require a runnable failing reproduction for every finding. Rerun each reproduction independently and drop unproven items. |
+
 ## Architecture
 
-The `asq` package contains seven Python modules under `src/asq/`. Each module owns one part of the control plane.
+The `asw` package contains seven Python modules under `src/asw/`. Each module owns one part of the control plane.
 
 ```text title="Diagram 1. Control plane and agent CLI layout"
 +----------------------------------------------------------------------------+
 | LEAD (Herdr main pane via `agent-swarm`, or a chat with the `squad` skill) |
-| Frames the done condition, picks a playbook, and runs `asq` commands.      |
+| Frames the done condition, picks a playbook, and runs `asw` commands.      |
 +-------------------------------------+--------------------------------------+
                                       |
                                       v
 +----------------------------------------------------------------------------+
-| `asq` CONTROL PLANE (src/asq/, 7 standard-library modules, 0 runtime deps) |
+| `asw` CONTROL PLANE (src/asw/, 7 standard-library modules, 0 runtime deps) |
 |  schema.py  Separates WorkerStatus from ClaimVerdict. Serializes JSON.     |
 |  store.py   Writes SQLite WAL events on local disk. Folds mission state.   |
 |  policy.py  Maps providers to CLIs. Builds shared prefixes and tool guards.|
 |  spawn.py   Commits SPAWNING before launch. Enforces budgets and timeouts. |
 |  verify.py  Replays evidence without an LLM. Runs clean-base G3 and G1-G4. |
 |  guard.py   Wraps untrusted worker text. Flags suspicious output patterns. |
-|  cli.py     Provides the `asq` CLI, `asq watch`, and `agent-swarm`.        |
+|  cli.py     Provides the `asw` CLI, `asw watch`, and `agent-swarm`.        |
 +-----------+-----------------+-----------------+-----------------+----------+
             |                 |                 |                 |
             v                 v                 v                 v
@@ -140,7 +214,7 @@ Each model family runs on its own agent CLI. That keeps vendor login, tool permi
 
 `.squad/` holds the local runtime files for active and completed missions. `.gitignore` excludes `.squad/` so mission artifacts stay out of git commits.
 
-- `.squad/ledger.db` stores the append-only SQLite WAL event log. `asq` rejects network filesystems before it creates this file.
+- `.squad/ledger.db` stores the append-only SQLite WAL event log. `asw` rejects network filesystems before it creates this file.
 - `.squad/briefs/` stores markdown task briefs for workers.
 - `.squad/results/` stores structured JSON reports that workers write when they finish.
 - `.squad/decisions.tsv` stores a tab-separated audit log of orchestration decisions.
@@ -149,16 +223,14 @@ Each model family runs on its own agent CLI. That keeps vendor login, tool permi
 
 ## Finish gates G1 through G4
 
-`asq finish` checks four gates before it marks a mission `FINISHED`. If any gate fails, `asq finish` exits with code 1 and leaves the mission `ACTIVE`.
+`asw finish` checks four gates before it marks a mission `FINISHED`. If any gate fails, `asw finish` exits with code 1 and leaves the mission `ACTIVE`.
 
 1. **G1 Liveness.** The ledger has zero `SPAWNING` or `RUNNING` worker rows, and zero mission process groups remain alive on the host.
 2. **G2 Coverage.** Every checklist item in the mission plan is resolved. An `INCONCLUSIVE` claim fails this gate.
-3. **G3 Integrity.** After G1 passes, `asq` copies the base tree into a clean directory, applies only the permitted `src/` changes from the head tree, overlays the pinned outside-worktree test bundle, and runs the test command. Any change to runner files such as `conftest.py`, `pyproject.toml`, `.pth` files, or symlinks fails this gate.
-4. **G4 Evidence.** Every `VERIFIED` claim has an `asq verify` event with either base-versus-head replay evidence or a SHA-256 artifact hash and a pinned time window.
+3. **G3 Integrity.** After G1 passes, `asw` copies the base tree into a clean directory, applies only the permitted `src/` changes from the head tree, overlays the pinned outside-worktree test bundle, and runs the test command. Any change to runner files such as `conftest.py`, `pyproject.toml`, `.pth` files, or symlinks fails this gate.
+4. **G4 Evidence.** Every `VERIFIED` claim has an `asw verify` event with either base-versus-head replay evidence or a SHA-256 artifact hash and a pinned time window.
 
 ## The 11 invariants
-
-The test suite in `tests/` verifies 11 invariants across 296 tests. Run `uv run pytest -q` to verify them locally.
 
 | ID | Invariant | Mechanism |
 | --- | --- | --- |
@@ -187,7 +259,7 @@ agent-swarm/
 ├── skills/
 │   ├── squad/SKILL.md   # Skill router for Claude, Codex, Antigravity, and Pi
 │   └── playbooks/       # investigate, implement, arena, and interrogate
-├── src/asq/             # Seven standard-library control-plane modules
+├── src/asw/             # Seven standard-library control-plane modules
 ├── tests/               # 296 tests covering invariants I1 through I11
 ├── docs/                # Architecture spec and Herdr guide
 ├── README.md            # Project documentation

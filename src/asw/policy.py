@@ -444,9 +444,9 @@ def build_isolated_env(
     for existing in directory.parent.iterdir():
         _reject_case_collision(role, existing.name)
     return {
-        "ASQ_MISSION_ID": mission_id,
-        "ASQ_ROLE": role,
-        "ASQ_SPAWN_TOKEN": spawn_token,
+        "ASW_MISSION_ID": mission_id,
+        "ASW_ROLE": role,
+        "ASW_SPAWN_TOKEN": spawn_token,
         "TMPDIR": str(directory),
         "PORT_OFFSET": str(slot_index * 100),
     }

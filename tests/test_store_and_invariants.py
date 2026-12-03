@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from asq import cli
-from asq.schema import EventType, LedgerEvent, to_canonical_json
-from asq.store import (
+from asw import cli
+from asw.schema import EventType, LedgerEvent, to_canonical_json
+from asw.store import (
     LedgerStore,
     assert_local_filesystem,
     claim_key,
@@ -57,8 +57,8 @@ def spawn_python(script: str, *args: str) -> subprocess.Popen:
 WRITER = """
 import sys, time
 from pathlib import Path
-from asq.schema import EventType
-from asq.store import LedgerStore
+from asw.schema import EventType
+from asw.store import LedgerStore
 squad, name, count, size = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 store = LedgerStore(squad)
 Path(squad, "ready-" + name).touch()
@@ -195,7 +195,7 @@ def test_i1_detector_uses_longest_mount_prefix(monkeypatch, tmp_path):
     root = Path(os.path.realpath(tmp_path))
     (root / "net").mkdir()
     (root / "network-not-a-child").mkdir()
-    monkeypatch.setattr("asq.store._mount_table", lambda: [("/", "apfs"), (str(root / "net"), "nfs")])
+    monkeypatch.setattr("asw.store._mount_table", lambda: [("/", "apfs"), (str(root / "net"), "nfs")])
     with pytest.raises(ValueError, match="Network filesystem"):
         assert_local_filesystem(root / "net" / "squad")
     assert_local_filesystem(root / "network-not-a-child")

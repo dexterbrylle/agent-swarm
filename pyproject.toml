@@ -9,14 +9,14 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-asq = "asq.cli:main"
-agent-swarm = "asq.cli:agent_swarm_main"
+asw = "asw.cli:main"
+agent-swarm = "asw.cli:agent_swarm_main"
 
 [dependency-groups]
 dev = ["pytest>=8.0"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/asq"]
+packages = ["src/asw"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

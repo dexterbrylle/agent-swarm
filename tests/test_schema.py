@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from asq.schema import (
+from asw.schema import (
     DECISIONS_TSV_HEADER,
     ClaimVerdict,
     DecisionRow,
@@ -159,6 +159,6 @@ def test_pyproject_has_zero_runtime_dependencies():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert project["dependencies"] == []
     assert project["scripts"] == {
-        "asq": "asq.cli:main",
-        "agent-swarm": "asq.cli:agent_swarm_main",
+        "asw": "asw.cli:main",
+        "agent-swarm": "asw.cli:agent_swarm_main",
     }

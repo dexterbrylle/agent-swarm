@@ -15,11 +15,11 @@ from pathlib import Path
 
 import pytest
 
-from asq import cli, spawn
-from asq.policy import build_worker_policy, compile_harness_guard, load_config
-from asq.schema import BudgetConfig, EventType, MissionState
-from asq.store import LedgerStore
-from asq.spawn import (
+from asw import cli, spawn
+from asw.policy import build_worker_policy, compile_harness_guard, load_config
+from asw.schema import BudgetConfig, EventType, MissionState
+from asw.store import LedgerStore
+from asw.spawn import (
     BudgetExceededError,
     PremiseStopError,
     SimulatedCrashBeforeExec,
@@ -152,12 +152,12 @@ def test_i2_spawning_is_committed_before_exec(mission, tmp_path, monkeypatch):
 def test_i2_spawn_files_environment_and_grade(mission, tmp_path):
     store, _ = mission
     script = "import os, json; print(json.dumps({k: os.environ.get(k) for k in " \
-             "['ASQ_MISSION_ID', 'ASQ_ROLE', 'ASQ_SPAWN_TOKEN', 'PORT_OFFSET', 'TMPDIR', 'PATH']}))"
+             "['ASW_MISSION_ID', 'ASW_ROLE', 'ASW_SPAWN_TOKEN', 'PORT_OFFSET', 'TMPDIR', 'PATH']}))"
     record = start(store, tmp_path, script=script, slot_index=3)
     assert wait_worker(record).exit_code == 0
     env = json.loads(record.log_path.read_text())
-    assert env["ASQ_MISSION_ID"] == "m1" and env["ASQ_ROLE"] == "scout"
-    assert env["ASQ_SPAWN_TOKEN"] == record.spawn_token and env["PORT_OFFSET"] == "300"
+    assert env["ASW_MISSION_ID"] == "m1" and env["ASW_ROLE"] == "scout"
+    assert env["ASW_SPAWN_TOKEN"] == record.spawn_token and env["PORT_OFFSET"] == "300"
     assert env["PATH"] and Path(env["TMPDIR"]).is_dir()
     mission_dir = (store.squad_dir / "m1").resolve()
     assert record.prompt_path == mission_dir / "briefs" / "scout.md"
@@ -503,16 +503,16 @@ def test_cli_wait_from_another_process_kills_and_records(mission, tmp_path, caps
     store, flags = mission
     env = {**os.environ, "PYTHONPATH": str(REPO / "src")}
 
-    def asq(*argv):
-        done = subprocess.run([sys.executable, "-m", "asq.cli", *argv], env=env, capture_output=True,
+    def asw(*argv):
+        done = subprocess.run([sys.executable, "-m", "asw.cli", *argv], env=env, capture_output=True,
                               text=True, timeout=60)
         return done.returncode, json.loads(done.stdout)
 
-    code, out = asq(*spawn_args(flags, tmp_path, SILENT))
+    code, out = asw(*spawn_args(flags, tmp_path, SILENT))
     assert code == 0, out
     pgid = out["spawn"]["pgid"]
     try:
-        code, out = asq("wait", *flags, "--role", "scout", flag, "0.4")
+        code, out = asw("wait", *flags, "--role", "scout", flag, "0.4")
         assert code == 1 and out["state"] == "FAILED" and out["outcome"]["exit_code"] is None
         assert gone(pgid)
         assert state_of(store).workers["scout"]["fail_reasons"] == [reason]

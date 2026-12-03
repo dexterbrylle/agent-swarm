@@ -21,9 +21,9 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
-from asq.schema import ClaimVerdict, EventType, EvidenceMode, EvidenceRecord, LedgerEvent, MissionState
-from asq.spawn import check_g1_liveness, is_group_alive
-from asq.store import claim_key, inconclusive_claims, unfilled_checklist
+from asw.schema import ClaimVerdict, EventType, EvidenceMode, EvidenceRecord, LedgerEvent, MissionState
+from asw.spawn import check_g1_liveness, is_group_alive
+from asw.store import claim_key, inconclusive_claims, unfilled_checklist
 
 TAIL_CHARS = 4000
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
@@ -401,7 +401,7 @@ def run_clean_base_g3(
     except (OSError, subprocess.SubprocessError) as exc:
         return refused(f"cannot list repository files: {exc}", manifest_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="asq-g3-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="asw-g3-") as scratch:
         clean = Path(scratch)
         for name, (kind, fingerprint) in sorted(base_files.items()):
             target = _clear_for(clean, name)

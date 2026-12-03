@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from asq.schema import (
+from asw.schema import (
     DECISIONS_TSV_HEADER,
     BudgetConfig,
     ClaimRecord,
@@ -221,7 +221,7 @@ class LedgerStore:
         self.clock = clock or utc_now
         assert_local_filesystem(self.db_path, fs_detector)
         if not self.db_path.is_file():
-            raise FileNotFoundError(f"No ledger at {self.db_path}; run `asq init` first")
+            raise FileNotFoundError(f"No ledger at {self.db_path}; run `asw init` first")
 
     @classmethod
     def init(
@@ -458,7 +458,7 @@ def _next_step(state: MissionState) -> str:
         return "Resolve INCONCLUSIVE claims: " + ", ".join(one_line(c) for c in open_claims)
     if unfilled_checklist(state):
         return "Fill the required checklist rows."
-    return "Run `asq finish`."
+    return "Run `asw finish`."
 
 
 def render_resume_md(state: MissionState) -> str:

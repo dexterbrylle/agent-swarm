@@ -16,11 +16,11 @@ from pathlib import Path
 
 import pytest
 
-from asq import cli, verify
-from asq.schema import ClaimRecord, ClaimVerdict, EventType, EvidenceMode, EvidenceRecord, MissionState
-from asq.spawn import mission_state
-from asq.store import LedgerStore, claim_key
-from asq.verify import (
+from asw import cli, verify
+from asw.schema import ClaimRecord, ClaimVerdict, EventType, EvidenceMode, EvidenceRecord, MissionState
+from asw.spawn import mission_state
+from asw.store import LedgerStore, claim_key
+from asw.verify import (
     evaluate_all_gates,
     evaluate_g4_evidence,
     lock_held_out_bundle,
@@ -425,7 +425,7 @@ def status_of(store):
     return mission_state(store.events("m1")).status
 
 
-def test_g4_claim_without_evidence_blocks_until_asq_verify(mission, contrast, tmp_path, capsys):
+def test_g4_claim_without_evidence_blocks_until_asw_verify(mission, contrast, tmp_path, capsys):
     store, flags = mission
     complete(capsys, tmp_path, flags, claim())
     code, out = run_json(capsys, "finish", *flags)
