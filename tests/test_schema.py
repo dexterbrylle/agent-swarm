@@ -137,9 +137,9 @@ def test_worker_doctrine_fits_prompt_budget():
     assert len(re.findall(r"\w+|[^\w\s]", doctrine)) < 200
 
 
-def test_agentsquad_uses_native_harnesses_and_herdr_defaults():
+def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
     tomllib = pytest.importorskip("tomllib")
-    config = tomllib.loads((ROOT / "agentsquad.toml").read_text(encoding="utf-8"))
+    config = tomllib.loads((ROOT / "agentswarm.toml").read_text(encoding="utf-8"))
     assert config["runtime"]["herdr_session"] == "agent-swarm"
     assert config["runtime"]["worktree_root"] == "/Volumes/Codex/worktrees"
     assert config["harnesses"] == {

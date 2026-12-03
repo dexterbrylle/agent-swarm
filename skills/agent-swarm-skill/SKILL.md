@@ -1,9 +1,9 @@
 ---
-name: squad
+name: agent-swarm-skill
 description: Coordinate an agent-swarm mission across model vendors when investigating independent domains, implementing isolated code slices, comparing competing implementations, or running adversarial review.
 ---
 
-# Squad
+# Agent Swarm Skill
 
 Act as lead. Frame a falsifiable done predicate and a checklist of claims or acceptance checks. Choose one playbook relative to this skill directory.
 

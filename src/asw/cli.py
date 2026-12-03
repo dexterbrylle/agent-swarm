@@ -470,10 +470,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _config(path: str | None) -> dict[str, Any]:
-    """``--config``, else agentsquad.toml in the cwd, else the one in the repo root."""
+    """``--config``, else agentswarm.toml in the cwd, else the one in the repo root."""
     if path:
         return load_config(Path(path))
-    local = Path("agentsquad.toml")
+    local = Path("agentswarm.toml")
     return load_config(local if local.is_file() else Path(__file__).resolve().parents[2] / local)
 
 
@@ -733,13 +733,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _runtime_config(cwd: Path) -> dict[str, str]:
-    """``[runtime]`` from agentsquad.toml in ``cwd`` or the repo root, over defaults."""
+    """``[runtime]`` from agentswarm.toml in ``cwd`` or the repo root, over defaults."""
     config = {"herdr_session": DEFAULT_SESSION, "default_lead": "claude"}
     try:
         import tomllib  # Python 3.11+
     except ImportError:
         return config
-    for path in (cwd / "agentsquad.toml", Path(__file__).resolve().parents[2] / "agentsquad.toml"):
+    for path in (cwd / "agentswarm.toml", Path(__file__).resolve().parents[2] / "agentswarm.toml"):
         if path.is_file():
             runtime = tomllib.loads(path.read_text(encoding="utf-8")).get("runtime", {})
             config.update({key: runtime[key] for key in config if key in runtime})
@@ -762,7 +762,7 @@ def build_launch_plan(
     env: Mapping[str, str],
     cwd: Path,
 ) -> dict[str, Any]:
-    """Describe the launch without touching anything but agentsquad.toml."""
+    """Describe the launch without touching anything but agentswarm.toml."""
     config = _runtime_config(cwd)
     lead = lead or config["default_lead"]
     if lead not in LEADS:
@@ -781,7 +781,7 @@ def build_launch_plan(
         "--squad-dir",
         squad_path,
     ]
-    first_message = "Use the squad skill to lead an agent-swarm mission."
+    first_message = "Use the agent-swarm-skill skill to lead an agent-swarm mission."
     if prompt:
         first_message += f" Objective: {prompt}"
     lead_argv = [lead, "-i", first_message] if lead == "agy" else [lead, first_message]

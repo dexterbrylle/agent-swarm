@@ -37,7 +37,7 @@ from asw.spawn import (
 )
 
 REPO = Path(__file__).resolve().parents[1]
-CONFIG = load_config(REPO / "agentsquad.toml")
+CONFIG = load_config(REPO / "agentswarm.toml")
 SLEEP = "import time; time.sleep(30)"
 # Each starts a grandchild in the same group, to show that no orphan survives.
 CHILD = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
@@ -442,12 +442,12 @@ def test_headless_commands(tmp_path, provider, model, head, guard_flag):
 
 def spawn_args(flags, tmp_path, script, role="scout"):
     return ["spawn", *flags, "--role", role, "--slice", "look around", "--work-dir", str(tmp_path),
-            "--config", str(REPO / "agentsquad.toml"), "--command-json", json.dumps(python(script))]
+            "--config", str(REPO / "agentswarm.toml"), "--command-json", json.dumps(python(script))]
 
 
 def test_cli_plan_records_pairs_budget_and_checklist(mission, capsys):
     store, flags = mission
-    config = ["--config", str(REPO / "agentsquad.toml")]
+    config = ["--config", str(REPO / "agentswarm.toml")]
     code, _ = run_json(capsys, "plan", *flags, *config, "--pair", "anthropic:deepseek",
                        "--max-spawns", "3", "--checklist", "repro", "--wave", "1")
     state = state_of(store)
@@ -466,7 +466,7 @@ def test_cli_plan_records_pairs_budget_and_checklist(mission, capsys):
 )
 def test_cli_plan_rejects_invalid_input(mission, capsys, extra):
     store, flags = mission
-    code, out = run_json(capsys, "plan", *flags, "--config", str(REPO / "agentsquad.toml"), *extra)
+    code, out = run_json(capsys, "plan", *flags, "--config", str(REPO / "agentswarm.toml"), *extra)
     assert code == 2 and not out["ok"] and len(store.events("m1")) == 1
 
 

@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_config_fallback_matches_standard_parser(monkeypatch):
-    path = ROOT / "agentsquad.toml"
+    path = ROOT / "agentswarm.toml"
     expected = load_config(path)
     monkeypatch.setattr(policy_module, "tomllib", None)
     assert load_config(path) == expected

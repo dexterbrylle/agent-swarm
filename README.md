@@ -57,7 +57,13 @@ agent-swarm --dry-run
 
 ### Option 2. Start from an existing chat
 
-Open Claude Code, Codex, Antigravity, or Pi and ask for a multi-agent investigation, implementation, arena, or adversarial review. Because `skills/squad` is symlinked into all four CLIs, your active chat becomes the lead. The lead selects one playbook and runs `asw` commands for you.
+Open Claude Code, Codex, Antigravity, or Pi and ask for a multi-agent investigation, implementation, arena, or adversarial review. Because `skills/agent-swarm-skill` is symlinked into all four CLIs, your active chat becomes the lead. The lead selects one playbook and runs `asw` commands for you.
+
+### Use in other projects
+
+From the `agent-swarm` checkout, run `uv tool install --editable .` once to install `agent-swarm` and `asw` globally. Symlink `skills/agent-swarm-skill` into each agent CLI's skill directory using the paths listed below.
+
+Start the mission from your project directory. If your project has no `agentswarm.toml`, the commands use the default `agentswarm.toml` from the checkout. Worker briefs use the checkout's `doctrine/worker.md`. The commands store mission state in `<project>/.squad/`.
 
 ## How `asw` is used
 
@@ -158,9 +164,9 @@ Measurement has two active layers today and one open gap.
 - **Laziness Protocol.** Reuse existing evidence when it covers the same claim and inputs.
 - **Test Behavior Not Implementation.** Assert observable behavior through the real entry point.
 
-### Squad skill and playbooks (`skills/`)
+### `agent-swarm-skill` and playbooks (`skills/`)
 
-`skills/squad/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/squad`), Codex (`~/.codex/skills/squad`), Antigravity (`~/.gemini/config/skills/squad`), and Pi (`~/.pi/agent/skills/squad`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), pins any held-out bundle with `asw plan --held-out-bundle`, and picks one of four playbooks under `skills/playbooks/`:
+`skills/agent-swarm-skill/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/agent-swarm-skill`), Codex (`~/.codex/skills/agent-swarm-skill`), Antigravity (`~/.gemini/config/skills/agent-swarm-skill`), and Pi (`~/.pi/agent/skills/agent-swarm-skill`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), pins any held-out bundle with `asw plan --held-out-bundle`, and picks one of four playbooks under `skills/playbooks/`:
 
 | Playbook | File | Workflow |
 | --- | --- | --- |
@@ -175,7 +181,7 @@ The `asw` package contains seven Python modules under `src/asw/`. Each module ow
 
 ```text title="Diagram 1. Control plane and agent CLI layout"
 +----------------------------------------------------------------------------+
-| LEAD (Herdr main pane via `agent-swarm`, or a chat with the `squad` skill) |
+| LEAD (Herdr main pane via `agent-swarm`, or a chat with the `agent-swarm-skill` skill) |
 | Frames the done condition, picks a playbook, and runs `asw` commands.      |
 +-------------------------------------+--------------------------------------+
                                       |
@@ -199,7 +205,7 @@ The `asw` package contains seven Python modules under `src/asw/`. Each module ow
      +------------+    +------------+    +------------+    +------------+
 ```
 
-## Provider routing in `agentsquad.toml`
+## Provider routing in `agentswarm.toml`
 
 Each model family runs on its own agent CLI. That keeps vendor login, tool permissions, and sandboxes native to each CLI.
 
@@ -252,12 +258,12 @@ Each model family runs on its own agent CLI. That keeps vendor login, tool permi
 agent-swarm/
 ├── pyproject.toml       # Python 3.10+, 0 runtime deps, pytest in dev group
 ├── uv.lock              # Lockfile for development tools
-├── agentsquad.toml      # Default session, worktree root, CLIs, and roles
+├── agentswarm.toml      # Default session, worktree root, CLIs, and roles
 ├── doctrine/
 │   ├── worker.md        # Worker contract under 200 tokens
 │   └── principles.md    # Ten one-line engineering rules
 ├── skills/
-│   ├── squad/SKILL.md   # Skill router for Claude, Codex, Antigravity, and Pi
+│   ├── agent-swarm-skill/SKILL.md  # Skill router for Claude, Codex, Antigravity, and Pi
 │   └── playbooks/       # investigate, implement, arena, and interrogate
 ├── src/asw/             # Seven standard-library control-plane modules
 ├── tests/               # 296 tests covering invariants I1 through I11
