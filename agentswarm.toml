@@ -12,105 +12,108 @@ deepseek = "pi"
 
 [roles.lead]
 provider_family = "anthropic"
-model = "opus"
+model = "claude-opus-5-5"
+effort = "medium"
 
 [roles.lead.models.anthropic]
-model = "opus"
-effort = "high"
+model = "claude-opus-5-5"
+effort = "medium"
 
 [roles.lead.models.openai]
-model = "codex"
+model = "gpt-6.2-sol"
 effort = "high"
 
 [roles.lead.models.google]
-model = "gemini-pro"
-effort = "high"
+model = "gemini-4-neon-medium"
+effort = "medium"
 
 [roles.lead.models.deepseek]
-model = "deepseek-v4"
+model = "deepseek-v4-pro"
 effort = "high"
 
 [roles.scout]
 provider_family = "google"
-model = "gemini-flash"
+model = "gemini-4-carbon-low"
 effort = "low"
 
 [roles.scout.models.anthropic]
-model = "haiku"
+model = "claude-haiku-5-5"
 effort = "low"
 
 [roles.scout.models.openai]
-model = "codex"
+model = "gpt-6.2-astra"
 effort = "low"
 
 [roles.scout.models.google]
-model = "gemini-flash"
+model = "gemini-4-carbon-low"
 effort = "low"
 
 [roles.scout.models.deepseek]
-model = "deepseek-v4"
+model = "deepseek-flash"
 effort = "low"
 
 [roles.worker]
 provider_family = "anthropic"
-model = "sonnet"
+model = "claude-sonnet-5-5"
+effort = "high"
 
 [roles.worker.models.anthropic]
-model = "sonnet"
+model = "claude-sonnet-5-5"
 effort = "high"
 
 [roles.worker.models.openai]
-model = "codex"
+model = "gpt-6.2-sol"
 effort = "medium"
 
 [roles.worker.models.google]
-model = "gemini-pro"
+model = "gemini-4-neon-medium"
 effort = "medium"
 
 [roles.worker.models.deepseek]
-model = "deepseek-v4"
+model = "deepseek-v4-pro"
 effort = "high"
 
 [roles.challenger]
 provider_family = "deepseek"
-model = "deepseek-v4"
+model = "deepseek-v4-pro"
 effort = "max"
 
 [roles.challenger.models.anthropic]
-model = "opus"
+model = "claude-opus-5-5"
 effort = "high"
 
 [roles.challenger.models.openai]
-model = "codex"
+model = "gpt-6.2-sol"
 effort = "high"
 
 [roles.challenger.models.google]
-model = "gemini-pro"
+model = "gemini-4-hydrogen-high"
 effort = "high"
 
 [roles.challenger.models.deepseek]
-model = "deepseek-v4"
+model = "deepseek-v4-pro"
 effort = "max"
 
 [roles.judge]
 provider_family = "openai"
-model = "codex"
+model = "gpt-6.2-sol"
+effort = "high"
 
 [roles.judge.models.anthropic]
-model = "opus"
+model = "claude-opus-5-5"
 effort = "high"
 
 [roles.judge.models.openai]
-model = "codex"
+model = "gpt-6.2-sol"
 effort = "high"
 
 [roles.judge.models.google]
-model = "gemini-pro"
+model = "gemini-4-hydrogen-high"
 effort = "high"
 
 [roles.judge.models.deepseek]
-model = "deepseek-v4"
-effort = "high"
+model = "deepseek-v4-pro"
+effort = "max"
 
 [panels]
 arena = ["anthropic", "openai", "deepseek"]

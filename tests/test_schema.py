@@ -146,14 +146,29 @@ def test_karpathy_doctrine_exists_and_is_linked():
 
 def test_agentswarm_config_has_models_for_every_role_and_provider():
     config = load_config(ROOT / "agentswarm.toml")
-    for role in ("lead", "scout", "worker", "challenger", "judge"):
+    defaults = {
+        "lead": ("anthropic", "claude-opus-5-5", "medium"),
+        "scout": ("google", "gemini-4-carbon-low", "low"),
+        "worker": ("anthropic", "claude-sonnet-5-5", "high"),
+        "challenger": ("deepseek", "deepseek-v4-pro", "max"),
+        "judge": ("openai", "gpt-6.2-sol", "high"),
+    }
+    installed_models = {
+        "anthropic": {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
+        "openai": {"gpt-6.2-sol", "gpt-6.2-astra"},
+        "google": {"gemini-4-hydrogen-high", "gemini-4-neon-medium", "gemini-4-carbon-low"},
+        "deepseek": {"deepseek-v4-pro", "deepseek-flash"},
+    }
+    for role, (provider, model, effort) in defaults.items():
         role_config = config["roles"][role]
-        assert role_config["provider_family"] in config["harnesses"]
-        assert role_config["model"]
+        assert (role_config["provider_family"], role_config["model"], role_config["effort"]) == (
+            provider, model, effort,
+        )
         models = role_config["models"]
-        assert set(models) == {"anthropic", "openai", "google", "deepseek"}
-        for settings in models.values():
-            assert isinstance(settings["model"], str) and settings["model"]
+        assert models[provider] == {"model": model, "effort": effort}
+        assert set(models) == set(installed_models)
+        for family, settings in models.items():
+            assert settings["model"] in installed_models[family]
             assert settings["effort"] in {"low", "medium", "high", "max"}
 
 
