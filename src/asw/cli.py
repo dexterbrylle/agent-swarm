@@ -12,8 +12,9 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
+from asw import herdr
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.policy import (
     assert_cross_vendor,
@@ -22,6 +23,7 @@ from asw.policy import (
     build_worker_prompt,
     load_config,
     resolve_harness,
+    resolve_role_model,
 )
 from asw.schema import (
     ClaimVerdict,
@@ -42,6 +44,7 @@ from asw.spawn import (
     reap_worker,
     recorded_processes,
     spawn_worker,
+    uses_herdr,
     validate_budget,
     wait_worker,
 )
@@ -127,13 +130,16 @@ def _append_worker_event(
     event_type: EventType,
     payload: dict[str, Any],
     extra_output: dict[str, Any] | None = None,
+    after_commit: Callable[[MissionState], dict[str, Any]] | None = None,
 ) -> int:
     store = LedgerStore(args.squad_dir)
     with store.transaction() as tx:
         if _state_in(tx, args.mission_id).status != "ACTIVE":
             raise ValueError(f"Mission already finished: {args.mission_id}")
         event = tx.append(args.mission_id, event_type, payload, args.role)
-    _emit({"ok": True, "event": event, **(extra_output or {})})
+        state = _state_in(tx, args.mission_id)
+    followup = after_commit(state) if after_commit else {}
+    _emit({"ok": True, "event": event, **(extra_output or {}), **followup})
     return EXIT_OK
 
 
@@ -143,10 +149,14 @@ def evaluate_gates(
     *,
     replayed: set[str] | None = None,
     g3_result: dict[str, Any] | None = None,
+    herdr_roles: list[str] | None = None,
 ) -> dict[str, Any]:
     return evaluate_all_gates(
         state,
-        g1_result=check_g1_liveness(state, processes=processes),
+        g1_result=check_g1_liveness(
+            state, processes=processes,
+            herdr_working_roles_fn=None if herdr_roles is None else lambda: herdr_roles,
+        ),
         g3_result=g3_result,
         replayed=replayed,
     )
@@ -233,8 +243,20 @@ def cmd_complete(args: argparse.Namespace) -> int:
     if flags:
         extra["guard_note"] = GUARD_ENFORCEMENT_NOTE
     return _append_worker_event(
-        args, EventType.WORKER_COMPLETE, {"result": result, "anomaly_flags": flags}, extra
+        args, EventType.WORKER_COMPLETE, {"result": result, "anomaly_flags": flags}, extra,
+        after_commit=lambda state: _discard_worker_terminal(state, args.role),
     )
+
+
+def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
+    """Best effort: the completion is already recorded, and G1 still sees a survivor."""
+    details = state.workers.get(role, {}).get("details", {})
+    if details.get("dispatch_mode") != "herdr-core" or not details.get("terminal_id"):
+        return {}
+    try:
+        return {"herdr_cleanup": herdr.kill_and_remove_terminal(details["terminal_id"])}
+    except (herdr.HerdrError, ValueError) as exc:
+        return {"herdr_cleanup": {"terminal_id": details["terminal_id"], "error": str(exc)}}
 
 
 def cmd_fail(args: argparse.Namespace) -> int:
@@ -280,8 +302,19 @@ def cmd_finish(args: argparse.Namespace) -> int:
             state = _state_in(tx, args.mission_id)
             pin = _pin_bundle(tx, args.mission_id, args.held_out_bundle) if configured else None
             events = tx.events(args.mission_id)
-            g1 = check_g1_liveness(state, processes=recorded_processes(events))
             snapshot = events[-1].seq
+        # Herdr is asked outside the lock. Only recorded herdr dispatches (or the flag)
+        # ask, and a failed query raises: G1 never passes on an unanswered question.
+        ask_herdr = args.check_herdr or uses_herdr(events)
+
+        def herdr_roles() -> list[str] | None:
+            return herdr.working_mission_roles(args.mission_id) if ask_herdr else None
+
+        working = herdr_roles()
+        g1 = check_g1_liveness(
+            state, processes=recorded_processes(events),
+            herdr_working_roles_fn=None if working is None else lambda: working,
+        )
         # 2. Clean-base G3, which itself refuses to run anything unless G1 passed.
         g3 = None
         if configured:
@@ -298,6 +331,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
             g3 = {"passed": False, "status": "REQUIRED",
                   "reason": "a held-out bundle is pinned to this mission; pass the G3 flags"}
         # 3. Gate check and finish event share one write lock, on an unchanged ledger.
+        working = herdr_roles()  # again: G3 may have taken minutes
         with store.transaction() as tx:
             state = _state_in(tx, args.mission_id)
             events = tx.events(args.mission_id)
@@ -306,7 +340,8 @@ def cmd_finish(args: argparse.Namespace) -> int:
                        "message": "ledger changed while G3 ran; run finish again"})
                 return EXIT_GATE_BLOCKED
             gates = evaluate_gates(
-                state, recorded_processes(events), replayed=replayed_claims(events), g3_result=g3
+                state, recorded_processes(events), replayed=replayed_claims(events), g3_result=g3,
+                herdr_roles=working,
             )
             if not all(gate["passed"] for gate in gates.values()):
                 _emit({"ok": False, "mission_id": args.mission_id, "gate_results": gates,
@@ -522,19 +557,29 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _resolve_spawn_model(args: argparse.Namespace, config: dict[str, Any]) -> tuple[str, str, str | None]:
+    """``(provider, model, effort)`` from the flags, filled in from the role profile."""
+    roles = config.get("roles", {})
+    profile = args.role_profile or (args.role if args.role in roles else "worker")
+    if args.role_profile and args.role_profile not in roles:
+        raise ValueError(f"Unknown role profile: {args.role_profile!r}")
+    if not args.model:
+        return resolve_role_model(profile, args.provider, config=config, effort_override=args.effort)
+    defaults = roles.get(profile, {})
+    provider = args.provider or defaults.get("provider_family")
+    if not provider:
+        raise ValueError(f"No provider configured for {args.role}; give --provider")
+    return provider, args.model, args.effort or defaults.get("effort")
+
+
 def cmd_spawn(args: argparse.Namespace) -> int:
     validate_role(args.role)
     config = _config(args.config)
-    roles = config.get("roles", {})
-    defaults = roles.get(args.role) or roles.get("worker", {})
-    provider = args.provider or defaults.get("provider_family")
-    model = args.model
-    if not model:
-        if args.provider and args.provider != defaults.get("provider_family"):
-            raise ValueError("--model is required when --provider differs from the role's configured one")
-        model = defaults.get("model")
-    if not provider or not model:
-        raise ValueError(f"No provider/model configured for {args.role}; give --provider and --model")
+    provider, model, effort = _resolve_spawn_model(args, config)
+    configured = config.get("runtime", {}).get("dispatch_mode")
+    dispatch = args.dispatch or ("herdr-core" if configured == "herdr-core" else "headless")
+    if dispatch == "herdr-core" and not herdr.is_herdr_core_available():
+        raise ValueError("herdr-core dispatch needs HC_TERMINAL_SOCKET and herdr-core on PATH")
     command = None
     if args.command_json:
         command = json.loads(args.command_json)
@@ -543,7 +588,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     work_dir = Path(args.work_dir).resolve()
     policy = build_worker_policy(
         args.role, args.domain, provider, model, config=config,
-        effort=args.effort or defaults.get("effort"), worktree_path=work_dir,
+        effort=effort, worktree_path=work_dir,
     )
     slice_text = args.slice if args.slice is not None else Path(args.slice_file).read_text(encoding="utf-8")
 
@@ -564,7 +609,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     record = spawn_worker(
         store, args.mission_id, policy, prompt, work_dir,
         slot_index=args.slot_index if args.slot_index is not None else state.spawns_used,
-        command_override=command,
+        command_override=command, dispatch_mode=dispatch,
     )
     _emit({"ok": True, "spawn": record, "result_path": result_path})
     return EXIT_OK
@@ -580,13 +625,20 @@ def cmd_wait(args: argparse.Namespace) -> int:
         raise ValueError(f"No such worker: {args.role}")
     details = worker.get("details", {})
     report = {"mission_id": args.mission_id, "role": args.role, "state": worker["state"]}
-    if not details.get("pid"):
+    in_terminal = details.get("dispatch_mode") == "herdr-core"
+    if not (details.get("terminal_id") if in_terminal else details.get("pid")):
         # SPAWNING without a pid: the launcher is mid-launch, or it crashed.
         _emit({"ok": False, **report, "launched": False})
         return EXIT_GATE_BLOCKED
 
     # Checked against the recorded start time, so a recycled pid is never waited on or killed.
-    running = owns_group(details["pid"], details["pgid"], details.get("pid_start"))
+    if in_terminal:
+        running = any(
+            t["live"] and t["terminal_id"] == details["terminal_id"]
+            for t in herdr.list_mission_terminals(args.mission_id)
+        )
+    else:
+        running = owns_group(details["pid"], details["pgid"], details.get("pid_start"))
     if args.no_block or not running:
         _emit({"ok": True, **report, "launched": True, "alive": running})
         return EXIT_OK
@@ -597,8 +649,9 @@ def cmd_wait(args: argparse.Namespace) -> int:
     record = SpawnRecord(
         mission_id=args.mission_id, role=args.role, spawn_token=details["spawn_token"],
         harness=details.get("harness", ""), provider_family=details.get("provider_family", ""),
-        pid=details["pid"], pgid=details["pgid"], command=(),
+        pid=details.get("pid") or 0, pgid=details.get("pgid") or 0, command=(),
         log_path=Path(details["log_path"]), prompt_path=Path(details.get("prompt_path", "")),
+        terminal_id=details.get("terminal_id"), dispatch_mode=details.get("dispatch_mode", "headless"),
     )
     spawned = datetime.fromisoformat(worker["spawned_at"].replace("Z", "+00:00"))
     age = (datetime.fromisoformat(utc_now().replace("Z", "+00:00")) - spawned).total_seconds()
@@ -670,6 +723,7 @@ def _build_parser() -> argparse.ArgumentParser:
     for flag in ("--base-repo", "--head-repo", "--held-out-bundle", "--g3-cmd-json"):
         finish.add_argument(flag)
     finish.add_argument("--g3-timeout", type=float, default=120.0)
+    finish.add_argument("--check-herdr", action="store_true", help="also require no live herdr-core terminal")
 
     verify = add("verify", cmd_verify)
     verify.add_argument("--role", required=True)
@@ -697,6 +751,8 @@ def _build_parser() -> argparse.ArgumentParser:
     slice_source.add_argument("--slice-file")
     for flag in ("--provider", "--model", "--effort", "--config", "--command-json"):
         spawn.add_argument(flag)
+    spawn.add_argument("--role-profile")
+    spawn.add_argument("--dispatch", choices=("headless", "herdr-core"))
     spawn.add_argument("--work-dir", default=".")
     spawn.add_argument("--slot-index", type=int)
 

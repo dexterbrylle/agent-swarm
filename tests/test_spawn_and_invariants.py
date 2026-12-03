@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from asw import cli, spawn
+from asw import cli, herdr, spawn
 from asw.policy import build_worker_policy, compile_harness_guard, load_config
 from asw.schema import BudgetConfig, EventType, MissionState
 from asw.store import LedgerStore
@@ -47,6 +48,13 @@ TICKING = CHILD + "import time; [(print('tick', flush=True), time.sleep(0.05)) f
 
 def python(script: str) -> list[str]:
     return [sys.executable, "-c", script]
+
+
+@pytest.fixture(autouse=True)
+def no_real_herdr(monkeypatch):
+    """This shell may sit inside a live Herdr server: never let a test reach it."""
+    monkeypatch.setattr(herdr, "_RUNNER", lambda *a, **k: pytest.fail("real herdr-core called"))
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -543,3 +551,614 @@ def test_cli_premise_stop(mission, tmp_path, capsys):
     code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass"))
     assert code == 1 and out["error"] == "PremiseStopError"
     assert count(store, EventType.WORKER_SPAWNING) == 0
+
+
+# --- herdr-core -------------------------------------------------------------
+
+
+class FakeHerdr:
+    """A stand-in runner holding terminals in memory. Launches nothing.
+
+    Output shapes follow herdr-core 0.1.23: ``run`` and ``ls`` print short rows without
+    labels or pid, and killing a live ``--rm`` terminal answers "was removed".
+    """
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+        self.terminals: dict[str, dict] = {}
+        self.errors: dict[str, tuple[int, str]] = {}  # command -> (exit code, kind), every time
+        self.waits: list[dict] = []  # replies for "wait", in order; then "timeout"
+        self.on_run = None
+        self.started = 0
+
+    def __call__(self, command, **kwargs):
+        assert command[0] == "herdr-core" and kwargs["timeout"] > 0 and kwargs["capture_output"]
+        verb, rest = command[1], command[2:]
+        self.calls.append([verb, *rest])
+        if verb in self.errors:
+            return self.fail(*self.errors[verb])
+        if verb == "run":
+            if self.on_run:
+                self.on_run()
+            labels = dict(rest[i + 1].split("=", 1) for i, a in enumerate(rest[: rest.index("--")]) if a == "--label")
+            name = rest[rest.index("--name") + 1]
+            if any(t.get("name") == name and t["state"] == "live" for t in self.terminals.values()):
+                return self.fail(1, "name_taken")
+            self.started += 1
+            address = f"t{self.started}"
+            self.terminals[address] = {"address": address, "labels": labels, "state": "live", "pid": None,
+                                       "status": None, "name": name,
+                                       "rm": "--rm" in rest[: rest.index("--")]}
+            return self.ok(self.short(self.terminals[address]))
+        if verb == "ls":
+            key, value = rest[rest.index("--label") + 1].split("=", 1)
+            rows = [t for t in self.terminals.values()
+                    if t["labels"].get(key) == value and ("--all" in rest or t["state"] == "live")]
+            return self.ok({"terminals": [self.short(t) for t in rows], "hidden_finished": 0})
+        terminal = self.terminals.get(rest[0])
+        if verb == "wait" and self.waits:
+            reply = self.waits.pop(0)
+            return self.ok({"terminal": rest[0], "ended": reply["reason"] == "exit", "turn": 0, **reply},
+                           reply.get("exit_code") or 0)
+        if terminal is None:
+            return self.fail(3, "not_found")
+        if verb == "wait":
+            return self.ok({"terminal": rest[0], "ended": False, "reason": "timeout", "turn": 0}, 124)
+        if verb == "get":
+            return self.ok(terminal)
+        if verb == "kill":
+            if terminal.get("rm"):
+                del self.terminals[rest[0]]
+                return self.fail(3, "not_found", f"{rest[0]} was removed")
+            terminal["state"] = "finished"
+            return self.ok(terminal)
+        if verb == "rm" and terminal["state"] == "live":
+            return self.fail(1, "live")
+        if verb == "rm":
+            del self.terminals[rest[0]]
+            return self.ok({"removed": rest[0]})
+        if verb == "read":
+            return self.ok({"text": "screen", "complete": True, "how": "screen"})
+        if verb == "label":
+            terminal["labels"].update(pair.split("=", 1) for pair in rest[1:-1])
+            return self.ok(terminal)
+        raise AssertionError(command)
+
+    @staticmethod
+    def ok(data, code=0):
+        return subprocess.CompletedProcess([], code, json.dumps(data), "")
+
+    @staticmethod
+    def short(terminal):
+        return {key: terminal[key] for key in ("address", "name", "state") if key in terminal}
+
+    @staticmethod
+    def fail(code, kind, message=None):
+        error = {"error": {"kind": kind, "message": message or kind, "hint": ""}}
+        return subprocess.CompletedProcess([], code, "", json.dumps(error))
+
+    def verbs(self):
+        return [call[0] for call in self.calls]
+
+    def exit_all(self):
+        """The programs end; ``--rm`` removes their terminals."""
+        self.terminals.clear()
+
+
+@pytest.fixture
+def hc(monkeypatch):
+    fake = FakeHerdr()
+    monkeypatch.setattr(herdr, "_RUNNER", fake)
+    monkeypatch.setattr(herdr, "is_herdr_core_available", lambda env=None: True)
+    return fake
+
+
+def in_terminal(store, tmp_path, hc, role="scout"):
+    return start(store, tmp_path, role=role, dispatch_mode="herdr-core", herdr_runner=hc)
+
+
+def test_herdr_run_command_and_parse(tmp_path, hc):
+    out = herdr.run_worker_terminal(["prog", "--flag"], cwd=tmp_path, mission_id="m1", role="scout",
+                                    spawn_token="tok", runner=hc)
+    assert out["terminal_id"] == "t1" and out["pid"] is None and out["raw"]["address"] == "t1"
+    assert hc.calls[1] == ["get", "t1", "--json"]
+    assert hc.calls[0] == [
+        "run", "--bg", "--rm", "--json", "--name", herdr.sanitize_terminal_name("m1", "scout", "tok"),
+        "--cwd", str(tmp_path.resolve()), "--label", "asw.mission=m1", "--label", "asw.role=scout",
+        "--label", "asw.token=tok", "--", "prog", "--flag"]
+    herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role="b", spawn_token="t",
+                              auto_rm=False, runner=hc)
+    assert "--rm" not in hc.calls[-2]
+
+
+@pytest.mark.parametrize("reply", [
+    FakeHerdr.fail(1, "spawn_failed"), subprocess.CompletedProcess([], 0, "not json", ""),
+    FakeHerdr.ok({"state": "live"}), FakeHerdr.ok({"address": "-x"}),
+])
+def test_herdr_run_errors(tmp_path, reply):
+    with pytest.raises(RuntimeError):
+        herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m", role="r", spawn_token="t",
+                                  runner=lambda *a, **k: reply)
+
+
+def test_herdr_runner_timeouts_and_missing_binary_are_errors():
+    for error in (subprocess.TimeoutExpired("herdr-core", 1), FileNotFoundError("herdr-core")):
+        def boom(*a, error=error, **k):
+            raise error
+        with pytest.raises(herdr.HerdrError):
+            herdr.working_mission_roles("m1", runner=boom)
+
+
+def test_herdr_terminal_names():
+    names = [herdr.sanitize_terminal_name(m, r) for m, r in [
+        ("m1", "scout"), ("m1", "Scout"), ("a-b", "c"), ("a", "b-c"), ("m" * 40, "one"), ("m" * 40, "two"),
+        ("_", "."), ("Ünïcode mission", "r/ole")]]
+    assert len(set(names)) == len(names)
+    assert all(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", name) for name in names)
+
+
+def test_herdr_ls_parsing_and_working_roles():
+    rows = [
+        {"address": "t1", "labels": {"asw.role": "b"}, "state": "live", "status": {"state": "idle"}, "pid": 7},
+        {"address": "t2", "labels": {}, "name": "named", "state": "live", "status": None},
+        {"address": "t3", "labels": {"asw.role": "done"}, "state": "finished"},
+    ]
+    seen = []
+
+    def runner(command, **kwargs):
+        seen.append(command[1:])
+        return FakeHerdr.ok({"terminals": rows, "hidden_finished": 0})
+
+    listed = herdr.list_mission_terminals("m1", include_finished=True, runner=runner)
+    assert seen[0] == ["ls", "--json", "--all", "--label", "asw.mission=m1"]
+    assert [(t["terminal_id"], t["role"], t["status"], t["pid"], t["live"]) for t in listed] == [
+        ("t1", "b", "idle", 7, True), ("t2", "named", "live", None, True), ("t3", "done", "finished", None, False)]
+    assert herdr.working_mission_roles("m1", runner=runner) == ["b", "named"]
+    assert seen[1] == ["ls", "--json", "--label", "asw.mission=m1"]
+    for bad in (FakeHerdr.ok({"nope": 1}), FakeHerdr.fail(1, "boom"), subprocess.CompletedProcess([], 0, "", "")):
+        with pytest.raises(herdr.HerdrError):
+            herdr.working_mission_roles("m1", runner=lambda *a, **k: bad)
+
+
+def test_herdr_ls_looks_up_short_rows_and_skips_vanished_ones():
+    def runner(command, **kwargs):
+        if command[1] == "ls":
+            return FakeHerdr.ok({"terminals": [{"address": "t1", "state": "live"}, {"address": "t2", "state": "live"}]})
+        if command[2] == "t2":
+            return FakeHerdr.fail(3, "not_found")
+        return FakeHerdr.ok({"address": "t1", "state": "live", "pid": 9,
+                             "labels": {"asw.role": "r", "asw.token": "k"}})
+
+    listed = herdr.list_mission_terminals("m1", runner=runner)
+    assert [(t["role"], t["token"], t["pid"]) for t in listed] == [("r", "k", 9)]
+
+
+def test_herdr_run_takes_the_pid_from_get(tmp_path):
+    def runner(command, **kwargs):
+        return FakeHerdr.ok({"address": "t1"} if command[1] == "run" else {"address": "t1", "pid": 42})
+
+    out = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m", role="r", spawn_token="t", runner=runner)
+    assert out["pid"] == 42
+
+
+def test_herdr_wait_read_label_commands(tmp_path, hc):
+    in_dir = {"cwd": tmp_path, "mission_id": "m1", "role": "r", "spawn_token": "t", "runner": hc}
+    tid = herdr.run_worker_terminal(["p"], **in_dir)["terminal_id"]
+    hc.waits = [{"reason": "exit", "exit_code": 3}]  # the CLI's own exit code is the program's
+    assert herdr.wait_terminal(tid, timeout_s=9, runner=hc)["exit_code"] == 3
+    assert hc.calls[-1] == ["wait", tid, "--timeout", "9", "--json"]
+    assert herdr.wait_terminal("t99", runner=hc)["reason"] == "not_found"
+    assert herdr.read_terminal(tid, lines=5, runner=hc) == "screen"
+    assert hc.calls[-1] == ["read", tid, "--lines", "5", "--json"]
+    assert herdr.label_terminal(tid, {"asw.state": "done"}, runner=hc)["labels"]["asw.state"] == "done"
+    assert hc.calls[-1] == ["label", tid, "asw.state=done", "--json"]
+
+
+def test_herdr_kill_and_remove(tmp_path, hc):
+    tid = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role="r", spawn_token="t",
+                                    runner=hc)["terminal_id"]
+    assert herdr.kill_and_remove_terminal(tid, runner=hc) == {"terminal_id": tid, "killed": True, "removed": True}
+    assert hc.calls[-2:] == [["kill", tid, "--json"], ["rm", tid, "--json"]]
+    assert herdr.kill_and_remove_terminal(tid, runner=hc) == {
+        "terminal_id": tid, "killed": False, "removed": False}  # already gone
+    hc.errors = {"kill": (11, "finished"), "rm": (3, "not_found")}
+    assert not herdr.kill_and_remove_terminal(tid, runner=hc)["removed"]
+    hc.errors = {"kill": (1, "internal")}
+    with pytest.raises(herdr.HerdrError):
+        herdr.kill_and_remove_terminal(tid, runner=hc)
+    hc.errors = {"kill": (11, "finished"), "rm": (1, "internal")}
+    with pytest.raises(herdr.HerdrError):
+        herdr.kill_and_remove_terminal(tid, runner=hc)
+    assert hc.verbs()[-3:] == ["rm", "wait", "rm"]  # one retry
+    hc.errors = {}
+    kept = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role="k", spawn_token="t",
+                                     auto_rm=False, runner=hc)["terminal_id"]
+    assert herdr.kill_and_remove_terminal(kept, runner=hc) == {
+        "terminal_id": kept, "killed": True, "removed": True}
+    assert hc.terminals == {}
+
+
+@pytest.mark.parametrize("bad", ["", None, "-t1", "--all", "scout", "t1 t2"])
+def test_herdr_never_runs_a_command_without_a_real_address(bad):
+    for call in (herdr.kill_and_remove_terminal, herdr.wait_terminal, herdr.read_terminal):
+        with pytest.raises(ValueError):
+            call(bad, runner=lambda *a, **k: pytest.fail("must not run"))
+
+
+def test_herdr_never_kills_the_callers_own_terminal():
+    out = herdr.kill_and_remove_terminal(
+        "t7", runner=lambda *a, **k: pytest.fail("must not run"), env={"HC_TERMINAL_ID": "t7"})
+    assert out["skipped"] == "own terminal"
+
+
+def test_herdr_availability(monkeypatch):
+    monkeypatch.setattr(herdr.shutil, "which", lambda name: "/bin/hc")
+    assert herdr.is_herdr_core_available({"HC_TERMINAL_SOCKET": "/s"})
+    assert not herdr.is_herdr_core_available({})
+    monkeypatch.setattr(herdr.shutil, "which", lambda name: None)
+    assert not herdr.is_herdr_core_available({"HC_TERMINAL_SOCKET": "/s"})
+
+
+def test_herdr_spawn_is_write_ahead_and_records_the_terminal(mission, tmp_path, hc, monkeypatch):
+    store, _ = mission
+    monkeypatch.setattr(spawn.subprocess, "Popen", lambda *a, **k: pytest.fail("no direct launch"))
+    seen = []
+    hc.on_run = lambda: seen.append([e.event_type for e in store.events("m1")][1:])
+    record = in_terminal(store, tmp_path, hc)
+
+    assert seen == [[EventType.WORKER_SPAWNING]]
+    assert (record.terminal_id, record.dispatch_mode, record.pid) == ("t1", "herdr-core", 0)
+    details = state_of(store).workers["scout"]["details"]
+    assert (details["terminal_id"], details["dispatch_mode"], details["pid"]) == ("t1", "herdr-core", None)
+    run = hc.calls[0]
+    argv = run[run.index("--") + 1:]
+    assert argv[0] == "/usr/bin/env" and argv[-3:] == python(SLEEP)
+    assert f"ASW_SPAWN_TOKEN={record.spawn_token}" in argv and "ASW_ROLE=scout" in argv
+
+    gate = check_g1_liveness(state_of(store), herdr_working_roles_fn=lambda: herdr.working_mission_roles("m1"))
+    assert not gate["passed"] and gate["herdr_working"] == ["scout"]
+    complete(store, "scout")  # the ledger says done, Herdr still shows it live
+    gate = check_g1_liveness(state_of(store), herdr_working_roles_fn=lambda: herdr.working_mission_roles("m1"))
+    assert not gate["passed"] and gate["active_workers"] == [] and gate["herdr_working"] == ["scout"]
+
+
+def test_herdr_spawn_passes_the_guard_flags(mission, tmp_path, hc):
+    store, _ = mission
+    spawn_worker(store, "m1", policy(), "brief", tmp_path, dispatch_mode="herdr-core", herdr_runner=hc)
+    run = hc.calls[0]
+    argv = run[run.index("--") + 1:]
+    assert "claude" in argv and "--allowedTools" in argv and "--settings" in argv
+
+
+def test_herdr_failed_launch_records_fail_or_stays_blocking(mission, tmp_path, hc):
+    store, _ = mission
+    hc.errors = {"run": (1, "spawn_failed")}
+    with pytest.raises(herdr.HerdrError):
+        in_terminal(store, tmp_path, hc)
+    assert state_of(store).workers["scout"]["state"] == "FAILED"
+    hc.errors = {"run": (1, "boom"), "ls": (1, "boom")}  # cannot tell whether a terminal exists
+    with pytest.raises(herdr.HerdrError):
+        in_terminal(store, tmp_path, hc, role="other")
+    assert state_of(store).workers["other"]["state"] == "SPAWNING"
+
+
+def test_herdr_terminal_discarded_if_reaped_during_launch(mission, tmp_path, hc):
+    store, _ = mission
+    hc.on_run = lambda: store.append("m1", EventType.WORKER_REAP, {"reason": "raced"}, "scout")
+    with pytest.raises(RuntimeError, match="reaped or closed"):
+        in_terminal(store, tmp_path, hc)
+    assert hc.terminals == {} and hc.verbs() == ["run", "get", "kill", "rm"]
+    assert count(store, EventType.WORKER_RUNNING) == 0
+
+
+def test_herdr_reap_discards_the_terminal(mission, tmp_path, hc):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    hc.errors = {"kill": (1, "internal")}
+    with pytest.raises(herdr.HerdrError):
+        reap_worker(store, "m1", "scout", "r", herdr_runner=hc)
+    assert state_of(store).workers["scout"]["state"] == "RUNNING"  # not reaped while it may live
+    hc.errors = {}
+    reap_worker(store, "m1", "scout", "r", herdr_runner=hc)
+    assert hc.terminals == {} and ["kill", record.terminal_id, "--json"] in hc.calls
+    assert ["rm", record.terminal_id, "--json"] in hc.calls
+    assert state_of(store).workers["scout"]["state"] == "REAPED"
+
+
+def test_herdr_reap_finds_a_terminal_known_only_by_its_token(mission, tmp_path, hc):
+    store, _ = mission
+    with pytest.raises(SimulatedCrashBeforeExec):
+        start(store, tmp_path, dispatch_mode="herdr-core", herdr_runner=hc, inject_crash_before_exec=True)
+    token = state_of(store).workers["scout"]["details"]["spawn_token"]
+    for spawn_token in (token, "another-ledger"):  # same mission id and role elsewhere
+        herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role="scout",
+                                  spawn_token=spawn_token, runner=hc)
+    reap_worker(store, "m1", "scout", "crashed mid-launch", herdr_runner=hc)
+    assert [t["labels"]["asw.token"] for t in hc.terminals.values()] == ["another-ledger"]
+
+
+def test_herdr_retry_while_the_old_terminal_is_still_live(mission, tmp_path, capsys, hc):
+    store, flags = mission
+    assert run_json(capsys, *herdr_spawn_args(flags, tmp_path))[0] == 0
+    assert run_json(capsys, "fail", *flags, "--role", "scout", "--reason", "gave up")[0] == 0
+    code, out = run_json(capsys, *herdr_spawn_args(flags, tmp_path))
+    assert code == 0, out
+    names = [call[call.index("--name") + 1] for call in hc.calls if call[0] == "run"]
+    assert len(set(names)) == 2 and list(hc.terminals) == ["t1", "t2"]
+    complete(store, "scout")
+    code, out = run_json(capsys, "finish", *flags)
+    assert code == 1 and out["gate_results"]["G1"]["herdr_working"] == ["scout"]
+    assert run_json(capsys, "reap", *flags, "--role", "scout")[0] == 0 and hc.terminals == {}
+    assert run_json(capsys, "finish", *flags)[0] == 0
+
+
+def test_herdr_terminate_losers(mission, tmp_path, hc):
+    store, _ = mission
+    winner, loser, other = (in_terminal(store, tmp_path, hc, role=r) for r in ("winner", "loser", "other"))
+    assert terminate_losers([winner, loser, other], "winner", herdr_runner=hc) == ["loser", "other"]
+    assert list(hc.terminals) == [winner.terminal_id]
+    assert terminate_losers([winner, loser, other], "winner", herdr_runner=hc) == []
+
+
+def test_herdr_wait_ignores_checkins_and_reports_exit(mission, tmp_path, hc):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    hc.waits = [{"reason": "message"}, {"reason": "timeout"}, {"reason": "exit", "exit_code": 4}]
+    began = time.monotonic()
+    outcome = wait_worker(record, wall_timeout_s=30, poll_interval_s=0.01, herdr_runner=hc)
+    assert time.monotonic() - began >= 1.0  # a pending message must not spin the loop
+    assert (outcome.exit_code, outcome.timed_out, outcome.stalled) == (4, False, False)
+    assert hc.verbs() == ["run", "get", "wait", "wait", "wait", "kill", "rm"] and hc.terminals == {}
+    outcome = wait_worker(record, wall_timeout_s=30, herdr_runner=hc)  # already removed by --rm
+    assert outcome.exit_code is None and not outcome.timed_out
+
+
+def test_herdr_wait_timeout_kills_and_removes(mission, tmp_path, hc):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    began = time.monotonic()
+    outcome = wait_worker(record, wall_timeout_s=0.2, poll_interval_s=0.02, herdr_runner=hc)
+    assert outcome.timed_out and time.monotonic() - began < 5 and hc.terminals == {}
+    assert hc.verbs()[-2:] == ["kill", "rm"]
+
+
+@pytest.fixture
+def no_signals(monkeypatch):
+    """Make any pgid look alive and owned, and fail if one is signalled."""
+    monkeypatch.setattr(spawn, "is_group_alive", lambda pgid: True)
+    monkeypatch.setattr(spawn, "_process_info", lambda pid: ("S", "someone else"))
+    monkeypatch.setattr(spawn.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(spawn, "kill_process_group", lambda *a: pytest.fail("signalled a process group"))
+
+
+@pytest.mark.parametrize("wall", [0, -5])
+def test_herdr_wait_expired_deadline_never_waits(mission, tmp_path, hc, wall):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    hc.calls.clear()
+    outcome = wait_worker(record, wall_timeout_s=wall, herdr_runner=hc)
+    assert outcome.timed_out and outcome.exit_code is None
+    assert hc.verbs() == ["kill", "rm"] and hc.terminals == {}
+
+
+def hanging_wait(hc, before=lambda: None):
+    def runner(command, **kwargs):
+        if command[1] == "wait":
+            hc.calls.append(command[1:])
+            before()
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return hc(command, **kwargs)
+
+    return runner
+
+
+@pytest.mark.parametrize("wall", [0.5, 1800])
+def test_herdr_wait_subprocess_timeout_still_kills_and_removes(mission, tmp_path, hc, wall):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    outcome = wait_worker(record, wall_timeout_s=wall, herdr_runner=hanging_wait(hc))
+    assert outcome.timed_out and hc.verbs()[-3:] == ["wait", "kill", "rm"] and hc.terminals == {}
+
+
+def test_herdr_wait_other_errors_kill_only_past_the_deadline(mission, tmp_path, hc):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+
+    def failing(delay):
+        def runner(command, **kwargs):
+            if command[1] == "wait":
+                time.sleep(delay)
+                return FakeHerdr.fail(1, "internal")
+            return hc(command, **kwargs)
+
+        return runner
+
+    with pytest.raises(herdr.HerdrError):
+        wait_worker(record, wall_timeout_s=30, herdr_runner=failing(0))
+    assert list(hc.terminals) == [record.terminal_id]
+    assert wait_worker(record, wall_timeout_s=0.05, herdr_runner=failing(0.1)).timed_out
+    assert hc.terminals == {}
+
+
+def test_herdr_wait_raises_if_the_terminal_cannot_be_killed(mission, tmp_path, hc):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    hc.errors = {"kill": (1, "internal")}
+    with pytest.raises(herdr.HerdrError):  # never report a clean timeout for a live terminal
+        wait_worker(record, wall_timeout_s=0, herdr_runner=hc)
+
+
+def test_herdr_cli_wait_records_failure_when_the_wait_hangs(mission, tmp_path, capsys, hc, monkeypatch):
+    store, flags = mission
+    run_json(capsys, *herdr_spawn_args(flags, tmp_path))
+    monkeypatch.setattr(herdr, "_RUNNER", hanging_wait(hc))
+    code, out = run_json(capsys, "wait", *flags, "--role", "scout")
+    assert code == 1 and out["outcome"]["timed_out"] and out["state"] == "FAILED" and hc.terminals == {}
+
+
+def stale_record(**changes):
+    values = dict(mission_id="m1", role="loser", spawn_token="tok", harness="claude",
+                  provider_family="anthropic", pid=12345, pgid=12345, command=(), log_path=Path("log"),
+                  prompt_path=Path("prompt"), terminal_id="t1", dispatch_mode="herdr-core")
+    return spawn.SpawnRecord(**{**values, **changes})
+
+
+@pytest.mark.parametrize("changes", [{}, {"terminal_id": None}, {"dispatch_mode": "headless"}])
+def test_herdr_terminate_losers_never_signals_a_pgid(no_signals, changes):
+    gone_runner = lambda *a, **k: FakeHerdr.fail(3, "not_found")
+    assert terminate_losers([stale_record(**changes)], "winner", herdr_runner=gone_runner) == []
+
+
+def test_herdr_wait_never_signals_a_pgid(no_signals):
+    gone_runner = lambda *a, **k: FakeHerdr.fail(3, "not_found")
+    for wall in (0, 30):
+        wait_worker(stale_record(), wall_timeout_s=wall, herdr_runner=gone_runner)
+
+
+def result_file(tmp_path, role="scout"):
+    path = tmp_path / f"{role}.json"
+    path.write_text(json.dumps({"role": role, "status": "PASS", "summary": "s"}))
+    return str(path)
+
+
+def herdr_spawn_args(flags, tmp_path, role="scout"):
+    return [*spawn_args(flags, tmp_path, "pass", role=role), "--dispatch", "herdr-core"]
+
+
+def test_herdr_cli_complete_discards_the_terminal(mission, tmp_path, capsys, hc):
+    store, flags = mission
+    code, out = run_json(capsys, *herdr_spawn_args(flags, tmp_path))
+    assert code == 0 and out["spawn"]["terminal_id"] == "t1" and out["spawn"]["dispatch_mode"] == "herdr-core"
+    code, out = run_json(capsys, "complete", *flags, "--role", "scout", "--result-file", result_file(tmp_path))
+    assert code == 0 and out["herdr_cleanup"]["removed"] and hc.terminals == {}
+    assert hc.verbs()[-2:] == ["kill", "rm"]
+
+
+@pytest.mark.parametrize("own, broken", [(True, False), (False, True)])
+def test_herdr_cli_complete_survives_own_terminal_and_failures(
+    mission, tmp_path, capsys, hc, monkeypatch, own, broken
+):
+    store, flags = mission
+    run_json(capsys, *herdr_spawn_args(flags, tmp_path))
+    if own:
+        monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    if broken:
+        hc.errors = {"kill": (1, "internal")}
+    code, out = run_json(capsys, "complete", *flags, "--role", "scout", "--result-file", result_file(tmp_path))
+    assert code == 0 and state_of(store).workers["scout"]["state"] == "COMPLETED"
+    assert list(hc.terminals) == ["t1"]
+    assert out["herdr_cleanup"]["skipped" if own else "error"]
+
+
+def test_herdr_cli_finish_asks_herdr_and_fails_closed(mission, tmp_path, capsys, hc):
+    store, flags = mission
+    run_json(capsys, *herdr_spawn_args(flags, tmp_path))
+    complete(store, "scout")  # ledger only: the terminal stays
+    code, out = run_json(capsys, "finish", *flags)
+    assert code == 1 and out["gate_results"]["G1"]["herdr_working"] == ["scout"]
+    hc.errors = {"ls": (1, "internal")}
+    code, out = run_json(capsys, "finish", *flags)
+    assert code == 2 and state_of(store).status == "ACTIVE"
+    hc.errors = {}
+    hc.exit_all()
+    assert run_json(capsys, "finish", *flags)[0] == 0
+
+
+def test_herdr_cli_finish_asks_only_when_needed(mission, capsys, hc):
+    store, flags = mission
+    hc.terminals["t5"] = {"address": "t5", "labels": {"asw.mission": "m1", "asw.role": "stray"}, "state": "live"}
+    code, out = run_json(capsys, "finish", *flags, "--check-herdr")
+    assert code == 1 and out["gate_results"]["G1"]["herdr_working"] == ["stray"]
+    hc.calls.clear()
+    assert run_json(capsys, "finish", *flags)[0] == 0 and hc.calls == []
+
+
+def test_herdr_cli_wait_and_reap(mission, tmp_path, capsys, hc):
+    store, flags = mission
+    run_json(capsys, *herdr_spawn_args(flags, tmp_path))
+    code, out = run_json(capsys, "wait", *flags, "--role", "scout", "--no-block")
+    assert code == 0 and out["launched"] and out["alive"]
+    code, out = run_json(capsys, "wait", *flags, "--role", "scout", "--wall-timeout", "0.2")
+    assert code == 1 and out["outcome"]["timed_out"] and out["state"] == "FAILED" and hc.terminals == {}
+    code, out = run_json(capsys, "wait", *flags, "--role", "scout")
+    assert code == 0 and out["alive"] is False
+    run_json(capsys, *herdr_spawn_args(flags, tmp_path, role="two"))
+    assert run_json(capsys, "reap", *flags, "--role", "two")[0] == 0 and hc.terminals == {}
+
+
+def test_herdr_cli_spawn_needs_a_server_before_writing(mission, tmp_path, capsys, monkeypatch):
+    store, flags = mission
+    monkeypatch.setattr(herdr, "is_herdr_core_available", lambda env=None: False)
+    code, out = run_json(capsys, *herdr_spawn_args(flags, tmp_path))
+    assert code == 2 and "herdr-core" in out["message"] and len(store.events("m1")) == 1
+
+
+MODELS_TOML = """
+[runtime]
+dispatch_mode = "herdr-core"
+
+[roles.worker]
+provider_family = "anthropic"
+model = "base-model"
+
+[roles.worker.models.anthropic]
+model = "worker-claude"
+effort = "medium"
+
+[roles.scout]
+provider_family = "google"
+model = "scout-default"
+effort = "low"
+
+[roles.scout.models.google]
+model = "scout-gemini"
+effort = "high"
+
+[roles.scout.models.openai]
+model = "scout-codex"
+effort = "max"
+
+[domains.codebase_readonly]
+read_only = true
+"""
+
+
+@pytest.mark.parametrize(
+    "role, extra, model, effort",
+    [
+        ("scout", [], "scout-gemini", "high"),
+        ("scout", ["--provider", "openai"], "scout-codex", "max"),
+        ("scout", ["--effort", "xhigh"], "scout-gemini", "xhigh"),
+        ("helper", [], "worker-claude", "medium"),
+        ("helper", ["--role-profile", "scout"], "scout-gemini", "high"),
+        ("scout", ["--model", "explicit"], "explicit", "low"),
+    ],
+)
+def test_cli_spawn_resolves_model_effort_and_dispatch(
+    mission, tmp_path, capsys, hc, monkeypatch, role, extra, model, effort
+):
+    store, flags = mission
+    config = tmp_path / "models.toml"
+    config.write_text(MODELS_TOML)
+    built = []
+    real = cli.build_worker_policy
+    monkeypatch.setattr(cli, "build_worker_policy", lambda *a, **k: built.append(real(*a, **k)) or built[-1])
+    code, out = run_json(capsys, "spawn", *flags, "--role", role, "--slice", "s", "--work-dir", str(tmp_path),
+                         "--config", str(config), *extra)
+    assert code == 0, out
+    assert (built[0].model, built[0].effort) == (model, effort)
+    assert out["spawn"]["dispatch_mode"] == "herdr-core"  # the configured default
+    assert hc.calls[0][hc.calls[0].index("--model") + 1] == model
+
+
+def test_cli_spawn_rejects_unknown_role_profile(mission, tmp_path, capsys):
+    store, flags = mission
+    code, _ = run_json(capsys, *spawn_args(flags, tmp_path, "pass"), "--role-profile", "nope")
+    assert code == 2 and len(store.events("m1")) == 1
+
+
+def test_cli_spawn_with_the_repo_config_stays_headless(mission, tmp_path, capsys):
+    store, flags = mission
+    code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass"))
+    assert code == 0 and out["spawn"]["dispatch_mode"] == "headless" and out["spawn"]["terminal_id"] is None
+    assert run_json(capsys, "wait", *flags, "--role", "scout")[0] == 0

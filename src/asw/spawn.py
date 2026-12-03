@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from asw import herdr
 from asw.policy import HarnessGuardArtifact, WorkerPolicy, build_isolated_env, compile_harness_guard
 from asw.schema import (
     BudgetConfig,
@@ -37,6 +38,9 @@ from asw.store import (
     validate_mission_id,
     validate_role,
 )
+
+
+DISPATCH_MODES = ("headless", "herdr-core")
 
 
 class BudgetExceededError(RuntimeError):
@@ -63,6 +67,8 @@ class SpawnRecord:
     command: tuple[str, ...]
     log_path: Path
     prompt_path: Path
+    terminal_id: str | None = None
+    dispatch_mode: str = "headless"  # in herdr-core mode pid and pgid are 0 when unknown
 
 
 @dataclass
@@ -114,6 +120,16 @@ def recorded_processes(events: Iterable[LedgerEvent]) -> list[dict[str, Any]]:
         for event in events
         if event.event_type is EventType.WORKER_RUNNING and event.payload.get("pid")
     ]
+
+
+def uses_herdr(events: Iterable[LedgerEvent], role: str | None = None) -> bool:
+    """True if any attempt (of ``role``) was dispatched to a herdr-core terminal."""
+    return any(
+        e.event_type is EventType.WORKER_SPAWNING
+        and e.payload.get("dispatch_mode") == "herdr-core"
+        and (role is None or e.role == role)
+        for e in events
+    )
 
 
 def _spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
@@ -323,6 +339,8 @@ def spawn_worker(
     slot_index: int = 0,
     command_override: list[str] | None = None,
     inject_crash_before_exec: bool = False,
+    dispatch_mode: str = "headless",
+    herdr_runner: herdr.Runner | None = None,
 ) -> SpawnRecord:
     """Commit the intent to spawn, launch in a new process group, then record the pid.
 
@@ -331,6 +349,8 @@ def spawn_worker(
     """
     role = validate_role(policy.role)
     validate_mission_id(mission_id)
+    if dispatch_mode not in DISPATCH_MODES:
+        raise ValueError(f"Unknown dispatch mode: {dispatch_mode!r}")
     if command_override is not None and not (
         command_override and all(isinstance(part, str) for part in command_override)
     ):
@@ -363,12 +383,33 @@ def spawn_worker(
                 "enforcement_grade": grade.value,
                 "prompt_path": str(prompt_path),
                 "command_override": command_override is not None,
+                "dispatch_mode": dispatch_mode,
             },
             role,
         )
 
     if inject_crash_before_exec:
         raise SimulatedCrashBeforeExec(f"Injected crash after SPAWNING commit for {role}")
+
+    if dispatch_mode == "herdr-core":
+        pid, terminal_id = _launch_in_terminal(
+            store, mission_id, role, token, command, work_dir,
+            slot_index=slot_index, base=base, log_path=log_path, runner=herdr_runner,
+        )
+        return SpawnRecord(
+            mission_id=mission_id,
+            role=role,
+            spawn_token=token,
+            harness=policy.harness,
+            provider_family=policy.provider_family,
+            pid=pid or 0,
+            pgid=pid or 0,
+            command=tuple(command),
+            log_path=log_path,
+            prompt_path=prompt_path,
+            terminal_id=terminal_id,
+            dispatch_mode=dispatch_mode,
+        )
 
     try:
         env = {**os.environ, **build_isolated_env(mission_id, role, token, slot_index, base / "tmp")}
@@ -425,6 +466,84 @@ def spawn_worker(
     )
 
 
+def _group_leader_start(pid: int | None) -> str | None:
+    """The start time of ``pid`` if it leads its own group; only then may we signal it."""
+    if not pid:
+        return None
+    info = _process_info(pid)
+    try:
+        return info[1] if info and os.getpgid(pid) == pid else None
+    except OSError:
+        return None
+
+
+def _kill_terminals_by_token(mission_id: str, tokens: set[str], runner: herdr.Runner | None) -> None:
+    for terminal in herdr.list_mission_terminals(mission_id, include_finished=True, runner=runner):
+        if terminal["token"] in tokens:
+            herdr.kill_and_remove_terminal(terminal["terminal_id"], runner=runner)
+
+
+def _launch_in_terminal(
+    store: LedgerStore,
+    mission_id: str,
+    role: str,
+    token: str,
+    command: list[str],
+    work_dir: Path,
+    *,
+    slot_index: int,
+    base: Path,
+    log_path: Path,
+    runner: herdr.Runner | None,
+) -> tuple[int | None, str]:
+    """Start the worker terminal and commit ``WORKER_RUNNING``; leave nothing unrecorded."""
+    try:
+        env = build_isolated_env(mission_id, role, token, slot_index, base / "tmp")
+        # The terminal does not inherit our environment, so pass the isolation on the command.
+        argv = ["/usr/bin/env", *(f"{key}={value}" for key, value in env.items()), *command]
+        started = herdr.run_worker_terminal(
+            argv, cwd=Path(work_dir), mission_id=mission_id, role=role, spawn_token=token,
+            auto_rm=True, runner=runner,
+        )
+    except BaseException as exc:
+        # The terminal may exist even though the call failed. Record FAIL only once we
+        # know it is gone; otherwise the SPAWNING row stays and blocks G1 until reaped.
+        try:
+            _kill_terminals_by_token(mission_id, {token}, runner)
+        except herdr.HerdrError:
+            pass
+        else:
+            _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
+        raise
+
+    terminal_id = started["terminal_id"]
+    try:
+        pid_start = _group_leader_start(started["pid"])
+        pid = started["pid"] if pid_start else None
+        with store.transaction() as tx:
+            if not _is_current_launch(mission_state(tx.events(mission_id)), role, token):
+                raise RuntimeError(f"{role} was reaped or closed during launch; terminal killed")
+            tx.append(
+                mission_id,
+                EventType.WORKER_RUNNING,
+                {
+                    "pid": pid,
+                    "pgid": pid,
+                    "pid_start": pid_start,
+                    "spawn_token": token,
+                    "log_path": str(log_path),
+                    "terminal_id": terminal_id,
+                    "dispatch_mode": "herdr-core",
+                },
+                role,
+            )
+    except BaseException as exc:
+        herdr.kill_and_remove_terminal(terminal_id, runner=runner)
+        _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
+        raise
+    return pid, terminal_id
+
+
 # --- watchdogs --------------------------------------------------------------
 
 
@@ -436,6 +555,53 @@ def _log_signature(path: Path) -> tuple[int, int] | None:
     return stat.st_size, stat.st_mtime_ns
 
 
+def _wait_terminal_worker(
+    record: SpawnRecord,
+    *,
+    wall_timeout_s: float,
+    poll_interval_s: float,
+    runner: herdr.Runner | None,
+) -> WaitOutcome:
+    """Wait for the terminal's program to exit. There is no log, so no stall detection.
+
+    herdr-core owns the processes: no pid is signalled here, because the record carries
+    no start time to tell the worker from a process that reused its number. G1 and
+    ``reap_worker`` check recorded identities and catch survivors.
+    """
+    start = time.monotonic()
+    exit_code, timed_out = None, False
+    while True:
+        remaining = wall_timeout_s - (time.monotonic() - start)
+        if remaining <= 0:
+            timed_out = True
+            break
+        try:
+            result = herdr.wait_terminal(record.terminal_id, timeout_s=min(60.0, remaining), runner=runner)
+        except herdr.HerdrError as exc:
+            hung = isinstance(exc.__cause__, subprocess.TimeoutExpired)
+            if not hung and time.monotonic() - start < wall_timeout_s:
+                raise  # still within budget; the ledger keeps the worker active
+            timed_out = True
+            break
+        if result["reason"] in ("exit", "not_found"):
+            exit_code = result.get("exit_code")
+            break
+        remaining = wall_timeout_s - (time.monotonic() - start)
+        # "status" (stopped working, still running) and "message" (one waiting for the
+        # caller) can both return at once, so do not re-ask immediately.
+        pause = max(poll_interval_s, 1.0) if result["reason"] in ("status", "message") else poll_interval_s
+        time.sleep(max(0.0, min(pause, remaining)))
+    herdr.kill_and_remove_terminal(record.terminal_id, runner=runner)  # raises if it may live
+    return WaitOutcome(
+        role=record.role,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        stalled=False,
+        elapsed_s=time.monotonic() - start,
+        log_path=record.log_path,
+    )
+
+
 def wait_worker(
     record: SpawnRecord,
     proc: subprocess.Popen[Any] | None = None,
@@ -443,11 +609,17 @@ def wait_worker(
     wall_timeout_s: float = 1800.0,
     no_output_stall_s: float = 300.0,
     poll_interval_s: float = 0.05,
+    herdr_runner: herdr.Runner | None = None,
 ) -> WaitOutcome:
     """Block until the worker exits, stalls, or runs out of time; leave no group members.
 
-    ``exit_code`` is None when this process did not launch the worker.
+    ``exit_code`` is None when this process did not launch the worker. A herdr-core
+    worker gets the wall timeout only.
     """
+    if record.dispatch_mode == "herdr-core" and record.terminal_id:
+        return _wait_terminal_worker(
+            record, wall_timeout_s=wall_timeout_s, poll_interval_s=poll_interval_s, runner=herdr_runner
+        )
     proc = proc or _CHILDREN.get(record.pid)
     start = time.monotonic()
     initial = None if proc else _process_info(record.pid)
@@ -494,13 +666,33 @@ def wait_worker(
     )
 
 
-def terminate_losers(records: list[SpawnRecord], winner_role: str) -> list[str]:
-    """Kill every non-winner still running. The caller records the ledger events."""
-    terminated = []
+def terminate_losers(
+    records: list[SpawnRecord], winner_role: str, *, herdr_runner: herdr.Runner | None = None
+) -> list[str]:
+    """Kill every non-winner still running. The caller records the ledger events.
+
+    A herdr-core loser's terminal is discarded even if its program already ended, and
+    its pgid is never signalled: once the terminal is gone the number may belong to an
+    unrelated process. One failure does not stop the others; it is raised at the end.
+    """
+    terminated, errors = [], []
     for record in records:
-        if record.role != winner_role and is_group_alive(record.pgid):
+        if record.role == winner_role:
+            continue
+        killed = False
+        if record.terminal_id or record.dispatch_mode == "herdr-core":
+            if record.terminal_id:
+                try:
+                    killed = herdr.kill_and_remove_terminal(record.terminal_id, runner=herdr_runner)["killed"]
+                except herdr.HerdrError as exc:
+                    errors.append(f"{record.role}: {exc}")
+        elif is_group_alive(record.pgid):
             kill_process_group(record.pgid)
+            killed = True
+        if killed:
             terminated.append(record.role)
+    if errors:
+        raise herdr.HerdrError("; ".join(errors))
     return terminated
 
 
@@ -511,8 +703,9 @@ def reap_worker(
     reason: str,
     *,
     pgid: int | None = None,
+    herdr_runner: herdr.Runner | None = None,
 ) -> None:
-    """Kill every process still running for ``role``, then record ``WORKER_REAP``."""
+    """Kill every process and terminal of ``role``, then record ``WORKER_REAP``."""
     validate_role(role)
     events = store.events(mission_id)
     if not any(e.event_type is EventType.MISSION_INIT for e in events):
@@ -522,6 +715,19 @@ def reap_worker(
         raise ValueError(f"Mission already finished: {mission_id}")
     if role not in state.workers:
         raise ValueError(f"No such worker: {role}")
+
+    if uses_herdr(events, role):
+        # Recorded addresses, then the token labels: a crash between ``run`` and the
+        # RUNNING commit leaves a terminal that only its label identifies.
+        for event in events:
+            if event.role == role and event.event_type is EventType.WORKER_RUNNING:
+                if terminal_id := event.payload.get("terminal_id"):
+                    herdr.kill_and_remove_terminal(terminal_id, runner=herdr_runner)
+        tokens = {
+            e.payload["spawn_token"] for e in events
+            if e.role == role and e.event_type is EventType.WORKER_SPAWNING and e.payload.get("spawn_token")
+        }
+        _kill_terminals_by_token(mission_id, tokens, herdr_runner)
 
     mine = [p for p in recorded_processes(events) if p["role"] == role]
     for process in mine:

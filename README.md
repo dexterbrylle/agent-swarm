@@ -2,7 +2,7 @@
 title: agent-swarm
 eyebrow: MULTI-AGENT CONTROL PLANE
 lead: A Python standard-library control plane (`asw`) and Herdr workspace launcher (`agent-swarm`) for Claude Code, Codex, Antigravity, and Pi. It stores mission state in SQLite WAL and checks four finish gates before a mission closes.
-metrics: Modules=7, Runtime Dependencies=0, Invariants=11, Tests=296
+metrics: Modules=8, Runtime Dependencies=0, Invariants=11, Tests=379
 ---
 
 # agent-swarm
@@ -84,11 +84,11 @@ asw plan --mission-id m-auth \
 	--held-out-bundle /Volumes/Codex/worktrees/m-auth-heldout
 ```
 
-3. Spawn a worker. `asw spawn` writes a `WORKER_SPAWNING` event to the ledger before it starts the worker process.
+3. Spawn a worker. `asw spawn` writes a `WORKER_SPAWNING` event to the ledger before it starts the worker process. Omit `--model` to resolve the model and effort from `[roles.<role>.models.<provider>]` in `agentswarm.toml`. Pass `--dispatch herdr-core` to launch the worker in a managed `herdr-core` terminal that cleans up when finished.
 
 ```bash
-asw spawn --mission-id m-auth --role coder --domain codebase_write \
-	--provider openai --model codex --work-dir /Volumes/Codex/worktrees/m-auth-coder \
+asw spawn --mission-id m-auth --role coder --role-profile worker --domain codebase_write \
+	--provider openai --dispatch herdr-core --work-dir /Volumes/Codex/worktrees/m-auth-coder \
 	--slice "Fix race in src/auth.py"
 ```
 
@@ -130,7 +130,7 @@ asw finish --mission-id m-auth \
 
 Measurement has two active layers today and one open gap.
 
-- **Control-plane correctness and safety.** The test suite in `tests/` runs 296 tests (`uv run pytest -q`, about 16 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, and a 360 KB regex backtracking payload.
+- **Control-plane correctness and safety.** The test suite in `tests/` runs 379 tests (`uv run pytest -q`, about 18 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, a 360 KB regex backtracking payload, and full `herdr-core` terminal spawn, wait, G1, and cleanup paths.
 - **Per-mission operational metrics.** The ledger records `spawns_used`, `tokens_used`, `cost_usd`, worker elapsed time, retry counts per role, and gate results for G1 through G4. `asw watch` displays these numbers live, and `asw finish` writes them to `result.json`.
 - **What is not measured yet.** Live end-to-end LLM wall-clock speed and token-cost savings against a single-agent baseline have not been benchmarked yet. Any speedup estimates in `docs/agent-swarm-plan.md` are design targets, not measured production benchmarks.
 
@@ -164,6 +164,16 @@ Measurement has two active layers today and one open gap.
 - **Laziness Protocol.** Reuse existing evidence when it covers the same claim and inputs.
 - **Test Behavior Not Implementation.** Assert observable behavior through the real entry point.
 
+### Coding discipline (`doctrine/karpathy.md`)
+
+`doctrine/karpathy.md` distills the Karpathy coding rules into four hard gates and five implementation rules:
+
+1. Read existing code and callers before you edit a file.
+2. Scope every change strictly to the requested task, with no opportunistic refactors.
+3. Verify assumptions against real code, types, and configs instead of guessing.
+4. Define concrete, verifiable success criteria before writing code.
+5. Do not build abstractions for hypothetical future problems.
+
 ### `agent-swarm-skill` and playbooks (`skills/`)
 
 `skills/agent-swarm-skill/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/agent-swarm-skill`), Codex (`~/.codex/skills/agent-swarm-skill`), Antigravity (`~/.gemini/config/skills/agent-swarm-skill`), and Pi (`~/.pi/agent/skills/agent-swarm-skill`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), pins any held-out bundle with `asw plan --held-out-bundle`, and picks one of four playbooks under `skills/playbooks/`:
@@ -177,20 +187,21 @@ Measurement has two active layers today and one open gap.
 
 ## Architecture
 
-The `asw` package contains seven Python modules under `src/asw/`. Each module owns one part of the control plane.
+The `asw` package contains eight Python modules under `src/asw/`. Each module owns one part of the control plane.
 
 ```text title="Diagram 1. Control plane and agent CLI layout"
 +----------------------------------------------------------------------------+
-| LEAD (Herdr main pane via `agent-swarm`, or a chat with the `agent-swarm-skill` skill) |
+| LEAD (Herdr main pane via `agent-swarm`, or chat with `agent-swarm-skill`) |
 | Frames the done condition, picks a playbook, and runs `asw` commands.      |
 +-------------------------------------+--------------------------------------+
                                       |
                                       v
 +----------------------------------------------------------------------------+
-| `asw` CONTROL PLANE (src/asw/, 7 standard-library modules, 0 runtime deps) |
+| `asw` CONTROL PLANE (src/asw/, 8 standard-library modules, 0 runtime deps) |
 |  schema.py  Separates WorkerStatus from ClaimVerdict. Serializes JSON.     |
 |  store.py   Writes SQLite WAL events on local disk. Folds mission state.   |
-|  policy.py  Maps providers to CLIs. Builds shared prefixes and tool guards.|
+|  policy.py  Maps providers to CLIs. Resolves role models and tool guards.  |
+|  herdr.py   Wraps `herdr-core` run, ls, wait, read, label, kill, and rm.   |
 |  spawn.py   Commits SPAWNING before launch. Enforces budgets and timeouts. |
 |  verify.py  Replays evidence without an LLM. Runs clean-base G3 and G1-G4. |
 |  guard.py   Wraps untrusted worker text. Flags suspicious output patterns. |
@@ -205,16 +216,16 @@ The `asw` package contains seven Python modules under `src/asw/`. Each module ow
      +------------+    +------------+    +------------+    +------------+
 ```
 
-## Provider routing in `agentswarm.toml`
+## Provider routing and role models in `agentswarm.toml`
 
-Each model family runs on its own agent CLI. That keeps vendor login, tool permissions, and sandboxes native to each CLI.
+Each model family runs on its own agent CLI. Every role (`lead`, `scout`, `worker`, `challenger`, and `judge`) defines `[roles.<role>.models.<provider>]` entries so you can customize the model ID and reasoning effort per CLI.
 
-| Provider family | Agent CLI | Headless command | Runtime guard |
+| Provider family | Agent CLI | Default worker / scout models | Runtime guard |
 | --- | --- | --- | --- |
-| `anthropic` | `claude` | `claude -p --output-format stream-json` | `--allowedTools` and a fail-closed `PreToolUse` hook |
-| `openai` | `codex` | `codex exec --json` | macOS Seatbelt `--sandbox read-only` or `--sandbox workspace-write` |
-| `google` | `agy` | `agy -p --output-format stream-json` | `--sandbox` and an ephemeral `--settings` file |
-| `deepseek` | `pi` | `pi -p --mode json --no-session` | Generated `pi.on("tool_call", ...)` extension |
+| `anthropic` | `claude` | `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5` | `--allowedTools` and a fail-closed `PreToolUse` hook |
+| `openai` | `codex` | `gpt-6.2-sol`, `gpt-6.2-astra` | macOS Seatbelt `--sandbox read-only` or `--sandbox workspace-write` |
+| `google` | `agy` | `gemini-4-neon-medium`, `gemini-4-hydrogen-high`, `gemini-4-carbon-low` | `--sandbox` and an ephemeral `--settings` file |
+| `deepseek` | `pi` | `deepseek-v4-pro`, `deepseek-flash` | Generated `pi.on("tool_call", ...)` extension |
 
 ## What `.squad/` stores
 
@@ -261,13 +272,13 @@ agent-swarm/
 ├── agentswarm.toml      # Default session, worktree root, CLIs, and roles
 ├── doctrine/
 │   ├── worker.md        # Worker contract under 200 tokens
+│   ├── karpathy.md      # Coding discipline gates and surgical change rules
 │   └── principles.md    # Ten one-line engineering rules
 ├── skills/
 │   ├── agent-swarm-skill/SKILL.md  # Skill router for Claude, Codex, Antigravity, and Pi
 │   └── playbooks/       # investigate, implement, arena, and interrogate
-├── src/asw/             # Seven standard-library control-plane modules
-├── tests/               # 296 tests covering invariants I1 through I11
+├── src/asw/             # Eight standard-library control-plane modules
+├── tests/               # 379 tests covering invariants I1 through I11
 ├── docs/                # Architecture spec and Herdr guide
-├── README.md            # Project documentation
-└── README.html          # Self-contained HTML version of README.md
+└── README.md            # Project documentation (render README.html locally via /to-html)
 ```

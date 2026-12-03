@@ -1,6 +1,9 @@
 # Runtime mission state & ledger
 .squad/
 
+# Local-only rendered HTML preview
+README.html
+
 # Python & uv
 .venv/
 __pycache__/
