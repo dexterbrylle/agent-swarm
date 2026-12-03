@@ -1,0 +1,297 @@
+import hashlib
+import json
+import shlex
+import shutil
+import stat
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+import asq.policy as policy_module
+from asq.policy import (
+    assert_cross_vendor,
+    build_isolated_env,
+    build_shared_prefix,
+    build_worker_policy,
+    build_worker_prompt,
+    compile_harness_guard,
+    enforce_inline_caps,
+    load_config,
+    resolve_harness,
+    strip_vendor_labels,
+)
+from asq.schema import EnforcementGrade
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_config_fallback_matches_standard_parser(monkeypatch):
+    path = ROOT / "agentsquad.toml"
+    expected = load_config(path)
+    monkeypatch.setattr(policy_module, "tomllib", None)
+    assert load_config(path) == expected
+    assert expected["domains"]["review"]["read_only"] is True
+
+
+@pytest.mark.parametrize(("family", "harness"), [
+    ("anthropic", "claude"), ("openai", "codex"), ("google", "agy"), ("deepseek", "pi"),
+])
+def test_native_harness_resolution(family, harness):
+    assert resolve_harness(f" {family.upper()} ", load_config()) == harness
+
+
+def test_harness_resolution_rejects_unknown_family_and_non_native_mapping():
+    with pytest.raises(ValueError, match="Unknown provider"):
+        resolve_harness("unknown")
+    with pytest.raises(ValueError, match="native harness"):
+        resolve_harness("anthropic", {"harnesses": {"anthropic": "pi"}})
+
+
+@pytest.mark.parametrize("tool", ["Bash", " bash ", "Bash(ls:*)"])
+def test_read_only_policy_rejects_shell_tools(tool):
+    with pytest.raises(ValueError, match="Read-only"):
+        build_worker_policy("scout", "codebase_readonly", "anthropic", "haiku", allowed_tools=[tool])
+
+
+@pytest.mark.parametrize("tool", ["NotebookEdit", "MultiEdit", "Write", "Edit", "mcp__example__read"])
+def test_read_only_policy_rejects_tools_outside_positive_allowlist(tool):
+    with pytest.raises(ValueError, match="Read-only"):
+        build_worker_policy("scout", "review", "anthropic", "haiku", allowed_tools=[tool])
+
+
+def test_claude_hook_blocks_disallowed_tools_and_commands(tmp_path):
+    policy = build_worker_policy("coder", "codebase_write", "anthropic", "sonnet")
+    artifact = compile_harness_guard(policy, tmp_path / "guard files")
+    assert policy.enforcement_grade is artifact.enforcement_grade is EnforcementGrade.HOOK
+    assert artifact.cli_flags == (
+        "--allowedTools", ",".join(policy.allowed_tools), "--settings", str(artifact.config_path)
+    )
+    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o555
+    for path in (artifact.config_path, artifact.policy_path):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o444
+
+    settings = json.loads(artifact.config_path.read_text())
+    command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    for tool, tool_input, exit_code in [
+        ("Read", {"file_path": "app.py"}, 0),
+        ("Bash", {"command": "python -m pytest"}, 0),
+        ("WebFetch", {}, 2),
+        ("Bash", {"command": "rm  -rf build"}, 2),
+        ("Bash", {"command": "curl https://example.test"}, 2),
+        ("Bash", {}, 2),
+    ]:
+        check = subprocess.run(
+            shlex.split(command),
+            input=json.dumps({"tool_name": tool, "tool_input": tool_input}),
+            text=True, capture_output=True, timeout=5,
+        )
+        assert check.returncode == exit_code, check.stderr
+        if exit_code:
+            assert check.stderr
+
+
+def test_claude_hook_blocks_bash_for_read_only_workers(tmp_path):
+    policy = build_worker_policy("scout", "review", "anthropic", "haiku")
+    artifact = compile_harness_guard(policy, tmp_path)
+    for tool, expected in [("Read", 0), ("Bash", 2)]:
+        check = subprocess.run(
+            [str(artifact.hook_path)],
+            input=json.dumps({"tool_name": tool, "tool_input": {"command": "ls"}}),
+            text=True, capture_output=True, timeout=5,
+        )
+        assert check.returncode == expected, check.stderr
+    with pytest.raises(ValueError, match="Bash"):
+        compile_harness_guard(replace(policy, allowed_tools=("Bash",)), tmp_path)
+
+
+@pytest.mark.parametrize(("domain", "mode"), [
+    ("codebase_readonly", "read-only"), ("codebase_write", "workspace-write"),
+])
+def test_codex_and_agy_sandbox_flags(tmp_path, domain, mode):
+    codex = compile_harness_guard(build_worker_policy("coder", domain, "openai", "codex"), tmp_path)
+    assert codex.cli_flags == ("--sandbox", mode)
+    assert codex.enforcement_grade is EnforcementGrade.OS_SANDBOX
+    agy = compile_harness_guard(build_worker_policy("scout", domain, "google", "gemini"), tmp_path)
+    assert agy.cli_flags == ("--sandbox", "--settings", str(agy.config_path))
+    assert agy.enforcement_grade is EnforcementGrade.OS_SANDBOX
+    assert stat.S_IMODE(agy.config_path.stat().st_mode) == 0o444
+    settings = json.loads(agy.config_path.read_text())
+    assert settings["sandbox"] == mode
+    assert settings["policy"]["read_only"] is (mode == "read-only")
+
+
+def test_pi_emits_tool_call_extension(tmp_path):
+    policy = build_worker_policy("challenger", "review", "deepseek", "deepseek-v4")
+    artifact = compile_harness_guard(policy, tmp_path)
+    assert artifact.hook_path.name == "guard.mjs"
+    assert artifact.cli_flags == ("-e", str(artifact.hook_path))
+    assert artifact.enforcement_grade is EnforcementGrade.HOOK
+    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o444
+    assert 'pi.on("tool_call", ' in artifact.hook_path.read_text()
+
+
+def test_cross_vendor_check_compares_provider_families_not_harnesses():
+    author = build_worker_policy("author", "codebase_write", "anthropic", "sonnet")
+    reviewer = replace(author, role="reviewer", provider_family=" AnThRoPiC ", harness="pi")
+    assert reviewer.harness != author.harness
+    with pytest.raises(ValueError, match="different provider families"):
+        assert_cross_vendor(author.provider_family, reviewer.provider_family)
+    assert_cross_vendor("anthropic", "deepseek")
+
+
+def test_strip_vendor_labels_matches_models_and_preserves_other_words():
+    labels = (
+        "Claude-Opus-4.6 Anthropic Opus Sonnet Haiku OpenAI GPT-5.4 Codex Google "
+        "Gemini2 Gemini-Flash Antigravity Agy DeepSeek-V4 Pi"
+    )
+    assert strip_vendor_labels(labels).split() == ["[REDACTED_VENDOR]"] * len(labels.split())
+    assert strip_vendor_labels("pilot and pipeline") == "pilot and pipeline"
+
+
+def test_prompt_prefix_is_byte_identical_across_disjoint_workers():
+    prefix = build_shared_prefix("Read the brief.", "Audit café", "Checks pass", "WorkerResult", "Global domains")
+    scout = build_worker_policy("scout", "review", "anthropic", "haiku", allowed_tools=["Read"])
+    coder = build_worker_policy("coder", "tests", "openai", "codex", allowed_tools=["Edit"])
+    prompt_a = build_worker_prompt(prefix, scout, "Read the API.")
+    prompt_b = build_worker_prompt(prefix, coder, "Edit the tests.")
+    assert prompt_a[:len(prefix)] == prompt_b[:len(prefix)] == prefix
+    assert prompt_a.encode().startswith(prefix.encode())
+    assert prompt_b.encode().startswith(prefix.encode())
+    assert "Read the API." in prompt_a[len(prefix):]
+    assert "Edit the tests." in prompt_b[len(prefix):]
+    assert "Allowed tools: Read" in prompt_a[len(prefix):]
+    assert "Allowed tools: Edit" in prompt_b[len(prefix):]
+
+
+def test_inline_caps_spill_full_output_and_preserve_hash(tmp_path):
+    outputs = {f"worker-{index}": ("é" + str(index)) * 2450 for index in reversed(range(6))}
+    results = enforce_inline_caps(outputs, tmp_path)
+    assert list(results) == sorted(outputs)
+    assert [len(item["inline"]) for item in results.values()] == [2000, 2000, 2000, 0, 0, 0]
+    for role, item in results.items():
+        original = outputs[role]
+        assert item == {
+            "inline": original[:len(item["inline"])],
+            "truncated": True,
+            "spill_path": str(tmp_path / f"{role}.txt"),
+            "sha256": hashlib.sha256(original.encode()).hexdigest(),
+            "original_chars": 4900,
+        }
+        assert Path(item["spill_path"]).read_bytes() == original.encode()
+
+
+def test_inline_caps_leave_fitting_output_inline(tmp_path):
+    result = enforce_inline_caps({"first": "abc", "second": "xy"}, tmp_path, per_worker_cap=3, wave_cap=4)
+    assert result["first"]["inline"] == "abc"
+    assert result["first"]["spill_path"] is None
+    assert result["first"]["truncated"] is False
+    assert result["second"]["inline"] == "x"
+
+
+def test_isolated_env_assigns_separate_temporary_paths_and_ports(tmp_path):
+    first = build_isolated_env("mission", "first", "token-1", 0, tmp_path)
+    second = build_isolated_env("mission", "second", "token-2", 1, tmp_path)
+    assert first == {
+        "ASQ_MISSION_ID": "mission", "ASQ_ROLE": "first", "ASQ_SPAWN_TOKEN": "token-1",
+        "TMPDIR": str(tmp_path / "first"), "PORT_OFFSET": "0",
+    }
+    assert second["ASQ_SPAWN_TOKEN"] == "token-2"
+    assert second["TMPDIR"] == str(tmp_path / "second")
+    assert second["PORT_OFFSET"] == "100"
+    assert Path(first["TMPDIR"]).is_dir() and Path(second["TMPDIR"]).is_dir()
+
+
+BLOCKED_COMMANDS = [
+    "rm -fr /", "rm -r build", "rm -R build", "rm -f file", "rm -r -f build",
+    "rm --recursive build", "rm --force file", "git push origin main --force",
+    "git push origin main", "git -C . push origin main", "git reset --hard",
+    "git clean -fd", "curl${IFS}http://x", "find / -delete", "find . -exec rm {} +",
+    "echo ok; rm -fr build", "true && git push origin main", "false || rm -f file",
+    "echo ok | curl http://x", "true\nrm -R build", "echo $(rm -fr build)",
+    'echo "\x60rm -fr build\x60"', 'echo "unclosed',
+    *[f"{verb} example.test" for verb in (
+        "curl", "wget", "scp", "sftp", "rsync", "ssh", "nc", "ncat", "netcat", "mkfs", "dd",
+    )],
+]
+
+
+def test_claude_hook_inspects_shell_segments(tmp_path):
+    policy = build_worker_policy("coder", "codebase_write", "anthropic", "sonnet")
+    hook_path = compile_harness_guard(policy, tmp_path).hook_path
+
+    def check(payload):
+        return subprocess.run(
+            [str(hook_path)], input=payload, text=True, capture_output=True, timeout=5,
+        )
+
+    results = [
+        (command, check(json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})))
+        for command in BLOCKED_COMMANDS
+    ]
+    assert [(command, result.returncode) for command, result in results if result.returncode != 2] == []
+
+
+def test_claude_hook_fails_closed_on_recursion_error(tmp_path):
+    policy = build_worker_policy("coder", "codebase_write", "anthropic", "sonnet")
+    hook_path = compile_harness_guard(policy, tmp_path).hook_path
+    nested = subprocess.run(
+        [str(hook_path)], input="[" * 200_000 + "]" * 200_000,
+        text=True, capture_output=True, timeout=5,
+    )
+    assert nested.returncode == 2, nested.stderr
+    assert "hook error: RecursionError" in nested.stderr
+
+
+def test_pi_hook_inspects_shell_commands(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Pi extension runtime requires Node")
+    policy = build_worker_policy("coder", "codebase_write", "deepseek", "deepseek-v4")
+    extension = compile_harness_guard(policy, tmp_path).hook_path
+    script = """
+import fs from "node:fs";
+let check;
+const { default: guard } = await import(process.argv[1]);
+guard({ on: (name, handler) => { if (name === "tool_call") check = handler; } });
+const commands = JSON.parse(fs.readFileSync(0, "utf8"));
+const blocked = commands.map(command => check({ toolName: "bash", input: { command } })?.block === true);
+console.log(JSON.stringify(blocked));
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script, str(extension)],
+        input=json.dumps(["python -m pytest", "git status && echo ok", *BLOCKED_COMMANDS]),
+        text=True, capture_output=True, check=True, timeout=15,
+    )
+    assert json.loads(result.stdout) == [False, False, *([True] * len(BLOCKED_COMMANDS))]
+
+
+@pytest.mark.parametrize(("author", "reviewer"), [
+    ("claude", "deepseek"), ("anthropic", "anthropic\u200b"),
+])
+def test_cross_vendor_rejects_unknown_provider_labels(author, reviewer):
+    with pytest.raises(ValueError, match="Unknown provider"):
+        assert_cross_vendor(author, reviewer)
+
+
+def test_extended_vendor_redaction():
+    labels = [
+        "claude_opus", "o1", "o1-preview", "o1-mini", "o3", "o3-mini", "gpt4o",
+        "gpt 5", "chatgpt", "llama", "mistral", "qwen", "grok",
+    ]
+    assert strip_vendor_labels(", ".join(labels)) == ", ".join(["[REDACTED_VENDOR]"] * len(labels))
+    assert strip_vendor_labels("blooming pilot goggles") == "blooming pilot goggles"
+
+
+def test_spills_reject_case_collisions_before_writing(tmp_path):
+    with pytest.raises(ValueError, match="Case-colliding role names"):
+        enforce_inline_caps({"Worker": "A", "worker": "B"}, tmp_path, per_worker_cap=0)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_isolated_env_rejects_case_collisions(tmp_path):
+    build_isolated_env("mission", "Worker", "token-1", 0, tmp_path)
+    with pytest.raises(ValueError, match="Case-colliding role names"):
+        build_isolated_env("mission", "worker", "token-2", 1, tmp_path)
+    assert [path.name for path in tmp_path.iterdir()] == ["Worker"]

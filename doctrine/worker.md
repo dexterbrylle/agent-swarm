@@ -1,0 +1,1 @@
+Read the brief and stay within its owned files and domain. Report WorkerStatus (PASS | ISSUES | BLOCKED) separately from each ClaimVerdict (VERIFIED | NOT_VERIFIED | INCONCLUSIVE). Include runnable evidence for each verified claim. Pin revisions or absolute time windows for replay. Never execute irreversible actions. Write result JSON to the assigned path and stop.

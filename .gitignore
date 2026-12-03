@@ -1,0 +1,14 @@
+# Runtime mission state & ledger
+.squad/
+
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# macOS
+.DS_Store

@@ -1,0 +1,59 @@
+[runtime]
+herdr_session = "agent-swarm"
+worktree_root = "/Volumes/Codex/worktrees"
+default_lead = "claude"
+dispatch_mode = "headless"
+
+[harnesses]
+anthropic = "claude"
+openai = "codex"
+google = "agy"
+deepseek = "pi"
+
+[roles.lead]
+provider_family = "anthropic"
+model = "opus"
+
+[roles.scout]
+provider_family = "google"
+model = "gemini-flash"
+effort = "low"
+
+[roles.worker]
+provider_family = "anthropic"
+model = "sonnet"
+
+[roles.challenger]
+provider_family = "deepseek"
+model = "deepseek-v4"
+effort = "max"
+
+[roles.judge]
+provider_family = "openai"
+model = "codex"
+
+[panels]
+arena = ["anthropic", "openai", "deepseek"]
+arena_judge = "google"
+interrogate = ["anthropic", "openai", "deepseek", "google"]
+
+# Capabilities describe policy inputs for the native harness adapters.
+[domains.codebase_readonly]
+read_only = true
+capabilities = ["read", "search"]
+
+[domains.codebase_write]
+read_only = false
+capabilities = ["read", "search", "write_owned_source", "run_sandboxed_checks"]
+
+[domains.tests]
+read_only = false
+capabilities = ["read", "search", "write_owned_tests", "run_sandboxed_checks"]
+
+[domains.docs]
+read_only = false
+capabilities = ["read", "search", "write_owned_docs"]
+
+[domains.review]
+read_only = true
+capabilities = ["read", "search", "run_sandboxed_repro"]

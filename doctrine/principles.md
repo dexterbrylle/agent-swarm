@@ -1,0 +1,10 @@
+- **Attack the Premise.** After two failed fixes on the same gate, stop and revisit the premise.
+- **Prove It Works.** Run a check that could disprove the claim and capture the result.
+- **Fix Root Causes.** Trace a symptom to the first violated assumption and fix it there.
+- **Boundary Discipline.** Keep each worker within its assigned files, domain, and tools.
+- **Separate Before Serializing.** Record execution status and claim verdict as distinct fields.
+- **Guard the Context Window.** Keep 2K per worker and 6K per wave inline. Spill the rest to disk.
+- **Subtract Before You Add.** Reuse or remove existing machinery before introducing another component.
+- **Sequence Verifiable Units.** Give each wave a testable outcome and order waves by dependency.
+- **Laziness Protocol.** Reuse existing evidence when it covers the same claim and inputs.
+- **Test Behavior Not Implementation.** Assert observable outcomes through the normal entry point.
