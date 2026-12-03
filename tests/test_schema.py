@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from asw.policy import load_config
 from asw.schema import (
     DECISIONS_TSV_HEADER,
     ClaimVerdict,
@@ -135,6 +136,25 @@ def test_worker_doctrine_fits_prompt_budget():
     doctrine = (ROOT / "doctrine/worker.md").read_text(encoding="utf-8")
     assert 0 < len(doctrine.split()) <= 130
     assert len(re.findall(r"\w+|[^\w\s]", doctrine)) < 200
+
+
+def test_karpathy_doctrine_exists_and_is_linked():
+    doctrine = (ROOT / "doctrine/karpathy.md").read_text(encoding="utf-8")
+    assert 0 < len(doctrine.strip().splitlines()) <= 60
+    assert "(karpathy.md)" in (ROOT / "doctrine/principles.md").read_text(encoding="utf-8")
+
+
+def test_agentswarm_config_has_models_for_every_role_and_provider():
+    config = load_config(ROOT / "agentswarm.toml")
+    for role in ("lead", "scout", "worker", "challenger", "judge"):
+        role_config = config["roles"][role]
+        assert role_config["provider_family"] in config["harnesses"]
+        assert role_config["model"]
+        models = role_config["models"]
+        assert set(models) == {"anthropic", "openai", "google", "deepseek"}
+        for settings in models.values():
+            assert isinstance(settings["model"], str) and settings["model"]
+            assert settings["effort"] in {"low", "medium", "high", "max"}
 
 
 def test_agentswarm_uses_native_harnesses_and_herdr_defaults():

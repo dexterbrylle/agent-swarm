@@ -8,3 +8,4 @@
 - **Sequence Verifiable Units.** Give each wave a testable outcome and order waves by dependency.
 - **Laziness Protocol.** Reuse existing evidence when it covers the same claim and inputs.
 - **Test Behavior Not Implementation.** Assert observable outcomes through the normal entry point.
+- **Coding Discipline.** Follow [Karpathy coding discipline](karpathy.md) when you change code.

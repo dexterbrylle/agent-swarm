@@ -20,6 +20,7 @@ from asw.policy import (
     enforce_inline_caps,
     load_config,
     resolve_harness,
+    resolve_role_model,
     strip_vendor_labels,
 )
 from asw.schema import EnforcementGrade
@@ -29,10 +30,57 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_config_fallback_matches_standard_parser(monkeypatch):
     path = ROOT / "agentswarm.toml"
-    expected = load_config(path)
+    tomllib = pytest.importorskip("tomllib")
+    expected = tomllib.loads(path.read_text(encoding="utf-8"))
     monkeypatch.setattr(policy_module, "tomllib", None)
     assert load_config(path) == expected
     assert expected["domains"]["review"]["read_only"] is True
+
+
+@pytest.mark.parametrize("role", ["lead", "scout", "worker", "challenger", "judge"])
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "google", "deepseek"])
+def test_resolve_role_model_uses_provider_settings(role, provider):
+    config = load_config(ROOT / "agentswarm.toml")
+    settings = config["roles"][role]["models"][provider]
+    assert resolve_role_model(role, f" {provider.upper()} ", config=config) == (
+        provider, settings["model"], settings["effort"],
+    )
+
+
+def test_resolve_role_model_overrides_take_precedence():
+    assert resolve_role_model("worker", "openai", model_override="custom", effort_override="") == (
+        "openai", "custom", "",
+    )
+    assert resolve_role_model("worker", "openai", effort_override="max") == ("openai", "codex", "max")
+    assert resolve_role_model("worker", "openai", model_override="custom") == ("openai", "custom", "medium")
+
+
+def test_resolve_role_model_supports_legacy_role_defaults():
+    config = {"roles": {"worker": {"provider_family": "anthropic", "model": "sonnet", "effort": "high"}}}
+    assert resolve_role_model("worker", config=config) == ("anthropic", "sonnet", "high")
+    assert resolve_role_model("coder", "openai", config=config, model_override="custom") == (
+        "openai", "custom", "high",
+    )
+    with pytest.raises(ValueError, match="Unknown role profile"):
+        resolve_role_model("coder", "openai", config=config)
+    with pytest.raises(ValueError, match="No model configured for role 'worker' and provider 'openai'"):
+        resolve_role_model("worker", "openai", config=config)
+
+
+def test_resolve_role_model_validates_the_native_harness():
+    config = load_config(ROOT / "agentswarm.toml")
+    config["harnesses"]["openai"] = "pi"
+    with pytest.raises(ValueError, match="openai requires its native harness codex"):
+        resolve_role_model("worker", "openai", config=config)
+
+
+def test_build_worker_policy_resolves_configured_model_and_effort():
+    policy = build_worker_policy("worker", "codebase_write", "openai", model=None)
+    assert (policy.provider_family, policy.harness, policy.model, policy.effort) == (
+        "openai", "codex", "codex", "medium",
+    )
+    policy = build_worker_policy("coder", "codebase_write", "google", role_profile="worker", effort="max")
+    assert (policy.role, policy.model, policy.effort) == ("coder", "gemini-pro", "max")
 
 
 @pytest.mark.parametrize(("family", "harness"), [

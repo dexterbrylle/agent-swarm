@@ -2,7 +2,7 @@
 herdr_session = "agent-swarm"
 worktree_root = "/Volumes/Codex/worktrees"
 default_lead = "claude"
-dispatch_mode = "headless"
+dispatch_mode = "headless" # Valid modes: "headless", "herdr-core", and "interactive".
 
 [harnesses]
 anthropic = "claude"
@@ -14,23 +14,103 @@ deepseek = "pi"
 provider_family = "anthropic"
 model = "opus"
 
+[roles.lead.models.anthropic]
+model = "opus"
+effort = "high"
+
+[roles.lead.models.openai]
+model = "codex"
+effort = "high"
+
+[roles.lead.models.google]
+model = "gemini-pro"
+effort = "high"
+
+[roles.lead.models.deepseek]
+model = "deepseek-v4"
+effort = "high"
+
 [roles.scout]
 provider_family = "google"
 model = "gemini-flash"
+effort = "low"
+
+[roles.scout.models.anthropic]
+model = "haiku"
+effort = "low"
+
+[roles.scout.models.openai]
+model = "codex"
+effort = "low"
+
+[roles.scout.models.google]
+model = "gemini-flash"
+effort = "low"
+
+[roles.scout.models.deepseek]
+model = "deepseek-v4"
 effort = "low"
 
 [roles.worker]
 provider_family = "anthropic"
 model = "sonnet"
 
+[roles.worker.models.anthropic]
+model = "sonnet"
+effort = "high"
+
+[roles.worker.models.openai]
+model = "codex"
+effort = "medium"
+
+[roles.worker.models.google]
+model = "gemini-pro"
+effort = "medium"
+
+[roles.worker.models.deepseek]
+model = "deepseek-v4"
+effort = "high"
+
 [roles.challenger]
 provider_family = "deepseek"
+model = "deepseek-v4"
+effort = "max"
+
+[roles.challenger.models.anthropic]
+model = "opus"
+effort = "high"
+
+[roles.challenger.models.openai]
+model = "codex"
+effort = "high"
+
+[roles.challenger.models.google]
+model = "gemini-pro"
+effort = "high"
+
+[roles.challenger.models.deepseek]
 model = "deepseek-v4"
 effort = "max"
 
 [roles.judge]
 provider_family = "openai"
 model = "codex"
+
+[roles.judge.models.anthropic]
+model = "opus"
+effort = "high"
+
+[roles.judge.models.openai]
+model = "codex"
+effort = "high"
+
+[roles.judge.models.google]
+model = "gemini-pro"
+effort = "high"
+
+[roles.judge.models.deepseek]
+model = "deepseek-v4"
+effort = "high"
 
 [panels]
 arena = ["anthropic", "openai", "deepseek"]

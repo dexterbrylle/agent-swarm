@@ -123,6 +123,41 @@ def resolve_harness(provider_family: str, config: dict[str, Any] | None = None) 
     return harness
 
 
+def resolve_role_model(
+    role_profile: str,
+    provider_family: str | None = None,
+    *,
+    config: dict[str, Any] | None = None,
+    model_override: str | None = None,
+    effort_override: str | None = None,
+) -> tuple[str, str, str | None]:
+    """Resolve a role's model and effort for a native provider."""
+    config = load_config() if config is None else config
+    roles = config.get("roles", {})
+    role_config = roles.get(role_profile)
+    if role_config is None:
+        if not (provider_family and model_override):
+            raise ValueError(f"Unknown role profile: {role_profile!r}")
+        role_config = roles.get("worker", {})
+
+    default_provider = role_config.get("provider_family")
+    selected_provider = provider_family or default_provider
+    if not selected_provider:
+        raise ValueError(f"No provider configured for role {role_profile!r}")
+    provider = _canonical_provider(selected_provider)
+    resolve_harness(provider, config)
+    provider_model = role_config.get("models", {}).get(provider, {})
+    default_model = role_config.get("model") if provider == default_provider else None
+    model = model_override or provider_model.get("model") or default_model
+    if not model:
+        raise ValueError(f"No model configured for role {role_profile!r} and provider {provider!r}")
+
+    effort = provider_model.get("effort", role_config.get("effort"))
+    if effort_override is not None:
+        effort = effort_override
+    return provider, model, effort
+
+
 def assert_cross_vendor(author_provider_family: str, reviewer_provider_family: str) -> None:
     author = _canonical_provider(author_provider_family)
     reviewer = _canonical_provider(reviewer_provider_family)
@@ -156,14 +191,19 @@ def build_worker_policy(
     role: str,
     domain: str,
     provider_family: str,
-    model: str,
+    model: str | None = None,
     *,
+    role_profile: str | None = None,
     config: dict[str, Any] | None = None,
     effort: str | None = None,
     worktree_path: Path | None = None,
     allowed_tools: list[str] | tuple[str, ...] | None = None,
 ) -> WorkerPolicy:
     config = load_config() if config is None else config
+    if model is None:
+        provider_family, model, effort = resolve_role_model(
+            role_profile or role, provider_family, config=config, effort_override=effort,
+        )
     harness = resolve_harness(provider_family, config)
     try:
         profile = config["domains"][domain]
