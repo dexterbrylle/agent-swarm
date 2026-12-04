@@ -18,5 +18,8 @@ dev = ["pytest>=8.0"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/asw"]
 
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml", "uv.lock", "Makefile"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -94,4 +94,4 @@ def test_finish_rejects_malformed_config_prefixes(capsys, squad, tmp_path, value
 
 
 def test_repo_config_declares_verify_prefixes():
-    assert load_config(REPO / "agentswarm.toml")["verify"] == {"allowed_prefixes": ["src/"]}
+    assert load_config(REPO / "src/asw/data/agentswarm.toml")["verify"] == {"allowed_prefixes": ["src/"]}

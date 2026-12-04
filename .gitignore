@@ -13,5 +13,10 @@ __pycache__/
 dist/
 build/
 
+venv/
+
+# Local config override (bundled default: src/asw/data/agentswarm.toml)
+/agentswarm.toml
+
 # macOS
 .DS_Store

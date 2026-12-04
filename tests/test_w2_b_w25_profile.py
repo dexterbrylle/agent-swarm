@@ -19,7 +19,7 @@ def run(capsys, *args):
 # "coder-a" has its own table without a harness: only the explicit profile can select pi for it.
 @pytest.mark.parametrize("role", ["coder-x", "coder-a"])
 def test_spawn_uses_the_role_profile_harness(tmp_path, capsys, role):
-    source = (Path(__file__).resolve().parents[1] / "agentswarm.toml").read_text(encoding="utf-8")
+    source = (Path(__file__).resolve().parents[1] / "src/asw/data/agentswarm.toml").read_text(encoding="utf-8")
     config = tmp_path / "agentswarm.toml"
     config.write_text(
         source.replace("[roles.worker]\n", '[roles.worker]\nharness = "pi"\n')

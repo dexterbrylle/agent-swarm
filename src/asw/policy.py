@@ -5,13 +5,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import shlex
 import sys
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, Mapping
 
 from .schema import EnforcementGrade, to_canonical_json
 
@@ -104,10 +106,45 @@ def _load_basic_toml(text: str) -> dict[str, Any]:
     return result
 
 
-def load_config(config_path: Path | None = None) -> dict[str, Any]:
-    path = Path("agentswarm.toml") if config_path is None else config_path
-    source = path.read_text(encoding="utf-8")
+def _parse_toml(source: str) -> dict[str, Any]:
     return tomllib.loads(source) if tomllib is not None else _load_basic_toml(source)
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Tables merge key by key; any other value (arrays included) replaces."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def resolve_config(
+    cwd: Path, explicit: Path | None = None, env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """The bundled default under ``explicit``, or else under the user file then ``cwd``'s."""
+    bundled = resources.files("asw") / "data" / "agentswarm.toml"
+    config = _parse_toml(bundled.read_text(encoding="utf-8"))
+    if explicit is not None:
+        layers = [Path(explicit)]
+    else:
+        env = os.environ if env is None else env
+        xdg = env.get("XDG_CONFIG_HOME")
+        base = Path(xdg) if xdg else Path(env.get("HOME") or Path.home()) / ".config"
+        optional = (base / "agent-swarm" / "agentswarm.toml", Path(cwd) / "agentswarm.toml")
+        layers = [path for path in optional if path.is_file()]
+    for path in layers:
+        config = _deep_merge(config, load_config(path))
+    return config
+
+
+def load_config(config_path: Path | None = None) -> dict[str, Any]:
+    """One file as written, or the resolved layered config when no path is given."""
+    if config_path is None:
+        return resolve_config(Path.cwd())
+    return _parse_toml(config_path.read_text(encoding="utf-8"))
 
 
 def verify_allowed_prefixes(config: dict[str, Any]) -> tuple[str, ...] | None:

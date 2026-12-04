@@ -24,7 +24,7 @@ from asw import cli, herdr, spawn, store as store_module
 from asw.schema import EventType, to_canonical_json
 from asw.store import LedgerStore
 
-CONFIG = str(Path(__file__).resolve().parents[1] / "agentswarm.toml")
+CONFIG = str(Path(__file__).resolve().parents[1] / "src/asw/data/agentswarm.toml")
 SLEEP = "import time; time.sleep(30)"
 PASS_COMMAND = [sys.executable, "-c", "pass"]
 

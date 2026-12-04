@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_config_fallback_matches_standard_parser(monkeypatch):
-    path = ROOT / "agentswarm.toml"
+    path = ROOT / "src/asw/data/agentswarm.toml"
     tomllib = pytest.importorskip("tomllib")
     expected = tomllib.loads(path.read_text(encoding="utf-8"))
     monkeypatch.setattr(policy_module, "tomllib", None)
@@ -40,7 +40,7 @@ def test_config_fallback_matches_standard_parser(monkeypatch):
 @pytest.mark.parametrize("role", ["lead", "scout", "worker", "challenger", "judge"])
 @pytest.mark.parametrize("provider", ["anthropic", "openai", "google", "deepseek"])
 def test_resolve_role_model_uses_provider_settings(role, provider):
-    config = load_config(ROOT / "agentswarm.toml")
+    config = load_config(ROOT / "src/asw/data/agentswarm.toml")
     settings = config["roles"][role]["models"][provider]
     assert resolve_role_model(role, f" {provider.upper()} ", config=config) == (
         provider, settings["model"], settings["effort"],
@@ -68,7 +68,7 @@ def test_resolve_role_model_supports_legacy_role_defaults():
 
 
 def test_resolve_role_model_validates_the_configured_harness():
-    config = load_config(ROOT / "agentswarm.toml")
+    config = load_config(ROOT / "src/asw/data/agentswarm.toml")
     config["harnesses"]["openai"] = "claude"
     with pytest.raises(ValueError, match="openai.*claude"):
         resolve_role_model("worker", "openai", config=config)
@@ -84,7 +84,7 @@ def test_build_worker_policy_resolves_configured_model_and_effort():
 
 
 def test_strip_vendor_labels_redacts_configured_models():
-    config = load_config(ROOT / "agentswarm.toml")
+    config = load_config(ROOT / "src/asw/data/agentswarm.toml")
     for role in config["roles"].values():
         for settings in role["models"].values():
             assert strip_vendor_labels(settings["model"]) == "[REDACTED_VENDOR]"
@@ -162,7 +162,7 @@ def test_claude_hook_blocks_bash_for_read_only_workers(tmp_path):
         compile_harness_guard(replace(policy, allowed_tools=("Bash",)), tmp_path)
 
 
-@pytest.mark.parametrize("domain", load_config(ROOT / "agentswarm.toml")["domains"])
+@pytest.mark.parametrize("domain", load_config(ROOT / "src/asw/data/agentswarm.toml")["domains"])
 def test_w2_c1_claude_can_submit_structured_output_in_every_domain(tmp_path, domain):
     policy = build_worker_policy("scout", domain, "anthropic", "haiku")
     artifact = compile_harness_guard(policy, tmp_path)

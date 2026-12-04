@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from importlib import resources
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -22,7 +23,7 @@ from asw.policy import (
     build_shared_prefix,
     build_worker_policy,
     build_worker_prompt,
-    load_config,
+    resolve_config,
     resolve_harness,
     enforce_inline_caps,
     resolve_role_model,
@@ -718,11 +719,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _config(path: str | None) -> dict[str, Any]:
-    """``--config``, else agentswarm.toml in the cwd, else the one in the repo root."""
-    if path:
-        return load_config(Path(path))
-    local = Path("agentswarm.toml")
-    return load_config(local if local.is_file() else Path(__file__).resolve().parents[2] / local)
+    """The layered config; ``path`` is ``--config``."""
+    return resolve_config(Path.cwd(), Path(path) if path else None)
 
 
 def _checklist_rows(entries: list[str]) -> list[dict[str, Any]]:
@@ -899,7 +897,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         state = _state_in(tx, args.mission_id)
         spawn_check(tx.events(args.mission_id))  # refuse before writing any file
     store.spawn_check = spawn_check  # and again under the lock that records the spawn
-    doctrine = Path(__file__).resolve().parents[2] / "doctrine" / "worker.md"
+    doctrine = resources.files("asw") / "data" / "doctrine" / "worker.md"
     prefix = build_shared_prefix(
         doctrine.read_text(encoding="utf-8"),
         state.objective,
@@ -1153,18 +1151,11 @@ def main(argv: list[str] | None = None) -> int:
 # --- agent-swarm launcher ---------------------------------------------------
 
 
-def _runtime_config(cwd: Path) -> dict[str, str]:
-    """``[runtime]`` from agentswarm.toml in ``cwd`` or the repo root, over defaults."""
+def _runtime_config(cwd: Path, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``[runtime]`` from the layered config, over defaults."""
     config = {"herdr_session": DEFAULT_SESSION, "default_lead": "claude"}
-    try:
-        import tomllib  # Python 3.11+
-    except ImportError:
-        return config
-    for path in (cwd / "agentswarm.toml", Path(__file__).resolve().parents[2] / "agentswarm.toml"):
-        if path.is_file():
-            runtime = tomllib.loads(path.read_text(encoding="utf-8")).get("runtime", {})
-            config.update({key: runtime[key] for key in config if key in runtime})
-            break
+    runtime = resolve_config(cwd, env=env).get("runtime", {})
+    config.update({key: runtime[key] for key in config if key in runtime})
     return config
 
 
@@ -1183,18 +1174,16 @@ def build_launch_plan(
     env: Mapping[str, str],
     cwd: Path,
 ) -> dict[str, Any]:
-    """Describe the launch without touching anything but agentswarm.toml."""
-    config = _runtime_config(cwd)
+    """Describe the launch without touching anything but the config files."""
+    config = _runtime_config(cwd, env)
     lead = lead or config["default_lead"]
     if lead not in LEADS:
         raise ValueError(f"Unsupported lead {lead!r}; choose one of {', '.join(LEADS)}")
     mode = detect_mode(env)
     session = config["herdr_session"]
     squad_path = str((cwd / squad_dir).resolve())
-    # The new pane may not inherit this environment, so name the interpreter and source root.
+    # The new pane may not inherit this environment, so name the interpreter.
     watch_argv = [
-        "env",
-        f"PYTHONPATH={Path(__file__).resolve().parents[1]}",
         sys.executable,
         "-m",
         "asw.cli",

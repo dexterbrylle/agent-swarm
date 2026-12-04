@@ -127,19 +127,19 @@ def test_decision_tsv_rejects_non_string_fields():
 
 
 def test_worker_doctrine_fits_prompt_budget():
-    doctrine = (ROOT / "doctrine/worker.md").read_text(encoding="utf-8")
+    doctrine = (ROOT / "src/asw/data/doctrine/worker.md").read_text(encoding="utf-8")
     assert 0 < len(doctrine.split()) <= 130
     assert len(re.findall(r"\w+|[^\w\s]", doctrine)) < 200
 
 
 def test_karpathy_doctrine_exists_and_is_linked():
-    doctrine = (ROOT / "doctrine/karpathy.md").read_text(encoding="utf-8")
+    doctrine = (ROOT / "src/asw/data/doctrine/karpathy.md").read_text(encoding="utf-8")
     assert 0 < len(doctrine.strip().splitlines()) <= 60
-    assert "(karpathy.md)" in (ROOT / "doctrine/principles.md").read_text(encoding="utf-8")
+    assert "(karpathy.md)" in (ROOT / "src/asw/data/doctrine/principles.md").read_text(encoding="utf-8")
 
 
 def test_agentswarm_config_has_models_for_every_role_and_provider():
-    config = load_config(ROOT / "agentswarm.toml")
+    config = load_config(ROOT / "src/asw/data/agentswarm.toml")
     defaults = {
         "lead": ("anthropic", "claude-opus-5-5", "high"),
         "scout": ("anthropic", "claude-sonnet-5-5", "medium"),
@@ -167,7 +167,7 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
 
 def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
     tomllib = pytest.importorskip("tomllib")
-    config = tomllib.loads((ROOT / "agentswarm.toml").read_text(encoding="utf-8"))
+    config = tomllib.loads((ROOT / "src/asw/data/agentswarm.toml").read_text(encoding="utf-8"))
     assert config["runtime"]["herdr_session"] == "agent-swarm"
     assert config["runtime"]["worktree_root"] == "/Volumes/Codex/worktrees"
     assert config["harnesses"] == {

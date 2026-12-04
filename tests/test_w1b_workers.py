@@ -147,6 +147,7 @@ def test_f2_pi_spawn_uses_default_model(mission, tmp_path, capsys, fake_harness,
     if from_config:
         config = tmp_path / "agentswarm.toml"
         config.write_text('[roles.scout]\nprovider_family = "deepseek"\nmodel = "default"\n'
+                          '[roles.scout.models.deepseek]\nmodel = "default"\n'
                           '[domains.codebase_readonly]\nread_only = true\n')
         model_flags = ["--config", str(config)]
     else:
