@@ -27,12 +27,13 @@ _NATIVE_HARNESSES = {
     "google": "agy",
     "deepseek": "pi",
 }
-_GRADES = {
+_READ_ONLY_GRADES = {
     "claude": EnforcementGrade.HOOK,
     "codex": EnforcementGrade.OS_SANDBOX,
     "pi": EnforcementGrade.HOOK,
-    "agy": EnforcementGrade.OS_SANDBOX,
+    "agy": EnforcementGrade.HOOK,
 }
+_PI_READ_ONLY_TOOLS = ("read", "grep", "find", "ls")
 _VENDOR_LABEL = re.compile(
     r"(?<![^\W_])(?:claude|anthropic|opus|sonnet|haiku|openai|gpt(?:[ \t]*\d+\w*|(?=[-_]))|"
     r"codex|google|gemini\w*|antigravity|agy|deepseek\w*|pi|o[13]|chatgpt|llama|"
@@ -136,11 +137,16 @@ def _canonical_provider(provider_family: str) -> str:
     return family
 
 
-def resolve_harness(provider_family: str, config: dict[str, Any] | None = None) -> str:
+def resolve_harness(
+    provider_family: str, config: dict[str, Any] | None = None, *, role_profile: str | None = None,
+) -> str:
     family = _canonical_provider(provider_family)
-    harness = _NATIVE_HARNESSES[family]
-    if config is not None and config.get("harnesses", {}).get(family, harness) != harness:
-        raise ValueError(f"{family} requires its native harness {harness}")
+    native = _NATIVE_HARNESSES[family]
+    config = {} if config is None else config
+    role_config = config.get("roles", {}).get(role_profile, {})
+    harness = role_config.get("harness", config.get("harnesses", {}).get(family, native))
+    if harness not in (native, "pi"):
+        raise ValueError(f"Provider family {family!r} cannot use harness {harness!r}")
     return harness
 
 
@@ -152,7 +158,7 @@ def resolve_role_model(
     model_override: str | None = None,
     effort_override: str | None = None,
 ) -> tuple[str, str, str | None]:
-    """Resolve a role's model and effort for a native provider."""
+    """Resolve a role's model and effort for a provider family."""
     config = load_config() if config is None else config
     roles = config.get("roles", {})
     role_config = roles.get(role_profile)
@@ -166,7 +172,7 @@ def resolve_role_model(
     if not selected_provider:
         raise ValueError(f"No provider configured for role {role_profile!r}")
     provider = _canonical_provider(selected_provider)
-    resolve_harness(provider, config)
+    resolve_harness(provider, config, role_profile=role_profile)
     provider_model = role_config.get("models", {}).get(provider, {})
     default_model = role_config.get("model") if provider == default_provider else None
     model = model_override or provider_model.get("model") or default_model
@@ -208,6 +214,14 @@ def _check_read_only_tools(tools: tuple[str, ...]) -> None:
             raise ValueError(f"Read-only domains cannot allow tool {tool!r}")
 
 
+def _enforcement_grade(harness: str, read_only: bool) -> EnforcementGrade:
+    if harness not in _READ_ONLY_GRADES:
+        raise ValueError(f"Unknown harness: {harness}")
+    if not read_only and harness in ("agy", "pi"):
+        return EnforcementGrade.ADVISORY
+    return _READ_ONLY_GRADES[harness]
+
+
 def build_worker_policy(
     role: str,
     domain: str,
@@ -225,7 +239,9 @@ def build_worker_policy(
         provider_family, model, effort = resolve_role_model(
             role_profile or role, provider_family, config=config, effort_override=effort,
         )
-    harness = resolve_harness(provider_family, config)
+    roles = config.get("roles", {})
+    profile_name = role_profile or (role if role in roles else "worker")
+    harness = resolve_harness(provider_family, config, role_profile=profile_name)
     try:
         profile = config["domains"][domain]
     except KeyError as exc:
@@ -240,7 +256,7 @@ def build_worker_policy(
             defaults.extend(["Edit", "Write"])
             if "run_sandboxed_checks" in capabilities:
                 defaults.append("Bash")
-        allowed_tools = defaults
+        allowed_tools = _PI_READ_ONLY_TOOLS if harness == "pi" and read_only else defaults
     tools = tuple(allowed_tools)
     if read_only:
         _check_read_only_tools(tools)
@@ -253,7 +269,7 @@ def build_worker_policy(
         read_only=read_only,
         allowed_tools=tools,
         denied_tools=("Bash", "Edit", "Write") if read_only else (),
-        enforcement_grade=_GRADES[harness],
+        enforcement_grade=_enforcement_grade(harness, read_only),
         effort=effort,
         worktree_path=worktree_path,
     )
@@ -386,48 +402,49 @@ def _write_text_atomic(path: Path, contents: str, mode: int) -> Path:
 
 def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardArtifact:
     harness = policy.harness
-    if harness not in _GRADES:
-        raise ValueError(f"Unknown harness: {harness}")
+    grade = _enforcement_grade(harness, policy.read_only)
     if policy.read_only:
         _check_read_only_tools(policy.allowed_tools)
     directory = out_dir.resolve() / _role_component(policy.role)
     if directory.is_symlink():
         raise ValueError(f"Guard directory is a symlink: {directory}")
     directory.mkdir(parents=True, exist_ok=True)
-    grade = _GRADES[harness]
-    mode = "read-only" if policy.read_only else "workspace-write"
-    sandbox_flags = ("--sandbox", mode)
     if harness == "codex":
+        mode = "read-only" if policy.read_only else "workspace-write"
+        sandbox_flags = ("--sandbox", mode)
         return HarnessGuardArtifact(harness, grade, sandbox_flags, directory=directory)
+    if harness == "agy":
+        flags = ("--mode", "plan", "--sandbox") if policy.read_only else ("--sandbox",)
+        return HarnessGuardArtifact(harness, grade, flags, directory=directory)
 
+    tools = policy.allowed_tools
+    if harness == "claude" and "StructuredOutput" not in tools:
+        tools += ("StructuredOutput",)
     metadata = {
-        "allowed_tools": policy.allowed_tools,
+        "allowed_tools": tools,
         "denied_tools": policy.denied_tools,
         "read_only": policy.read_only,
         "destructive_patterns": DESTRUCTIVE_COMMAND_PATTERNS,
     }
-    if harness in ("claude", "pi"):
-        if harness == "pi":
-            for key in ("allowed_tools", "denied_tools"):
-                metadata[key] = tuple(name.casefold() for name in metadata[key])
-        policy_path = _write_text_atomic(directory / "policy.json", to_canonical_json(metadata), 0o444)
-        hook_path = _write_text_atomic(directory / "pre_tool_use.py", _TOOL_HOOK, 0o555)
-        if harness == "pi":
-            extension = f"const python = {to_canonical_json(sys.executable)};\n\n{_PI_GUARD}"
-            extension_path = _write_text_atomic(directory / "guard.mjs", extension, 0o444)
-            return HarnessGuardArtifact(
-                harness, grade, ("-e", str(extension_path)), hook_path=extension_path, policy_path=policy_path,
-            )
-        command = shlex.join((sys.executable, str(hook_path)))
-        settings = {"hooks": {"PreToolUse": [{"matcher": "", "hooks": [
-            {"type": "command", "command": command},
-        ]}]}}
-        config_path = _write_text_atomic(directory / "settings.json", to_canonical_json(settings), 0o444)
-        flags = ("--allowedTools", ",".join(policy.allowed_tools), "--settings", str(config_path))
-        return HarnessGuardArtifact(harness, grade, flags, config_path, hook_path, policy_path)
-    settings = {"sandbox": mode, "policy": metadata}
+    if harness == "pi":
+        for key in ("allowed_tools", "denied_tools"):
+            metadata[key] = tuple(name.casefold() for name in metadata[key])
+    policy_path = _write_text_atomic(directory / "policy.json", to_canonical_json(metadata), 0o444)
+    hook_path = _write_text_atomic(directory / "pre_tool_use.py", _TOOL_HOOK, 0o555)
+    if harness == "pi":
+        extension = f"const python = {to_canonical_json(sys.executable)};\n\n{_PI_GUARD}"
+        extension_path = _write_text_atomic(directory / "guard.mjs", extension, 0o444)
+        flags = ("-e", str(extension_path))
+        if policy.read_only:
+            flags += ("--tools", ",".join(_PI_READ_ONLY_TOOLS), "--no-mcp")
+        return HarnessGuardArtifact(harness, grade, flags, hook_path=extension_path, policy_path=policy_path)
+    command = shlex.join((sys.executable, str(hook_path)))
+    settings = {"hooks": {"PreToolUse": [{"matcher": "", "hooks": [
+        {"type": "command", "command": command},
+    ]}]}}
     config_path = _write_text_atomic(directory / "settings.json", to_canonical_json(settings), 0o444)
-    return HarnessGuardArtifact(harness, grade, ("--sandbox", "--settings", str(config_path)), config_path)
+    flags = ("--allowedTools", ",".join(tools), "--settings", str(config_path))
+    return HarnessGuardArtifact(harness, grade, flags, config_path, hook_path, policy_path)
 
 
 def build_shared_prefix(
@@ -447,11 +464,15 @@ def build_shared_prefix(
 
 
 def build_worker_prompt(shared_prefix: str, policy: WorkerPolicy, slice_instructions: str) -> str:
+    plan_note = ""
+    if policy.harness == "agy" and policy.read_only:
+        plan_note = "Plan mode denies shell commands. Complete the slice using file and search tools.\n"
     return (
         f"{shared_prefix}\n## Worker\n"
         f"Role: {policy.role}\n"
         f"Domain: {policy.domain}\n"
         f"Allowed tools: {', '.join(policy.allowed_tools)}\n"
+        f"{plan_note}"
         f"\n## Assigned slice\n{slice_instructions}\n"
     )
 

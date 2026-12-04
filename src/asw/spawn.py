@@ -13,6 +13,7 @@ import dataclasses
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import time
@@ -339,6 +340,12 @@ def build_headless_command(
     flags = list(guard.cli_flags)
     if policy.model != "default":
         flags.extend(("--model", policy.model))
+    if policy.effort is not None:
+        if harness == "codex":
+            effort = "xhigh" if policy.effort == "max" else policy.effort
+            flags.extend(("-c", f"model_reasoning_effort={json.dumps(effort)}"))
+        else:
+            flags.extend(("--thinking" if harness == "pi" else "--effort", policy.effort))
     if harness in ("claude", "agy"):
         schema = json.dumps(_worker_result_schema(), separators=(",", ":"))
         output_flags = ["--output-format", "json", "--json-schema", schema]
@@ -366,9 +373,66 @@ def _json_object(value: Any) -> dict[str, Any] | None:
     if isinstance(value, str):
         try:
             value = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
     return value if isinstance(value, dict) else None
+
+
+_JSON_FENCE = re.compile(r"```json[ \t]*(?:\r?\n|(?=\{))\s*", re.IGNORECASE)
+_FENCE_CLOSE = re.compile(r"^[ \t]*```[ \t]*\r?$", re.MULTILINE)
+_JSON_FENCE_END = re.compile(r"\s*```")
+_TEXT_VALUE_START = re.compile(r'```|["{\[]')
+
+
+def _result_candidate(value: Any, role: str | None) -> dict[str, Any] | None:
+    if isinstance(value, dict) and "role" in value and "status" in value:
+        if role is None or value["role"] == role:
+            return value
+    return None
+
+
+def _read_fence(text: str, start: int, decoder: json.JSONDecoder) -> tuple[Any, int]:
+    if opening := _JSON_FENCE.match(text, start):
+        try:
+            value, end = decoder.raw_decode(text, opening.end())
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if closing := _JSON_FENCE_END.match(text, end):
+                return value, closing.end()
+
+    body_start = start + 3
+    line_end = text.find("\n", body_start)
+    inline_end = text.find("```", body_start, len(text) if line_end == -1 else line_end)
+    if inline_end != -1:
+        return None, inline_end + 3
+    closing = _FENCE_CLOSE.search(text, body_start)
+    return None, closing.end() if closing else len(text)
+
+
+def _result_from_text(text: Any, role: str | None) -> dict[str, Any] | None:
+    whole = _result_candidate(_json_object(text), role)
+    if whole is not None or not isinstance(text, str):
+        return whole
+
+    decoder = json.JSONDecoder()
+    unfenced, fenced = None, None
+    offset = 0
+    while match := _TEXT_VALUE_START.search(text, offset):
+        if match[0] == "```":
+            value, offset = _read_fence(text, match.start(), decoder)
+            if candidate := _result_candidate(value, role):
+                fenced = candidate
+            continue
+        try:
+            value, offset = decoder.raw_decode(text, match.start())
+        except (ValueError, RecursionError):
+            offset = match.end()
+            continue
+        # Skip complete values as a unit so nested objects do not qualify.
+        if candidate := _result_candidate(value, role):
+            unfenced = candidate
+    return unfenced or fenced
 
 
 def _token_count(value: Any) -> int:
@@ -386,7 +450,7 @@ def _reported_cost(value: Any) -> float | None:
 
 
 def parse_agy_output(
-    log_text: str,
+    log_text: str, *, role: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, int | float | None], bool]:
     """Read the final agy envelope, including whether it reports denied actions."""
     for line in reversed(log_text.split("\n")):
@@ -397,7 +461,7 @@ def parse_agy_output(
             continue
         result = _json_object(envelope.get("structured_output"))
         if result is None:
-            result = _json_object(envelope.get("response"))
+            result = _result_from_text(envelope.get("response"), role)
         usage = envelope.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         denied = envelope.get("denied_actions")
@@ -410,20 +474,21 @@ def parse_agy_output(
 
 
 def parse_harness_output(
-    harness: str, log_text: str, output_file: Path | None = None,
+    harness: str, log_text: str, output_file: Path | None = None, *, role: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, int | float | None]]:
     """Read a result and host usage from mixed stdout/stderr JSON lines.
 
+    If provided, ``role`` filters candidates from the final message text.
     Pi reports one usage record per completed assistant message. Its ``agent_end``
     repeats these messages, so use that list only if ``message_end`` was absent.
     Pi's input, cacheRead, and cacheWrite are separate counts, and cost.total is USD.
     """
     if harness == "agy":
-        result, usage, _ = parse_agy_output(log_text)
+        result, usage, _ = parse_agy_output(log_text, role=role)
         return result, usage
     if harness not in ("claude", "codex", "pi"):
         raise ValueError(f"Unknown harness: {harness}")
-    result = None
+    result, final_text = None, None
     input_tokens, output_tokens, cost = 0, 0, None
     pi_messages: list[Any] = []
     pi_final_messages: list[Any] = []
@@ -436,8 +501,7 @@ def parse_harness_output(
         usage = usage if isinstance(usage, dict) else {}
         if harness == "claude" and kind == "result":
             result = _json_object(event.get("structured_output"))
-            if result is None:
-                result = _json_object(event.get("result"))
+            final_text = event.get("result")
             input_tokens = sum(_token_count(usage.get(key)) for key in (
                 "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
             ))
@@ -449,7 +513,7 @@ def parse_harness_output(
         elif harness == "codex" and kind == "item.completed":
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
-                result = _json_object(item.get("text"))
+                final_text = item.get("text")
         elif harness == "pi" and kind == "message_end":
             message = event.get("message")
             if isinstance(message, dict) and message.get("role") == "assistant":
@@ -477,13 +541,14 @@ def parse_harness_output(
                 cost = (cost or 0.0) + reported
         content = message.get("content")
         if isinstance(content, list):
-            content = "".join(block["text"] for block in content if isinstance(block, dict)
-                              and block.get("type") == "text" and isinstance(block.get("text"), str))
-        if isinstance(content, str) and content.strip():
-            content = content.strip()
-            if content.startswith(("```json\n", "```\n")) and content.endswith("```"):
-                content = content.split("\n", 1)[1][:-3]
-            result = _json_object(content)
+            for block in reversed(content):
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    final_text = block["text"]
+                    break
+        elif isinstance(content, str):
+            final_text = content
+    if result is None:
+        result = _result_from_text(final_text, role)
     return result, {"input_tokens": input_tokens, "output_tokens": output_tokens, "cost_usd": cost}
 
 
@@ -763,25 +828,43 @@ def _wait_terminal_worker(
     record: SpawnRecord,
     *,
     wall_timeout_s: float,
+    no_output_stall_s: float,
     poll_interval_s: float,
     runner: herdr.Runner | None,
 ) -> WaitOutcome:
-    """Wait for the terminal's program to exit or exceed its wall timeout.
+    """Wait for the terminal's program to exit or exceed a watchdog limit.
 
     herdr-core owns the processes: no pid is signalled here, because the record carries
     no start time to tell the worker from a process that reused its number. G1 and
     ``reap_worker`` check recorded identities and catch survivors.
     """
     start = time.monotonic()
-    exit_code, timed_out = None, False
+    last_output = start
+    screen = None
+    exit_code = None
+    timed_out = stalled = False
     while True:
         remaining = wall_timeout_s - (time.monotonic() - start)
         if remaining <= 0:
             timed_out = True
             break
         try:
-            result = herdr.wait_terminal(record.terminal_id, timeout_s=min(60.0, remaining), runner=runner)
+            current = herdr.read_terminal(record.terminal_id, runner=runner)
+            now = time.monotonic()
+            if current != screen:
+                screen, last_output = current, now
+            remaining = wall_timeout_s - (now - start)
+            if remaining <= 0:
+                timed_out = True
+                break
+            if now - last_output >= no_output_stall_s:
+                stalled = True
+                break
+            # herdr-core waits in whole seconds. Sample the screen between short waits.
+            result = herdr.wait_terminal(record.terminal_id, timeout_s=min(1.0, remaining), runner=runner)
         except herdr.HerdrError as exc:
+            if exc.kind == "not_found":
+                break  # auto-removed between polls
             hung = isinstance(exc.__cause__, subprocess.TimeoutExpired)
             if not hung and time.monotonic() - start < wall_timeout_s:
                 raise  # still within budget; the ledger keeps the worker active
@@ -790,17 +873,18 @@ def _wait_terminal_worker(
         if result["reason"] in ("exit", "not_found"):
             exit_code = result.get("exit_code")
             break
-        remaining = wall_timeout_s - (time.monotonic() - start)
+        now = time.monotonic()
         # "status" (stopped working, still running) and "message" (one waiting for the
         # caller) can both return at once, so do not re-ask immediately.
         pause = max(poll_interval_s, 1.0) if result["reason"] in ("status", "message") else poll_interval_s
-        time.sleep(max(0.0, min(pause, remaining)))
+        time.sleep(max(0.0, min(pause, start + wall_timeout_s - now,
+                                last_output + no_output_stall_s - now)))
     herdr.kill_and_remove_terminal(record.terminal_id, runner=runner)  # raises if it may live
     return WaitOutcome(
         role=record.role,
         exit_code=exit_code,
         timed_out=timed_out,
-        stalled=False,
+        stalled=stalled,
         elapsed_s=time.monotonic() - start,
         log_path=record.log_path,
     )
@@ -817,12 +901,12 @@ def wait_worker(
 ) -> WaitOutcome:
     """Block until the worker exits, stalls, or runs out of time; leave no group members.
 
-    ``exit_code`` is None when this process did not launch the worker. A herdr-core
-    worker gets the wall timeout only.
+    ``exit_code`` can be None when the worker exit status is unavailable.
     """
     if record.dispatch_mode == "herdr-core" and record.terminal_id:
         return _wait_terminal_worker(
-            record, wall_timeout_s=wall_timeout_s, poll_interval_s=poll_interval_s, runner=herdr_runner
+            record, wall_timeout_s=wall_timeout_s, no_output_stall_s=no_output_stall_s,
+            poll_interval_s=poll_interval_s, runner=herdr_runner,
         )
     proc = proc or _CHILDREN.get(record.pid)
     start = time.monotonic()

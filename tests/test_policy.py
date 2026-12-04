@@ -67,10 +67,10 @@ def test_resolve_role_model_supports_legacy_role_defaults():
         resolve_role_model("worker", "openai", config=config)
 
 
-def test_resolve_role_model_validates_the_native_harness():
+def test_resolve_role_model_validates_the_configured_harness():
     config = load_config(ROOT / "agentswarm.toml")
-    config["harnesses"]["openai"] = "pi"
-    with pytest.raises(ValueError, match="openai requires its native harness codex"):
+    config["harnesses"]["openai"] = "claude"
+    with pytest.raises(ValueError, match="openai.*claude"):
         resolve_role_model("worker", "openai", config=config)
 
 
@@ -97,11 +97,11 @@ def test_native_harness_resolution(family, harness):
     assert resolve_harness(f" {family.upper()} ", load_config()) == harness
 
 
-def test_harness_resolution_rejects_unknown_family_and_non_native_mapping():
+def test_harness_resolution_rejects_unknown_family_and_invalid_route():
     with pytest.raises(ValueError, match="Unknown provider"):
         resolve_harness("unknown")
-    with pytest.raises(ValueError, match="native harness"):
-        resolve_harness("anthropic", {"harnesses": {"anthropic": "pi"}})
+    with pytest.raises(ValueError, match="anthropic.*agy"):
+        resolve_harness("anthropic", {"harnesses": {"anthropic": "agy"}})
 
 
 @pytest.mark.parametrize("tool", ["Bash", " bash ", "Bash(ls:*)"])
@@ -121,7 +121,8 @@ def test_claude_hook_blocks_disallowed_tools_and_commands(tmp_path):
     artifact = compile_harness_guard(policy, tmp_path / "guard files")
     assert policy.enforcement_grade is artifact.enforcement_grade is EnforcementGrade.HOOK
     assert artifact.cli_flags == (
-        "--allowedTools", ",".join(policy.allowed_tools), "--settings", str(artifact.config_path)
+        "--allowedTools", ",".join((*policy.allowed_tools, "StructuredOutput")),
+        "--settings", str(artifact.config_path),
     )
     assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o555
     for path in (artifact.config_path, artifact.policy_path):
@@ -161,6 +162,20 @@ def test_claude_hook_blocks_bash_for_read_only_workers(tmp_path):
         compile_harness_guard(replace(policy, allowed_tools=("Bash",)), tmp_path)
 
 
+@pytest.mark.parametrize("domain", load_config(ROOT / "agentswarm.toml")["domains"])
+def test_w2_c1_claude_can_submit_structured_output_in_every_domain(tmp_path, domain):
+    policy = build_worker_policy("scout", domain, "anthropic", "haiku")
+    artifact = compile_harness_guard(policy, tmp_path)
+    assert "StructuredOutput" in artifact.cli_flags[1].split(",")
+    settings = json.loads(artifact.config_path.read_text())
+    command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    result = subprocess.run(
+        shlex.split(command), input=json.dumps({"tool_name": "StructuredOutput", "tool_input": {}}),
+        text=True, capture_output=True, timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(("domain", "mode"), [
     ("codebase_readonly", "read-only"), ("codebase_write", "workspace-write"),
 ])
@@ -169,19 +184,15 @@ def test_codex_and_agy_sandbox_flags(tmp_path, domain, mode):
     assert codex.cli_flags == ("--sandbox", mode)
     assert codex.enforcement_grade is EnforcementGrade.OS_SANDBOX
     agy = compile_harness_guard(build_worker_policy("scout", domain, "google", "gemini"), tmp_path)
-    assert agy.cli_flags == ("--sandbox", "--settings", str(agy.config_path))
-    assert agy.enforcement_grade is EnforcementGrade.OS_SANDBOX
-    assert stat.S_IMODE(agy.config_path.stat().st_mode) == 0o444
-    settings = json.loads(agy.config_path.read_text())
-    assert settings["sandbox"] == mode
-    assert settings["policy"]["read_only"] is (mode == "read-only")
+    assert agy.cli_flags == (("--mode", "plan", "--sandbox") if mode == "read-only" else ("--sandbox",))
+    assert agy.config_path is None
 
 
 def test_pi_emits_tool_call_extension(tmp_path):
     policy = build_worker_policy("challenger", "review", "deepseek", "deepseek-v4")
     artifact = compile_harness_guard(policy, tmp_path)
     assert artifact.hook_path.name == "guard.mjs"
-    assert artifact.cli_flags == ("-e", str(artifact.hook_path))
+    assert artifact.cli_flags == ("-e", str(artifact.hook_path), "--tools", "read,grep,find,ls", "--no-mcp")
     assert artifact.enforcement_grade is EnforcementGrade.HOOK
     assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o444
     assert 'pi.on("tool_call", ' in artifact.hook_path.read_text()

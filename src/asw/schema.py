@@ -132,6 +132,7 @@ class MissionState:
     checklist: list[dict[str, Any]] = field(default_factory=list)
     gate_results: dict[str, Any] = field(default_factory=dict)
     event_count: int = 0
+    cross_vendor_pairs: list[dict] = field(default_factory=list)
 
 
 DECISIONS_TSV_HEADER = "timestamp\tmission_id\trole\twhat\twhy\tevidence\tresult"

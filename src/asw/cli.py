@@ -24,7 +24,9 @@ from asw.policy import (
     build_worker_prompt,
     load_config,
     resolve_harness,
+    enforce_inline_caps,
     resolve_role_model,
+    strip_vendor_labels,
     validate_allowed_prefixes,
     verify_allowed_prefixes,
 )
@@ -35,7 +37,10 @@ from asw.schema import (
     EvidenceRecord,
     LedgerEvent,
     MissionState,
+    WorkerRunState,
     to_canonical_json,
+    to_dict,
+    worker_result_from_dict,
 )
 from asw.spawn import (
     BudgetExceededError,
@@ -47,6 +52,7 @@ from asw.spawn import (
     reap_worker,
     recorded_processes,
     spawn_worker,
+    terminate_losers,
     uses_herdr,
     validate_budget,
     wait_worker,
@@ -54,6 +60,7 @@ from asw.spawn import (
 from asw.store import (
     DB_NAME,
     LedgerStore,
+    _write_atomic,
     active_workers,
     claim_key,
     one_line,
@@ -70,6 +77,7 @@ from asw.verify import (
     evaluate_all_gates,
     git_head,
     lock_held_out_bundle,
+    replay_claims_parallel,
     replay_code_evidence,
     replayed_claims,
     run_clean_base_g3,
@@ -95,6 +103,7 @@ RESULT_CONTRACT = (
 )
 DEFAULT_SESSION = "agent-swarm"
 CHECKLIST_ID_RE = re.compile(r"[A-Za-z0-9_.-]+")
+REVIEWER_PROFILES = ("challenger", "judge")
 
 EXIT_OK, EXIT_GATE_BLOCKED, EXIT_ERROR = 0, 1, 2
 BUNDLE_PIN = "held_out_bundle_sha256"
@@ -226,8 +235,18 @@ def cmd_status(args: argparse.Namespace) -> int:
             write_resume_md(state, _mission_dir(store, mission_id) / "resume.md")
     else:
         state = mission_state(store.events(mission_id))
-    _emit(state)
+    _emit({**to_dict(state), "worker_outputs": _worker_outputs(store, state)})
     return EXIT_OK
+
+
+def _worker_outputs(store: LedgerStore, state: MissionState) -> dict[str, Any]:
+    summaries = {
+        role: worker.get("summary", "")
+        for role, worker in state.workers.items()
+        if worker["state"] == WorkerRunState.COMPLETED.value
+    }
+    spill = _mission_dir(store, state.mission_id).resolve() / "spill"
+    return enforce_inline_caps(summaries, spill, per_worker_cap=2000, wave_cap=6000)
 
 
 def cmd_log(args: argparse.Namespace) -> int:
@@ -237,7 +256,6 @@ def cmd_log(args: argparse.Namespace) -> int:
 
 def cmd_complete(args: argparse.Namespace) -> int:
     from asw.spawn import parse_agy_output, parse_harness_output
-    from asw.store import _write_atomic
 
     validate_role(args.role)
 
@@ -259,7 +277,7 @@ def cmd_complete(args: argparse.Namespace) -> int:
                 event for event in reversed(tx.events(args.mission_id))
                 if event.role == args.role and event.event_type is EventType.WORKER_COMPLETE
             )
-        elif harness == "agy":
+        elif harness:
             for attempt_event in reversed(tx.events(args.mission_id)):
                 if attempt_event.role != args.role:
                     continue
@@ -277,10 +295,10 @@ def cmd_complete(args: argparse.Namespace) -> int:
             except FileNotFoundError:
                 log_text = ""
             if harness == "agy":
-                data, usage, denied = parse_agy_output(log_text)
+                data, usage, denied = parse_agy_output(log_text, role=args.role)
             else:
                 output_file = Path(details["output_path"]) if details.get("output_path") else None
-                data, usage = parse_harness_output(harness, log_text, output_file)
+                data, usage = parse_harness_output(harness, log_text, output_file, role=args.role)
         if args.result_file is not None:
             data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
         elif prior is not None:
@@ -289,16 +307,26 @@ def cmd_complete(args: argparse.Namespace) -> int:
                 failure = prior.payload["reason"]
         elif denied:
             failure = "agy reported denied_actions"
-        elif data is None and harness == "agy" and details.get("log_path"):
-            failure = "agy reported no result"
+        elif data is None and harness and details.get("log_path"):
+            failure = f"{harness} reported no result"
         elif data is None:
             raise ValueError(f"No result found in the recorded worker output for {args.role!r}")
 
+        if not failure:
+            try:
+                result, flags = guard_worker_result(data)
+            except ValueError as exc:
+                # A supplied file or a recorded event is a usage error; bad worker output is not.
+                if args.result_file is not None or prior is not None or not harness:
+                    raise
+                failure = f"{harness} reported no result that fits the contract: {exc}"
         if failure:
-            event = prior or tx.append(args.mission_id, EventType.WORKER_FAIL,
-                                       {"reason": failure, "usage": usage}, args.role)
+            ended = worker.get("state") in (WorkerRunState.FAILED.value, WorkerRunState.REAPED.value)
+            event = prior or tx.append(
+                args.mission_id, EventType.WORKER_FAIL,
+                {"reason": failure, "usage": usage, **({"usage_only": True} if ended else {})}, args.role,
+            )
         else:
-            result, flags = guard_worker_result(data)
             if result.role != args.role:
                 raise ValueError(f"Result role {result.role!r} does not match --role {args.role!r}")
             result_json = to_canonical_json(result)
@@ -330,6 +358,40 @@ def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
         return {"herdr_cleanup": herdr.kill_and_remove_terminal(details["terminal_id"])}
     except (herdr.HerdrError, ValueError) as exc:
         return {"herdr_cleanup": {"terminal_id": details["terminal_id"], "error": str(exc)}}
+
+
+def _recorded_result(events: list[LedgerEvent], role: str) -> dict[str, Any]:
+    """The result of ``role``'s latest attempt, exactly as its worker reported it."""
+    for event in reversed(events):
+        if event.role != role:
+            continue
+        if event.event_type is EventType.WORKER_COMPLETE:
+            return event.payload["result"]
+        if event.event_type is EventType.WORKER_SPAWNING:
+            break
+    raise ValueError(f"No recorded result for role {role!r}")
+
+
+def _scrub(value: Any) -> Any:
+    if isinstance(value, str):
+        return strip_vendor_labels(value)
+    if isinstance(value, dict):
+        return {key: _scrub(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub(item) for item in value]
+    return value
+
+
+def cmd_scrub(args: argparse.Namespace) -> int:
+    validate_role(args.role)
+    store = LedgerStore(args.squad_dir)
+    path = _mission_dir(store, args.mission_id) / "results" / f"{args.role}.anon.json"
+    with store.transaction() as tx:
+        _state_in(tx, args.mission_id)
+        result = _scrub(_recorded_result(tx.events(args.mission_id), args.role))
+        _write_atomic(path, to_canonical_json(result))
+    _emit({"ok": True, "path": path, "result": result})
+    return EXIT_OK
 
 
 def cmd_fail(args: argparse.Namespace) -> int:
@@ -446,19 +508,107 @@ def cmd_finish(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def cmd_verify(args: argparse.Namespace) -> int:
-    """Replay evidence for an existing claim. Exit 0 VERIFIED, 1 not, 2 usage error.
+def _require_directories(args: argparse.Namespace) -> None:
+    if args.base_dir is None or args.head_dir is None:
+        raise ValueError("Give --base-dir and --head-dir, or --artifact for a query claim")
+    for directory in (args.base_dir, args.head_dir):
+        if not Path(directory).is_dir():
+            raise ValueError(f"Not a directory: {directory}")
 
-    Runs the command unsandboxed in both directories.
+
+def _replay_record(args: argparse.Namespace, command: str, replay: Any) -> EvidenceRecord | None:
+    if replay.head_exit_code is None:
+        return None
+    return EvidenceRecord(
+        command=command,
+        mode=EvidenceMode.REPLAY_VERIFIED,
+        exit_code=replay.head_exit_code,
+        base_sha=git_head(Path(args.base_dir)),
+        head_sha=git_head(Path(args.head_dir)),
+    )
+
+
+def _append_verdict(
+    tx: Any, mission_id: str, role: str, replay: Any, evidence: EvidenceRecord | None
+) -> LedgerEvent:
+    payload: dict[str, Any] = {"claim_id": replay.claim_id, "verdict": replay.verdict, "reason": replay.reason}
+    if evidence is not None:
+        payload["evidence"] = evidence
+    payload = json.loads(to_canonical_json(payload))
+    # The ledger is append-only: never write an event that would not fold.
+    candidate = LedgerEvent(
+        seq=sys.maxsize, mission_id=mission_id, event_type=EventType.CLAIM_VERIFIED,
+        timestamp="", payload=payload, role=role,
+    )
+    mission_state([*tx.events(mission_id), candidate])
+    return tx.append(mission_id, EventType.CLAIM_VERIFIED, payload, role)
+
+
+def _verify_claims(args: argparse.Namespace) -> int:
+    """Replay each ``--claim ROLE:CLAIM_ID`` with the command its own worker reported."""
+    single = ("command_line", "role", "claim_id", "artifact", "artifact_hash", "t0", "t1")
+    if any(getattr(args, name) is not None for name in single):
+        raise ValueError(
+            "--claim cannot be combined with --command, --role, --claim-id or artifact flags"
+        )
+    _require_directories(args)
+    wanted: list[tuple[str, str]] = []
+    for entry in args.claim:
+        role, separator, claim_id = entry.partition(":")
+        if not (separator and claim_id):
+            raise ValueError(f"--claim must be ROLE:CLAIM_ID, got {entry!r}")
+        if (validate_role(role), claim_id) in wanted:
+            raise ValueError(f"Duplicate --claim: {entry}")
+        wanted.append((role, claim_id))
+
+    store = LedgerStore(args.squad_dir)
+
+    def reported(tx: Any) -> list[Any]:
+        if _state_in(tx, args.mission_id).status != "ACTIVE":
+            raise ValueError(f"Mission already finished: {args.mission_id}")
+        events = tx.events(args.mission_id)
+        claims = []
+        for role, claim_id in wanted:
+            result = worker_result_from_dict(_recorded_result(events, role))
+            matches = [claim for claim in result.claims if claim.claim_id == claim_id]
+            if not matches:
+                raise ValueError(f"No claim {claim_id!r} from role {role!r}")
+            claims.append(matches[-1])
+        return claims
+
+    with store.transaction() as tx:
+        claims = reported(tx)
+    commands = [claim.evidence.command if claim.evidence else "" for claim in claims]
+    replays = replay_claims_parallel([
+        {"claim_id": claim_id, "role": role, "command": command, "base_dir": Path(args.base_dir),
+         "head_dir": Path(args.head_dir), "timeout_s": args.timeout}
+        for (role, claim_id), command in zip(wanted, commands)
+    ])
+    records = [_replay_record(args, command, replay) for command, replay in zip(commands, replays)]
+    with store.transaction() as tx:
+        if reported(tx) != claims:
+            raise RuntimeError("claim changed during replay; verify again")
+        for (role, _), replay, evidence in zip(wanted, replays, records):
+            _append_verdict(tx, args.mission_id, role, replay, evidence)
+    verified = all(replay.verdict is ClaimVerdict.VERIFIED for replay in replays)
+    _emit({"ok": verified, "replays": replays})
+    return EXIT_OK if verified else EXIT_GATE_BLOCKED
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Replay evidence for existing claims. Exit 0 VERIFIED, 1 not, 2 usage error.
+
+    Runs the commands unsandboxed in both directories. With ``--claim`` the commands
+    come from worker results, so they are untrusted input.
     """
+    if args.claim:
+        return _verify_claims(args)
+    if args.role is None or args.claim_id is None or args.command_line is None:
+        raise ValueError("Give --role, --claim-id and --command, or --claim ROLE:CLAIM_ID")
     validate_role(args.role)
     artifact_mode = args.artifact is not None
     if not artifact_mode:
-        if args.base_dir is None or args.head_dir is None:
-            raise ValueError("Give --base-dir and --head-dir, or --artifact for a query claim")
-        for directory in (args.base_dir, args.head_dir):
-            if not Path(directory).is_dir():
-                raise ValueError(f"Not a directory: {directory}")
+        _require_directories(args)
     if not args.command_line.strip():
         raise ValueError("--command must not be empty")
 
@@ -493,30 +643,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
             args.claim_id, args.role, args.command_line,
             base_dir=Path(args.base_dir), head_dir=Path(args.head_dir), timeout_s=args.timeout,
         )
-        evidence = None
-        if replay.head_exit_code is not None:
-            evidence = EvidenceRecord(
-                command=args.command_line,
-                mode=EvidenceMode.REPLAY_VERIFIED,
-                exit_code=replay.head_exit_code,
-                base_sha=git_head(Path(args.base_dir)),
-                head_sha=git_head(Path(args.head_dir)),
-            )
-    payload: dict[str, Any] = {"claim_id": args.claim_id, "verdict": replay.verdict, "reason": replay.reason}
-    if evidence is not None:
-        payload["evidence"] = evidence
-    payload = json.loads(to_canonical_json(payload))
+        evidence = _replay_record(args, args.command_line, replay)
 
     with store.transaction() as tx:
         if current_claim(tx) != claim:  # re-completed meanwhile: this replay is about the old claim
             raise RuntimeError("claim changed during replay; verify again")
-        # The ledger is append-only: never write an event that would not fold.
-        candidate = LedgerEvent(
-            seq=sys.maxsize, mission_id=args.mission_id, event_type=EventType.CLAIM_VERIFIED,
-            timestamp="", payload=payload, role=args.role,
-        )
-        mission_state([*tx.events(args.mission_id), candidate])
-        event = tx.append(args.mission_id, EventType.CLAIM_VERIFIED, payload, args.role)
+        event = _append_verdict(tx, args.mission_id, args.role, replay, evidence)
     verified = replay.verdict is ClaimVerdict.VERIFIED
     _emit({"ok": verified, "replay": replay, "event": event})
     return EXIT_OK if verified else EXIT_GATE_BLOCKED
@@ -680,10 +812,50 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _role_profile(args: argparse.Namespace, config: dict[str, Any]) -> str:
+    return args.role_profile or (args.role if args.role in config.get("roles", {}) else "worker")
+
+
+def _is_reviewer(role: str, profile: str | None) -> bool:
+    return profile in REVIEWER_PROFILES or role.casefold().startswith(REVIEWER_PROFILES)
+
+
+def _is_author(role: str, profile: str | None) -> bool:
+    # An event with no recorded role profile counts as an author, so the check fails closed.
+    return not _is_reviewer(role, profile) and profile != "scout"
+
+
+def _check_cross_vendor(events: list[LedgerEvent], role: str, family: str, *, reviewing: bool) -> None:
+    """Refuse a reviewer or author that may not share a mission with an already-spawned counterpart."""
+    others = sorted({
+        event.payload["provider_family"]
+        for event in events
+        if event.event_type is EventType.WORKER_SPAWNING
+        and event.payload.get("provider_family")
+        and (
+            _is_author(event.role, event.payload.get("role_profile"))
+            if reviewing else _is_reviewer(event.role, event.payload.get("role_profile"))
+        )
+    })
+    kind, other_kind = ("reviewer", "author") if reviewing else ("author", "reviewer")
+    if family in others:
+        raise ValueError(
+            f"Cross-vendor violation: {kind} {role} family {family} equals {other_kind} family {family}"
+        )
+    pairs = mission_state(events).cross_vendor_pairs
+    for other in others:
+        author, reviewer = (other, family) if reviewing else (family, other)
+        if pairs and {"author": author, "reviewer": reviewer} not in pairs:
+            raise ValueError(
+                f"Cross-vendor violation: no recorded pair {author}:{reviewer} for author family "
+                f"{author} and reviewer family {reviewer}"
+            )
+
+
 def _resolve_spawn_model(args: argparse.Namespace, config: dict[str, Any]) -> tuple[str, str, str | None]:
     """``(provider, model, effort)`` from the flags, filled in from the role profile."""
     roles = config.get("roles", {})
-    profile = args.role_profile or (args.role if args.role in roles else "worker")
+    profile = _role_profile(args, config)
     if args.role_profile and args.role_profile not in roles:
         raise ValueError(f"Unknown role profile: {args.role_profile!r}")
     if not args.model:
@@ -709,15 +881,24 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         if not isinstance(command, list):
             raise ValueError("--command-json must be a JSON list of strings")
     work_dir = Path(args.work_dir).resolve()
+    profile = _role_profile(args, config)
     policy = build_worker_policy(
-        args.role, args.domain, provider, model, config=config,
+        args.role, args.domain, provider, model, role_profile=profile, config=config,
         effort=effort, worktree_path=work_dir,
     )
     slice_text = args.slice if args.slice is not None else Path(args.slice_file).read_text(encoding="utf-8")
 
+    def spawn_check(events: list[LedgerEvent]) -> dict[str, Any]:
+        reviewing = _is_reviewer(args.role, profile)
+        if reviewing or _is_author(args.role, profile):
+            _check_cross_vendor(events, args.role, policy.provider_family, reviewing=reviewing)
+        return {"role_profile": profile, "domain": policy.domain}
+
     store = LedgerStore(args.squad_dir)
     with store.transaction() as tx:
         state = _state_in(tx, args.mission_id)
+        spawn_check(tx.events(args.mission_id))  # refuse before writing any file
+    store.spawn_check = spawn_check  # and again under the lock that records the spawn
     doctrine = Path(__file__).resolve().parents[2] / "doctrine" / "worker.md"
     prefix = build_shared_prefix(
         doctrine.read_text(encoding="utf-8"),
@@ -800,9 +981,52 @@ def cmd_wait(args: argparse.Namespace) -> int:
     return EXIT_GATE_BLOCKED if failure else EXIT_OK
 
 
+def _loser_record(mission_id: str, role: str, details: dict[str, Any]) -> SpawnRecord:
+    # terminate_losers signals any live pgid, so pass one only if the group is still ours.
+    pid, pgid = details.get("pid"), details.get("pgid")
+    ours = bool(pid and pgid) and owns_group(pid, pgid, details.get("pid_start"))
+    return SpawnRecord(
+        mission_id=mission_id, role=role, spawn_token=details.get("spawn_token", ""),
+        harness=details.get("harness", ""), provider_family=details.get("provider_family", ""),
+        pid=pid if ours else 0, pgid=pgid if ours else 0, command=(),
+        log_path=Path(details.get("log_path", "")), prompt_path=Path(details.get("prompt_path", "")),
+        terminal_id=details.get("terminal_id"), dispatch_mode=details.get("dispatch_mode", "headless"),
+    )
+
+
+def _reap_losers(store: LedgerStore, mission_id: str, winner: str) -> int:
+    with store.transaction() as tx:
+        state = _state_in(tx, mission_id)
+    if state.status != "ACTIVE":
+        raise ValueError(f"Mission already finished: {mission_id}")
+    if winner not in state.workers:
+        raise ValueError(f"No such worker: {winner}")
+    reaped, errors = [], []
+    for role in active_workers(state):
+        if role == winner:
+            continue
+        try:  # one stuck loser must not leave the others running
+            record = _loser_record(mission_id, role, state.workers[role].get("details", {}))
+            terminate_losers([record], winner)
+            reap_worker(store, mission_id, role, "loser")  # confirms the kill, then records it
+        except (herdr.HerdrError, OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"{role}: {exc}")
+        else:
+            reaped.append(role)
+    if errors:
+        raise RuntimeError(f"Reaped {reaped}; failed: {'; '.join(errors)}")
+    _emit({"ok": True, "winner": winner, "reaped": reaped})
+    return EXIT_OK
+
+
 def cmd_reap(args: argparse.Namespace) -> int:
-    reap_worker(LedgerStore(args.squad_dir), args.mission_id, args.role, args.reason)
-    _emit({"ok": True, "mission_id": args.mission_id, "role": args.role, "reason": args.reason})
+    if (args.role is None) == (args.winner is None):
+        raise ValueError("Give exactly one of --role and --winner")
+    if args.winner is not None:
+        return _reap_losers(LedgerStore(args.squad_dir), args.mission_id, validate_role(args.winner))
+    reason = "reaped by lead" if args.reason is None else args.reason
+    reap_worker(LedgerStore(args.squad_dir), args.mission_id, args.role, reason)
+    _emit({"ok": True, "mission_id": args.mission_id, "role": args.role, "reason": reason})
     return EXIT_OK
 
 
@@ -851,10 +1075,12 @@ def _build_parser() -> argparse.ArgumentParser:
     finish.add_argument("--config")
 
     verify = add("verify", cmd_verify)
-    verify.add_argument("--role", required=True)
-    verify.add_argument("--claim-id", required=True)
+    verify.add_argument("--role")
+    verify.add_argument("--claim-id")
     # dest differs because "command" already names the subcommand
-    verify.add_argument("--command", dest="command_line", required=True)
+    verify.add_argument("--command", dest="command_line")
+    verify.add_argument("--claim", action="append", metavar="ROLE:CLAIM_ID",
+                        help="replay the claim's own evidence command; repeat for more")
     for flag in ("--base-dir", "--head-dir", "--artifact", "--artifact-hash", "--t0", "--t1"):
         verify.add_argument(flag)
     verify.add_argument("--timeout", type=float, default=60.0)
@@ -899,8 +1125,12 @@ def _build_parser() -> argparse.ArgumentParser:
     wait.add_argument("--no-block", action="store_true")
 
     reap = add("reap", cmd_reap)
-    reap.add_argument("--role", required=True)
-    reap.add_argument("--reason", default="reaped by lead")
+    reap.add_argument("--role")
+    reap.add_argument("--winner", help="reap every other active worker, reason 'loser'")
+    reap.add_argument("--reason")
+
+    scrub = add("scrub", cmd_scrub)
+    scrub.add_argument("--role", required=True)
     return parser
 
 

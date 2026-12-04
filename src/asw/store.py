@@ -168,12 +168,19 @@ def _select_events(conn: sqlite3.Connection, mission_id: str | None) -> list[Led
     ]
 
 
+# Sees the mission's events under the write lock; raises to refuse, or returns extra payload keys.
+SpawnCheck = Callable[[list[LedgerEvent]], dict[str, Any]]
+
+
 class Transaction:
     """Reads and appends that happen under one held write lock."""
 
-    def __init__(self, conn: sqlite3.Connection, clock: Clock) -> None:
+    def __init__(
+        self, conn: sqlite3.Connection, clock: Clock, spawn_check: SpawnCheck | None = None
+    ) -> None:
         self._conn = conn
         self._clock = clock
+        self._spawn_check = spawn_check
 
     def events(self, mission_id: str | None = None) -> list[LedgerEvent]:
         return _select_events(self._conn, mission_id)
@@ -189,6 +196,8 @@ class Transaction:
         validate_mission_id(mission_id)
         if role is not None:
             validate_role(role)
+        if self._spawn_check and event_type is EventType.WORKER_SPAWNING:
+            payload = {**(payload or {}), **self._spawn_check(self.events(mission_id))}
         encoded = to_canonical_json(payload or {})
         timestamp = self._clock()
         cursor = self._conn.execute(
@@ -219,6 +228,7 @@ class LedgerStore:
         self.squad_dir = Path(squad_dir)
         self.db_path = self.squad_dir / DB_NAME
         self.clock = clock or utc_now
+        self.spawn_check: SpawnCheck | None = None  # applied to every WORKER_SPAWNING append
         assert_local_filesystem(self.db_path, fs_detector)
         if not self.db_path.is_file():
             raise FileNotFoundError(f"No ledger at {self.db_path}; run `asw init` first")
@@ -273,7 +283,7 @@ class LedgerStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                yield Transaction(conn, self.clock)
+                yield Transaction(conn, self.clock, self.spawn_check)
                 conn.execute("COMMIT")
             except BaseException:
                 if conn.in_transaction:
@@ -352,6 +362,9 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
             state.budget = BudgetConfig(**payload.get("budget", {}))
         elif kind is EventType.MISSION_PLAN:
             state.wave = payload.get("wave", state.wave)
+            for pair in payload.get("cross_vendor_pairs") or []:
+                if pair not in state.cross_vendor_pairs:
+                    state.cross_vendor_pairs.append(pair)
             if "checklist" in payload:
                 state.checklist = [
                     item if isinstance(item, dict) else {"item": item} for item in payload["checklist"]
@@ -437,9 +450,11 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 for claim in result.claims:
                     state.claims[claim_key(role, claim.claim_id)] = claim
             elif kind is EventType.WORKER_FAIL:
-                worker["state"] = WorkerRunState.FAILED.value
-                worker["failures"] += 1
-                worker["fail_reasons"].append(payload.get("reason", ""))
+                # usage_only: the attempt had already ended, so this only adds its usage.
+                if not payload.get("usage_only"):
+                    worker["state"] = WorkerRunState.FAILED.value
+                    worker["failures"] += 1
+                    worker["fail_reasons"].append(payload.get("reason", ""))
                 if "usage" in payload:
                     usage = payload["usage"]
                     worker["tokens_used"] = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)

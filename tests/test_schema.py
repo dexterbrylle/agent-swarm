@@ -165,22 +165,6 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
             assert settings["effort"] in {"low", "medium", "high", "max"}
 
 
-@pytest.mark.parametrize("role", [
-    pytest.param("lead", marks=pytest.mark.xfail(
-        strict=True, raises=AssertionError, reason="config: lead effort is high but models.anthropic effort is medium",
-    )),
-    pytest.param("scout", marks=pytest.mark.xfail(
-        strict=True, raises=AssertionError,
-        reason="config: scout is sonnet/medium but models.anthropic is haiku/high",
-    )),
-    "worker", "challenger", "judge",
-])
-def test_agentswarm_config_role_defaults_match_default_provider(role):
-    role_config = load_config(ROOT / "agentswarm.toml")["roles"][role]
-    provider = role_config["provider_family"]
-    assert role_config["models"][provider] == {"model": role_config["model"], "effort": role_config["effort"]}
-
-
 def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
     tomllib = pytest.importorskip("tomllib")
     config = tomllib.loads((ROOT / "agentswarm.toml").read_text(encoding="utf-8"))

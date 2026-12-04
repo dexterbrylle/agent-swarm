@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -434,7 +435,7 @@ def test_race_mode_terminates_only_losers(mission, tmp_path):
         ("anthropic", "sonnet", ["claude", "-p", "--output-format", "json"], "--allowedTools"),
         ("openai", "codex", ["codex", "exec", "--json"], "--sandbox"),
         ("deepseek", "deepseek-v4", ["pi", "-p", "--mode", "json", "--no-session"], "-e"),
-        ("google", "gemini-flash", ["agy", "--output-format", "json"], "--settings"),
+        ("google", "gemini-flash", ["agy", "--output-format", "json"], "--sandbox"),
     ],
 )
 def test_headless_commands(tmp_path, provider, model, head, guard_flag):
@@ -917,7 +918,8 @@ def test_herdr_wait_ignores_checkins_and_reports_exit(mission, tmp_path, hc):
     outcome = wait_worker(record, wall_timeout_s=30, poll_interval_s=0.01, herdr_runner=hc)
     assert time.monotonic() - began >= 1.0  # a pending message must not spin the loop
     assert (outcome.exit_code, outcome.timed_out, outcome.stalled) == (4, False, False)
-    assert hc.verbs() == ["run", "get", "wait", "wait", "wait", "kill", "rm"] and hc.terminals == {}
+    assert hc.verbs() == ["run", "get", "read", "wait", "read", "wait", "read", "wait", "kill", "rm"]
+    assert hc.terminals == {}
     outcome = wait_worker(record, wall_timeout_s=30, herdr_runner=hc)  # already removed by --rm
     assert outcome.exit_code is None and not outcome.timed_out
 
@@ -929,6 +931,41 @@ def test_herdr_wait_timeout_kills_and_removes(mission, tmp_path, hc):
     outcome = wait_worker(record, wall_timeout_s=0.2, poll_interval_s=0.02, herdr_runner=hc)
     assert outcome.timed_out and time.monotonic() - began < 5 and hc.terminals == {}
     assert hc.verbs()[-2:] == ["kill", "rm"]
+
+
+@pytest.mark.parametrize("screen_changes", [False, True])
+def test_w24_herdr_watchdog_counts_only_changed_terminal_output(mission, tmp_path, hc, monkeypatch, screen_changes):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    elapsed = 0.0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def runner(command, **kwargs):
+        reply = hc(command, **kwargs)
+        if command[1] == "read" and screen_changes:
+            return hc.ok({"text": str(min(int(elapsed / 0.5), 2))})
+        return reply
+
+    monkeypatch.setattr(spawn, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=advance))
+    outcome = wait_worker(record, wall_timeout_s=5, no_output_stall_s=0.75,
+                          poll_interval_s=0.25, herdr_runner=runner)
+    assert outcome.stalled and not outcome.timed_out
+    assert outcome.elapsed_s == (1.75 if screen_changes else 0.75)
+    assert hc.terminals == {}
+    assert all(call[1] == record.terminal_id for call in hc.calls if call[0] == "read")
+
+
+def test_w24_cli_records_herdr_no_output_stall(mission, tmp_path, capsys, hc):
+    store, flags = mission
+    assert run_json(capsys, *herdr_spawn_args(flags, tmp_path))[0] == 0
+    code, out = run_json(capsys, "wait", *flags, "--role", "scout", "--wall-timeout", "2",
+                         "--stall", "0.1", "--poll-interval", "0.02")
+    assert code == 1 and out["outcome"]["stalled"] and out["state"] == "FAILED"
+    assert store.events("m1")[-1].payload["reason"] == "no_output_stall"
+    assert hc.terminals == {}
 
 
 @pytest.fixture
@@ -1032,6 +1069,23 @@ def result_file(tmp_path, role="scout"):
 
 def herdr_spawn_args(flags, tmp_path, role="scout"):
     return [*spawn_args(flags, tmp_path, "pass", role=role), "--dispatch", "herdr-core"]
+
+
+def test_w25_cli_spawn_records_routed_harness_and_provider_family(mission, tmp_path, capsys, hc):
+    store, flags = mission
+    config = tmp_path / "agentswarm.toml"
+    config.write_text((REPO / "agentswarm.toml").read_text().replace(
+        "[roles.scout]", '[roles.scout]\nharness = "pi"',
+    ))
+    code, out = run_json(
+        capsys, "spawn", *flags, "--role", "scout", "--provider", "openai",
+        "--config", str(config), "--domain", "review", "--slice", "Read the brief.",
+        "--work-dir", str(tmp_path), "--dispatch", "herdr-core",
+    )
+    assert code == 0, out
+    assert out["spawn"]["command"][0] == "pi"
+    spawning = next(event for event in store.events("m1") if event.event_type is EventType.WORKER_SPAWNING)
+    assert (spawning.payload["provider_family"], spawning.payload["harness"]) == ("openai", "pi")
 
 
 def test_herdr_cli_complete_discards_the_terminal(mission, tmp_path, capsys, hc):
