@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from asw import herdr
+from asw.doctor import install_skills, run_doctor
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.policy import (
     assert_cross_vendor,
@@ -1028,6 +1029,18 @@ def cmd_reap(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor(args.config)
+    _emit(report)
+    return EXIT_OK if report["ok"] else EXIT_GATE_BLOCKED
+
+
+def cmd_install_skills(args: argparse.Namespace) -> int:
+    report = install_skills(args.target, dry_run=args.dry_run)
+    _emit(report)
+    return EXIT_OK if report["ok"] else EXIT_GATE_BLOCKED
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="asw", description="agent-swarm control plane")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1129,6 +1142,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     scrub = add("scrub", cmd_scrub)
     scrub.add_argument("--role", required=True)
+
+    doctor = commands.add_parser("doctor")
+    doctor.set_defaults(handler=cmd_doctor)
+    doctor.add_argument("--config")
+
+    install = commands.add_parser("install-skills")
+    install.set_defaults(handler=cmd_install_skills)
+    install.add_argument("--target", action="extend", nargs="+", metavar="DIR")
+    install.add_argument("--dry-run", action="store_true")
     return parser
 
 

@@ -2,12 +2,14 @@
 title: agent-swarm
 eyebrow: MULTI-AGENT CONTROL PLANE
 lead: A Python standard-library control plane (`asw`) and Herdr workspace launcher (`agent-swarm`) for Claude Code, Codex, Antigravity, and Pi. It stores mission state in SQLite WAL and checks four finish gates before a mission closes.
-metrics: Modules=8, Runtime Dependencies=0, Invariants=11, Tests=379
+metrics: Modules=9, Runtime Dependencies=0, Invariants=11, Tests=646
 ---
 
 # agent-swarm
 
 `agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs. Those CLIs are Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, and it runs no background daemons.
+
+Herdr is optional for headless `asw` runs. `asw spawn` dispatches headless by default, so you need Herdr only for the `agent-swarm` workspace launcher and for `--dispatch herdr-core`.
 
 ## What `asw` is
 
@@ -35,6 +37,8 @@ uv run pytest -q
 
 ```bash
 uv tool install --editable .
+asw install-skills
+asw doctor
 ```
 
 3. Start a two-pane Herdr workspace with a lead pane and a live `asw watch` pane.
@@ -57,13 +61,54 @@ agent-swarm --dry-run
 
 ### Option 2. Start from an existing chat
 
-Open Claude Code, Codex, Antigravity, or Pi and ask for a multi-agent investigation, implementation, arena, or adversarial review. Because `skills/agent-swarm-skill` is symlinked into all four CLIs, your active chat becomes the lead. The lead selects one playbook and runs `asw` commands for you.
+Open Claude Code, Codex, Antigravity, or Pi and ask for a multi-agent investigation, implementation, arena, or adversarial review. Because `asw install-skills` symlinks `agent-swarm-skill` into all four CLIs, your active chat becomes the lead. The lead selects one playbook and runs `asw` commands for you.
 
 ### Use in other projects
 
-From the `agent-swarm` checkout, run `uv tool install --editable .` once to install `agent-swarm` and `asw` globally. Symlink `skills/agent-swarm-skill` into each agent CLI's skill directory using the paths listed below.
+From the `agent-swarm` checkout, run `uv tool install --editable .` once to install `agent-swarm` and `asw` globally. Then run `asw install-skills` to link `agent-swarm-skill` into each agent CLI's skill directory.
 
-Start the mission from your project directory. If your project has no `agentswarm.toml`, the commands use the default `agentswarm.toml` from the checkout. Worker briefs use the checkout's `doctrine/worker.md`. The commands store mission state in `<project>/.squad/`.
+Start the mission from your project directory. If your project has no `agentswarm.toml`, the commands use your user config and the default bundled in the package. Worker briefs use the bundled `doctrine/worker.md`. The commands store mission state in `<project>/.squad/`.
+
+## Configuration layering
+
+Every command that reads config starts from the default bundled in the package (`src/asw/data/agentswarm.toml`) and deep-merges your files over it. From lowest to highest precedence:
+
+1. The bundled default.
+2. `$XDG_CONFIG_HOME/agent-swarm/agentswarm.toml`. `XDG_CONFIG_HOME` defaults to `~/.config`.
+3. `./agentswarm.toml` in the current directory. Git ignores this file at the root of the `agent-swarm` checkout.
+
+Tables merge key by key. Any other value, arrays included, replaces the lower one, so your file needs only the keys you change. `--config PATH` layers that one file on the bundled default and skips files 2 and 3.
+
+## `asw doctor`
+
+```bash
+asw doctor [--config PATH]
+```
+
+`asw doctor` prints `{"ok", "checks": [{"name", "ok", "detail"}]}`.
+
+| Check | Passes when | Fails the run |
+| --- | --- | --- |
+| `cli:claude`, `cli:codex`, `cli:agy`, `cli:pi` | The CLI is on `PATH`. | Only through `agent_clis` |
+| `cli:herdr`, `cli:herdr-core` | The CLI is on `PATH`. | No |
+| `agent_clis` | At least two of the four agent CLIs are found. | Yes |
+| `sqlite_wal` | A WAL database can be created, written, and read under the current directory. | Yes |
+| `config` | The layered config loads and validates. | Yes |
+| `skills` | All four default skill directories link to the bundled skill. | No |
+
+It exits 0 when `agent_clis`, `sqlite_wal`, and `config` pass, and 1 otherwise.
+
+## `asw install-skills`
+
+```bash
+asw install-skills [--target DIR ...] [--dry-run]
+```
+
+It creates an `agent-swarm-skill` symlink to the bundled skill in each target directory. The default targets are `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, and `~/.pi/agent/skills`. Running it again is safe, and it replaces a stale symlink. It never replaces a real file or directory: that target is reported as `blocked` and the command exits 1. `--dry-run` changes nothing.
+
+Each entry in `links` has an `action` of `created`, `replaced`, `unchanged`, `blocked`, `would-create`, or `would-replace`. `make install-skills` runs the same command, and `make uninstall-skills` removes only symlinks from the default targets.
+
+The link points into the installed package. Run `asw install-skills` again if you move the checkout or reinstall to a new location.
 
 ## How `asw` is used
 
@@ -130,13 +175,13 @@ asw finish --mission-id m-auth \
 
 Measurement has two active layers today and one open gap.
 
-- **Control-plane correctness and safety.** The test suite in `tests/` runs 379 tests (`uv run pytest -q`, about 18 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, a 360 KB regex backtracking payload, and full `herdr-core` terminal spawn, wait, G1, and cleanup paths.
+- **Control-plane correctness and safety.** The test suite in `tests/` runs 646 tests (`uv run pytest -q`, about 30 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, a 360 KB regex backtracking payload, and full `herdr-core` terminal spawn, wait, G1, and cleanup paths.
 - **Per-mission operational metrics.** The ledger records `spawns_used`, `tokens_used`, `cost_usd`, worker elapsed time, retry counts per role, and gate results for G1 through G4. `asw watch` displays these numbers live, and `asw finish` writes them to `result.json`.
 - **What is not measured yet.** Live end-to-end LLM wall-clock speed and token-cost savings against a single-agent baseline have not been benchmarked yet. Any speedup estimates in `docs/agent-swarm-plan.md` are design targets, not measured production benchmarks.
 
 ## Doctrine, principles, and skills
 
-`agent-swarm` separates short operator rules (`doctrine/`) from workflow routing (`skills/`). That keeps prompts small and consistent across all four agent CLIs.
+`agent-swarm` separates short operator rules (`src/asw/data/doctrine/`) from workflow routing (`src/asw/data/skills/`). That keeps prompts small and consistent across all four agent CLIs.
 
 ### Worker doctrine (`doctrine/worker.md`)
 
@@ -174,20 +219,20 @@ Measurement has two active layers today and one open gap.
 4. Define concrete, verifiable success criteria before writing code.
 5. Do not build abstractions for hypothetical future problems.
 
-### `agent-swarm-skill` and playbooks (`skills/`)
+### `agent-swarm-skill` and playbooks (`src/asw/data/skills/`)
 
-`skills/agent-swarm-skill/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/agent-swarm-skill`), Codex (`~/.codex/skills/agent-swarm-skill`), Antigravity (`~/.gemini/config/skills/agent-swarm-skill`), and Pi (`~/.pi/agent/skills/agent-swarm-skill`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), pins any held-out bundle with `asw plan --held-out-bundle`, and picks one of four playbooks under `skills/playbooks/`:
+`src/asw/data/skills/agent-swarm-skill/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/agent-swarm-skill`), Codex (`~/.codex/skills/agent-swarm-skill`), Antigravity (`~/.gemini/config/skills/agent-swarm-skill`), and Pi (`~/.pi/agent/skills/agent-swarm-skill`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), pins any held-out bundle with `asw plan --held-out-bundle`, and picks one of four playbooks under its own `playbooks/` directory:
 
 | Playbook | File | Workflow |
 | --- | --- | --- |
-| Investigate | `skills/playbooks/investigate.md` | A read-only cartographer maps domains into a Wave 0 checklist. Read-only workers test independent slices with disconfirming checks. `asw verify` replays evidence, and a cross-vendor challenger tests the strongest claim. |
-| Implement | `skills/playbooks/implement.md` | Pin the base and outside-worktree held-out bundle before spawning. Dispatch one coding wave with disjoint file ownership and isolated worktrees. Merge changes onto a clean base and run G3. |
-| Arena | `skills/playbooks/arena.md` | Assign the same task to multiple vendors in separate worktrees. Strip vendor labels and send the anonymized candidates to an independent judge with a private rubric. Assemble the winning base and grafts, then run G3. |
-| Interrogate | `skills/playbooks/interrogate.md` | Assign independent read-only adversaries whose provider family differs from the author. Require a runnable failing reproduction for every finding. Rerun each reproduction independently and drop unproven items. |
+| Investigate | `playbooks/investigate.md` | A read-only cartographer maps domains into a Wave 0 checklist. Read-only workers test independent slices with disconfirming checks. `asw verify` replays evidence, and a cross-vendor challenger tests the strongest claim. |
+| Implement | `playbooks/implement.md` | Pin the base and outside-worktree held-out bundle before spawning. Dispatch one coding wave with disjoint file ownership and isolated worktrees. Merge changes onto a clean base and run G3. |
+| Arena | `playbooks/arena.md` | Assign the same task to multiple vendors in separate worktrees. Strip vendor labels and send the anonymized candidates to an independent judge with a private rubric. Assemble the winning base and grafts, then run G3. |
+| Interrogate | `playbooks/interrogate.md` | Assign independent read-only adversaries whose provider family differs from the author. Require a runnable failing reproduction for every finding. Rerun each reproduction independently and drop unproven items. |
 
 ## Architecture
 
-The `asw` package contains eight Python modules under `src/asw/`. Each module owns one part of the control plane.
+The `asw` package contains nine Python modules under `src/asw/`. Each module owns one part of the control plane.
 
 ```text title="Diagram 1. Control plane and agent CLI layout"
 +----------------------------------------------------------------------------+
@@ -197,7 +242,7 @@ The `asw` package contains eight Python modules under `src/asw/`. Each module ow
                                       |
                                       v
 +----------------------------------------------------------------------------+
-| `asw` CONTROL PLANE (src/asw/, 8 standard-library modules, 0 runtime deps) |
+| `asw` CONTROL PLANE (src/asw/, 9 standard-library modules, 0 runtime deps) |
 |  schema.py  Separates WorkerStatus from ClaimVerdict. Serializes JSON.     |
 |  store.py   Writes SQLite WAL events on local disk. Folds mission state.   |
 |  policy.py  Maps providers to CLIs. Resolves role models and tool guards.  |
@@ -206,6 +251,7 @@ The `asw` package contains eight Python modules under `src/asw/`. Each module ow
 |  verify.py  Replays evidence without an LLM. Runs clean-base G3 and G1-G4. |
 |  guard.py   Wraps untrusted worker text. Flags suspicious output patterns. |
 |  cli.py     Provides the `asw` CLI, `asw watch`, and `agent-swarm`.        |
+|  doctor.py  Runs `asw doctor` checks and links the skill.                  |
 +-----------+-----------------+-----------------+-----------------+----------+
             |                 |                 |                 |
             v                 v                 v                 v
@@ -220,12 +266,14 @@ The `asw` package contains eight Python modules under `src/asw/`. Each module ow
 
 Each model family runs on its own agent CLI. Every role (`lead`, `scout`, `worker`, `challenger`, and `judge`) defines `[roles.<role>.models.<provider>]` entries so you can customize the model ID and reasoning effort per CLI.
 
-| Provider family | Agent CLI | Default worker / scout models | Runtime guard |
+| Provider family | Agent CLI | Bundled default models | Runtime guard |
 | --- | --- | --- | --- |
-| `anthropic` | `claude` | `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5` | `--allowedTools` and a fail-closed `PreToolUse` hook |
-| `openai` | `codex` | `gpt-6.2-sol`, `gpt-6.2-astra` | macOS Seatbelt `--sandbox read-only` or `--sandbox workspace-write` |
-| `google` | `agy` | `gemini-4-neon-medium`, `gemini-4-hydrogen-high`, `gemini-4-carbon-low` | `--sandbox` and an ephemeral `--settings` file |
-| `deepseek` | `pi` | `deepseek-v4-pro`, `deepseek-flash` | Generated `pi.on("tool_call", ...)` extension |
+| `anthropic` | `claude` | `opus` (lead, challenger, judge), `sonnet` (worker), `haiku` (scout) | `--allowedTools` and a fail-closed `PreToolUse` hook |
+| `openai` | `codex` | `default` | macOS Seatbelt `--sandbox read-only` or `--sandbox workspace-write` |
+| `google` | `agy` | `default` | `--sandbox` and an ephemeral `--settings` file |
+| `deepseek` | `pi` | `default` | Generated `pi.on("tool_call", ...)` extension |
+
+A model of `default` omits `--model`, so that CLI uses its own configured model.
 
 ## What `.squad/` stores
 
@@ -269,16 +317,13 @@ Each model family runs on its own agent CLI. Every role (`lead`, `scout`, `worke
 agent-swarm/
 ├── pyproject.toml       # Python 3.10+, 0 runtime deps, pytest in dev group
 ├── uv.lock              # Lockfile for development tools
-├── agentswarm.toml      # Default session, worktree root, CLIs, and roles
-├── doctrine/
-│   ├── worker.md        # Worker contract under 200 tokens
-│   ├── karpathy.md      # Coding discipline gates and surgical change rules
-│   └── principles.md    # Ten one-line engineering rules
-├── skills/
-│   ├── agent-swarm-skill/SKILL.md  # Skill router for Claude, Codex, Antigravity, and Pi
-│   └── playbooks/       # investigate, implement, arena, and interrogate
-├── src/asw/             # Eight standard-library control-plane modules
-├── tests/               # 379 tests covering invariants I1 through I11
+├── agentswarm.toml      # Optional local override, ignored by git
+├── src/asw/             # Nine standard-library control-plane modules
+│   └── data/            # Package data, read through importlib.resources
+│       ├── agentswarm.toml  # Bundled default config
+│       ├── doctrine/        # worker.md, karpathy.md, principles.md
+│       └── skills/agent-swarm-skill/  # SKILL.md and playbooks/
+├── tests/               # 646 tests covering invariants I1 through I11
 ├── docs/                # Architecture spec and Herdr guide
 └── README.md            # Project documentation (render README.html locally via /to-html)
 ```
