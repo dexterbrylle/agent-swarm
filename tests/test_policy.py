@@ -80,7 +80,7 @@ def test_build_worker_policy_resolves_configured_model_and_effort():
         "openai", "codex", "gpt-6.2-sol", "medium",
     )
     policy = build_worker_policy("coder", "codebase_write", "google", role_profile="worker", effort="max")
-    assert (policy.role, policy.model, policy.effort) == ("coder", "gemini-4-neon-medium", "max")
+    assert (policy.role, policy.model, policy.effort) == ("coder", "gemini-4-hydrogen-high", "max")
 
 
 def test_strip_vendor_labels_redacts_configured_models():

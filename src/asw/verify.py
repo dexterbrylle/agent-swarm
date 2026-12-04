@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
+from asw.policy import validate_allowed_prefixes
 from asw.schema import ClaimVerdict, EventType, EvidenceMode, EvidenceRecord, LedgerEvent, MissionState
 from asw.spawn import check_g1_liveness, is_group_alive
 from asw.store import claim_key, inconclusive_claims, unfilled_checklist
@@ -206,6 +207,9 @@ def lock_held_out_bundle(source_paths: list[Path], bundle_dir: Path, *, repo_roo
     files: dict[str, Path] = {}
     for source in source_paths:
         source = Path(source) if Path(source).is_absolute() else root / source
+        # A mistyped path must not silently drop tests from the bundle.
+        if not source.exists():
+            raise ValueError(f"Held-out source does not exist: {source}")
         for path in sorted(source.rglob("*")) if source.is_dir() else [source]:
             if NOISE_DIRS.intersection(path.parts) or path.suffix == ".pyc":
                 continue
@@ -371,6 +375,7 @@ def run_clean_base_g3(
 
     ``expected_manifest_sha256`` is the digest pinned before any worker ran.
     """
+    entries = validate_allowed_prefixes(allowed_diff_prefixes)
     shas: dict[str, str | None] = {}
 
     def refused(reason: str, *, manifest_ok: bool | None = None) -> dict[str, Any]:
@@ -387,9 +392,6 @@ def run_clean_base_g3(
         return refused("base and head are the same directory")
     if _inside(bundle, head):
         return refused("held-out bundle is inside the head repository")
-    prefixes = tuple(prefix.rstrip("/") + "/" for prefix in allowed_diff_prefixes)
-    if any(prefix in ("/", "./", "../") for prefix in prefixes):
-        raise ValueError(f"Unsafe allowed_diff_prefixes: {allowed_diff_prefixes}")
     problems, held_out, digest = _load_bundle(bundle)
     if expected_manifest_sha256 is not None and digest != expected_manifest_sha256:
         return {**refused(PIN_MISMATCH, manifest_ok=False), "manifest_sha256": digest}
@@ -400,6 +402,17 @@ def run_clean_base_g3(
         base_files, head_files = _list_tree(base), _list_tree(head)
     except (OSError, subprocess.SubprocessError) as exc:
         return refused(f"cannot list repository files: {exc}", manifest_ok=True)
+
+    files, directories = set(), []
+    for entry in entries:
+        if entry.endswith("/"):
+            directories.append(entry.rstrip("/") + "/")
+        elif entry in base_files or entry in head_files:
+            # An exact entry stays exact if a file is replaced with a directory.
+            files.add(entry)
+        elif os.path.isdir(base / entry) or os.path.isdir(head / entry):
+            directories.append(entry + "/")
+    prefixes = tuple(directories)
 
     with tempfile.TemporaryDirectory(prefix="asw-g3-") as scratch:
         clean = Path(scratch)
@@ -417,7 +430,7 @@ def run_clean_base_g3(
             if before == after:
                 continue
             if (
-                not name.startswith(prefixes)
+                (name not in files and not name.startswith(prefixes))
                 # casefold: the default macOS filesystem ignores case, and so does the import of these
                 or PurePosixPath(name).name.casefold() in RUNNER_FILES
                 or name.casefold().endswith(".pth")

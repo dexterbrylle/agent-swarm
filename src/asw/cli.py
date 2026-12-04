@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -24,6 +25,8 @@ from asw.policy import (
     load_config,
     resolve_harness,
     resolve_role_model,
+    validate_allowed_prefixes,
+    verify_allowed_prefixes,
 )
 from asw.schema import (
     ClaimVerdict,
@@ -54,6 +57,7 @@ from asw.store import (
     active_workers,
     claim_key,
     one_line,
+    unfilled_checklist,
     utc_now,
     validate_mission_id,
     validate_role,
@@ -65,6 +69,7 @@ from asw.verify import (
     bundle_digest,
     evaluate_all_gates,
     git_head,
+    lock_held_out_bundle,
     replay_code_evidence,
     replayed_claims,
     run_clean_base_g3,
@@ -86,9 +91,10 @@ RESULT_CONTRACT = (
     'JSON object: {"role": str, "status": "PASS|ISSUES|BLOCKED", "summary": str, '
     '"claims": [{"claim_id": str, "summary": str, "verdict": "VERIFIED|NOT_VERIFIED|INCONCLUSIVE", '
     '"evidence": {"command": str, "mode": "REPLAY_VERIFIED|ARTIFACT_VERIFIED", "exit_code": int} | null}], '
-    '"artifacts": [str], "blocked_reason": str | null, "tokens_used": int, "cost_usd": number}'
+    '"artifacts": [str], "blocked_reason": str | null}'
 )
 DEFAULT_SESSION = "agent-swarm"
+CHECKLIST_ID_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 EXIT_OK, EXIT_GATE_BLOCKED, EXIT_ERROR = 0, 1, 2
 BUNDLE_PIN = "held_out_bundle_sha256"
@@ -230,22 +236,89 @@ def cmd_log(args: argparse.Namespace) -> int:
 
 
 def cmd_complete(args: argparse.Namespace) -> int:
+    from asw.spawn import parse_agy_output, parse_harness_output
+    from asw.store import _write_atomic
+
     validate_role(args.role)
 
     def reject_constant(name: str) -> None:
         raise ValueError(f"Non-finite number in result file: {name}")
 
-    data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
-    result, flags = guard_worker_result(data)
-    if result.role != args.role:
-        raise ValueError(f"Result role {result.role!r} does not match --role {args.role!r}")
-    extra: dict[str, Any] = {"anomaly_flags": flags}
+    store = LedgerStore(args.squad_dir)
+    path = _mission_dir(store, args.mission_id) / "results" / f"{args.role}.json"
+    with store.transaction() as tx:
+        state = _state_in(tx, args.mission_id)
+        if state.status != "ACTIVE":
+            raise ValueError(f"Mission already finished: {args.mission_id}")
+        worker = state.workers.get(args.role, {})
+        details = worker.get("details", {})
+        harness = details.get("harness")
+        prior = None
+        if worker.get("state") == "COMPLETED" and details.get("log_path"):
+            prior = next(
+                event for event in reversed(tx.events(args.mission_id))
+                if event.role == args.role and event.event_type is EventType.WORKER_COMPLETE
+            )
+        elif harness == "agy":
+            for attempt_event in reversed(tx.events(args.mission_id)):
+                if attempt_event.role != args.role:
+                    continue
+                if attempt_event.event_type is EventType.WORKER_SPAWNING:
+                    break
+                if attempt_event.event_type is EventType.WORKER_FAIL and "usage" in attempt_event.payload:
+                    prior = attempt_event
+                    break
+
+        usage = {"input_tokens": 0, "output_tokens": 0, "cost_usd": None}
+        data, denied, failure = None, False, None
+        if prior is None and details.get("log_path") and harness:
+            try:
+                log_text = Path(details["log_path"]).read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                log_text = ""
+            if harness == "agy":
+                data, usage, denied = parse_agy_output(log_text)
+            else:
+                output_file = Path(details["output_path"]) if details.get("output_path") else None
+                data, usage = parse_harness_output(harness, log_text, output_file)
+        if args.result_file is not None:
+            data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
+        elif prior is not None:
+            data = prior.payload.get("result")
+            if prior.event_type is EventType.WORKER_FAIL:
+                failure = prior.payload["reason"]
+        elif denied:
+            failure = "agy reported denied_actions"
+        elif data is None and harness == "agy" and details.get("log_path"):
+            failure = "agy reported no result"
+        elif data is None:
+            raise ValueError(f"No result found in the recorded worker output for {args.role!r}")
+
+        if failure:
+            event = prior or tx.append(args.mission_id, EventType.WORKER_FAIL,
+                                       {"reason": failure, "usage": usage}, args.role)
+        else:
+            result, flags = guard_worker_result(data)
+            if result.role != args.role:
+                raise ValueError(f"Result role {result.role!r} does not match --role {args.role!r}")
+            result_json = to_canonical_json(result)
+            if prior is not None and to_canonical_json(prior.payload.get("result")) == result_json:
+                event = prior
+            else:
+                event = tx.append(
+                    args.mission_id, EventType.WORKER_COMPLETE,
+                    {"result": result, "anomaly_flags": flags, "usage": usage}, args.role,
+                )
+            _write_atomic(path, result_json)
+
+    if failure:
+        _emit({"ok": False, "event": event, "message": failure, **_discard_worker_terminal(state, args.role)})
+        return EXIT_GATE_BLOCKED
+    extra: dict[str, Any] = {"anomaly_flags": flags, "result_path": path}
     if flags:
         extra["guard_note"] = GUARD_ENFORCEMENT_NOTE
-    return _append_worker_event(
-        args, EventType.WORKER_COMPLETE, {"result": result, "anomaly_flags": flags}, extra,
-        after_commit=lambda state: _discard_worker_terminal(state, args.role),
-    )
+    _emit({"ok": True, "event": event, **extra, **_discard_worker_terminal(state, args.role)})
+    return EXIT_OK
 
 
 def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
@@ -290,6 +363,10 @@ def cmd_finish(args: argparse.Namespace) -> int:
         command = json.loads(args.g3_cmd_json)
         if not (isinstance(command, list) and command and all(isinstance(c, str) for c in command)):
             raise ValueError("--g3-cmd-json must be a non-empty JSON list of strings")
+        prefixes = (
+            validate_allowed_prefixes(tuple(args.allowed_prefix)) if args.allowed_prefix
+            else verify_allowed_prefixes(_config(args.config)) or ("src/",)
+        )
 
     store = LedgerStore(args.squad_dir)
     out = _mission_dir(store, args.mission_id)
@@ -321,6 +398,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
             full = run_clean_base_g3(
                 Path(args.base_repo), Path(args.head_repo), Path(args.held_out_bundle), command,
                 g1_result=g1, timeout_s=args.g3_timeout, expected_manifest_sha256=pin,
+                allowed_diff_prefixes=prefixes,
             )
             g3 = {key: full[key] for key in G3_PERSISTED if key in full}
             g3_output = {  # test output comes from worker code: untrusted
@@ -463,7 +541,8 @@ def render_dashboard(state: MissionState, now: str, replayed: set[str] | None = 
         f"{one_line(state.playbook)}  events={state.event_count}",
         f"objective: {one_line(state.objective)[:100]}",
         f"gates: {marks}  spawns: {state.spawns_used}/{state.budget.max_spawns}",
-        f"{'ROLE':<16} {'STATE':<10} {'RESULT':<8} {'HARNESS':<8} {'VENDOR':<10} {'ELAPSED':>8} {'TOKENS':>8}",
+        f"{'ROLE':<16} {'STATE':<10} {'RESULT':<8} {'HARNESS':<8} {'VENDOR':<10} "
+        f"{'MODEL':<24} {'EFFORT':<8} {'ELAPSED':>8} {'TOKENS':>8}",
     ]
     live = set(active_workers(state))
     for role, worker in sorted(state.workers.items()):
@@ -473,6 +552,8 @@ def render_dashboard(state: MissionState, now: str, replayed: set[str] | None = 
             f"{one_line(role)[:16]:<16} {worker['state']:<10} {worker.get('result_status', '-'):<8} "
             f"{one_line(details.get('harness', '-'))[:8]:<8} "
             f"{one_line(details.get('provider_family', '-'))[:10]:<10} "
+            f"{one_line(details.get('model') or '-'):<24} "
+            f"{one_line(details.get('effort') or '-'):<8} "
             f"{elapsed:>8} {worker.get('tokens_used', '-'):>8}"
         )
     if not state.workers:
@@ -512,6 +593,48 @@ def _config(path: str | None) -> dict[str, Any]:
     return load_config(local if local.is_file() else Path(__file__).resolve().parents[2] / local)
 
 
+def _checklist_rows(entries: list[str]) -> list[dict[str, Any]]:
+    """``ID=TEXT`` links a row to claim ID; any other entry gets the next c1, c2, ... id."""
+    rows: list[dict[str, Any]] = []
+    auto = 0
+    for entry in entries:
+        row_id, separator, text = entry.partition("=")
+        if separator and text and CHECKLIST_ID_RE.fullmatch(row_id):
+            rows.append({"id": row_id, "item": text, "required": True, "claim_id": row_id})
+        else:
+            auto += 1
+            rows.append({"id": f"c{auto}", "item": entry, "required": True})
+    ids = [row["id"] for row in rows]
+    if duplicates := sorted({row_id for row_id in ids if ids.count(row_id) > 1}):
+        raise ValueError(f"Duplicate checklist id: {', '.join(duplicates)}")
+    return rows
+
+
+def cmd_checklist(args: argparse.Namespace) -> int:
+    store = LedgerStore(args.squad_dir)
+    with store.transaction() as tx:
+        state = _state_in(tx, args.mission_id)
+        if args.resolve is not None:
+            if state.status != "ACTIVE":
+                raise ValueError(f"Mission already finished: {args.mission_id}")
+            if args.resolve not in [row.get("id") for row in state.checklist]:
+                raise ValueError(f"Unknown checklist id: {args.resolve!r}")
+            tx.append(args.mission_id, EventType.CHECKLIST_RESOLVED, {"id": args.resolve})
+            state = _state_in(tx, args.mission_id)
+    _emit({"ok": True, "mission_id": args.mission_id, "checklist": state.checklist,
+           "unfilled": unfilled_checklist(state)})
+    return EXIT_OK
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    out = Path(args.out).resolve()
+    manifest = lock_held_out_bundle(
+        [Path(path) for path in args.paths], out, repo_root=Path(args.repo_root)
+    )
+    _emit({"ok": True, "bundle": out, "manifest": manifest, "manifest_sha256": bundle_digest(out)})
+    return EXIT_OK
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
     config = _config(args.config)
     pairs = []
@@ -532,7 +655,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if budget:
         payload["budget"] = budget
     if args.checklist:
-        payload["checklist"] = [{"item": item, "required": True} for item in args.checklist]
+        payload["checklist"] = _checklist_rows(args.checklist)
     if args.wave is not None:
         payload["wave"] = args.wave
     if not payload and not args.held_out_bundle:
@@ -605,7 +728,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     )
     result_path = (_mission_dir(store, args.mission_id) / "results" / f"{args.role}.json").resolve()
     result_path.parent.mkdir(parents=True, exist_ok=True)
-    prompt = build_worker_prompt(prefix, policy, f"{slice_text}\n\nWrite your result to {result_path}")
+    prompt = build_worker_prompt(prefix, policy, slice_text)
     record = spawn_worker(
         store, args.mission_id, policy, prompt, work_dir,
         slot_index=args.slot_index if args.slot_index is not None else state.spawns_used,
@@ -705,7 +828,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     complete = add("complete", cmd_complete)
     complete.add_argument("--role", required=True)
-    complete.add_argument("--result-file", required=True)
+    complete.add_argument("--result-file")
 
     fail = add("fail", cmd_fail)
     fail.add_argument("--role", required=True)
@@ -724,6 +847,8 @@ def _build_parser() -> argparse.ArgumentParser:
         finish.add_argument(flag)
     finish.add_argument("--g3-timeout", type=float, default=120.0)
     finish.add_argument("--check-herdr", action="store_true", help="also require no live herdr-core terminal")
+    finish.add_argument("--allowed-prefix", action="append", help="file path or directory prefix G3 may apply")
+    finish.add_argument("--config")
 
     verify = add("verify", cmd_verify)
     verify.add_argument("--role", required=True)
@@ -736,12 +861,22 @@ def _build_parser() -> argparse.ArgumentParser:
 
     plan = add("plan", cmd_plan)
     plan.add_argument("--pair", action="append", default=[], help="AUTHOR_FAMILY:REVIEWER_FAMILY")
-    plan.add_argument("--checklist", action="append", default=[], help="required row; repeat for more")
+    plan.add_argument("--checklist", action="append", default=[],
+                      help="required row, TEXT or CLAIM_ID=TEXT; repeat for more")
     plan.add_argument("--wave", type=int)
     plan.add_argument("--config")
     plan.add_argument("--held-out-bundle")
     for name, kind in BUDGET_FLAGS.items():
         plan.add_argument("--" + name.replace("_", "-"), type=kind)
+
+    checklist = add("checklist", cmd_checklist)
+    checklist.add_argument("--resolve", metavar="ID")
+
+    bundle = add("bundle", cmd_bundle, None)
+    bundle.add_argument("action", choices=("lock",))
+    bundle.add_argument("--repo-root", required=True)
+    bundle.add_argument("--out", required=True)
+    bundle.add_argument("paths", nargs="+", metavar="PATH")
 
     spawn = add("spawn", cmd_spawn)
     spawn.add_argument("--role", required=True)

@@ -110,9 +110,9 @@ def gone(pgid: int, timeout: float = 3.0) -> bool:
     return True
 
 
-def complete(store, role, **extra):
-    result = {"role": role, "status": "PASS", "summary": "s", **extra}
-    store.append("m1", EventType.WORKER_COMPLETE, {"result": result}, role)
+def complete(store, role, **usage):
+    result = {"role": role, "status": "PASS", "summary": "s"}
+    store.append("m1", EventType.WORKER_COMPLETE, {"result": result, "usage": usage}, role)
 
 
 # --- I2 ---------------------------------------------------------------------
@@ -145,7 +145,7 @@ def test_i2_spawning_is_committed_before_exec(mission, tmp_path, monkeypatch):
     def observe(command, *args, **kwargs):
         if kwargs.get("start_new_session"):
             seen.append(state_of(store).workers["scout"]["state"])
-            assert kwargs["stdin"] is subprocess.DEVNULL
+            assert Path(kwargs["stdin"].name).read_text() == "brief"
         return real(command, *args, **kwargs)
 
     monkeypatch.setattr(spawn.subprocess, "Popen", observe)
@@ -333,7 +333,7 @@ def test_kill_escalates_to_sigkill(mission, tmp_path):
     [
         ({"max_spawns": 1}, {}, "max_spawns"),
         ({"max_usd": 1.0}, {"cost_usd": 1.0}, "max_usd"),
-        ({"max_tokens": 100}, {"tokens_used": 100}, "max_tokens"),
+        ({"max_tokens": 100}, {"input_tokens": 80, "output_tokens": 20}, "max_tokens"),
     ],
 )
 def test_i9_exhausted_budget_blocks_before_spawning(mission, tmp_path, monkeypatch, budget, spent, message):
@@ -431,18 +431,26 @@ def test_race_mode_terminates_only_losers(mission, tmp_path):
 @pytest.mark.parametrize(
     "provider, model, head, guard_flag",
     [
-        ("anthropic", "sonnet", ["claude", "-p", "--output-format", "stream-json"], "--allowedTools"),
+        ("anthropic", "sonnet", ["claude", "-p", "--output-format", "json"], "--allowedTools"),
         ("openai", "codex", ["codex", "exec", "--json"], "--sandbox"),
         ("deepseek", "deepseek-v4", ["pi", "-p", "--mode", "json", "--no-session"], "-e"),
-        ("google", "gemini-flash", ["agy", "-p", "--output-format", "stream-json"], "--settings"),
+        ("google", "gemini-flash", ["agy", "--output-format", "json"], "--settings"),
     ],
 )
 def test_headless_commands(tmp_path, provider, model, head, guard_flag):
     worker = policy("scout", provider, model)
     guard = compile_harness_guard(worker, tmp_path)
     command = build_headless_command(worker, guard, tmp_path / "brief.md")
-    expected = [*head, *guard.cli_flags, "--model", model, f"Read and execute {tmp_path / 'brief.md'}"]
-    assert command == expected and guard_flag in guard.cli_flags
+    assert command[:len(head)] == head and guard_flag in command
+    assert command[command.index("--model") + 1] == model
+    assert str(tmp_path / "brief.md") not in command and "--add-dir" not in command
+    if worker.harness == "codex":
+        assert command[-1] == "-"
+        assert Path(command[command.index("--output-schema") + 1]).parent == guard.directory
+        assert "-o" in command
+    elif worker.harness in ("claude", "agy"):
+        schema = json.loads(command[command.index("--json-schema") + 1])
+        assert set(schema["required"]) == {"role", "status", "summary", "claims", "artifacts", "blocked_reason"}
 
 
 # --- CLI --------------------------------------------------------------------
@@ -460,7 +468,7 @@ def test_cli_plan_records_pairs_budget_and_checklist(mission, capsys):
                        "--max-spawns", "3", "--checklist", "repro", "--wave", "1")
     state = state_of(store)
     assert code == 0 and state.budget.max_spawns == 3 and state.wave == 1
-    assert state.checklist == [{"item": "repro", "required": True}]
+    assert state.checklist == [{"id": "c1", "item": "repro", "required": True}]
     assert store.events("m1")[-1].payload["cross_vendor_pairs"] == [
         {"author": "anthropic", "reviewer": "deepseek"}]
     code, status = run_json(capsys, "status", *flags)
@@ -495,7 +503,8 @@ def test_cli_spawn_wait_reap(mission, tmp_path, capsys):
     assert code == 0
     pid = out["spawn"]["pid"]
     prompt = Path(out["spawn"]["prompt_path"]).read_text()
-    assert "look around" in prompt and out["result_path"] in prompt and "## Mission\no" in prompt
+    assert "look around" in prompt and "## Mission\no" in prompt
+    assert out["result_path"] not in prompt and not Path(out["result_path"]).exists()
     code, out = run_json(capsys, "wait", *flags, "--role", "scout", "--no-block")
     assert code == 0 and out["alive"] is True and out["state"] == "RUNNING"
     code, out = run_json(capsys, "reap", *flags, "--role", "scout", "--reason", "done testing")

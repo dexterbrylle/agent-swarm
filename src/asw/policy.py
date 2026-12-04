@@ -68,6 +68,7 @@ class HarnessGuardArtifact:
     config_path: Path | None = None
     hook_path: Path | None = None
     policy_path: Path | None = None
+    directory: Path | None = None
 
 
 def _load_basic_toml(text: str) -> dict[str, Any]:
@@ -106,6 +107,26 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
     path = Path("agentswarm.toml") if config_path is None else config_path
     source = path.read_text(encoding="utf-8")
     return tomllib.loads(source) if tomllib is not None else _load_basic_toml(source)
+
+
+def verify_allowed_prefixes(config: dict[str, Any]) -> tuple[str, ...] | None:
+    """``[verify] allowed_prefixes``, or None when the config does not set it."""
+    table = config.get("verify", {})
+    if not isinstance(table, dict):
+        raise ValueError("[verify] must be a table")
+    if "allowed_prefixes" not in table:
+        return None
+    prefixes = table["allowed_prefixes"]
+    if not (isinstance(prefixes, list) and prefixes and all(isinstance(p, str) and p for p in prefixes)):
+        raise ValueError("[verify] allowed_prefixes must be a non-empty list of strings")
+    return validate_allowed_prefixes(tuple(prefixes))
+
+
+def validate_allowed_prefixes(prefixes: tuple[str, ...]) -> tuple[str, ...]:
+    for path in prefixes:
+        if not path or path.startswith("/") or path.rstrip("/") == "." or ".." in path:
+            raise ValueError(f"Unsafe allowed_prefixes entry: {path!r}")
+    return prefixes
 
 
 def _canonical_provider(provider_family: str) -> str:
@@ -377,7 +398,7 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
     mode = "read-only" if policy.read_only else "workspace-write"
     sandbox_flags = ("--sandbox", mode)
     if harness == "codex":
-        return HarnessGuardArtifact(harness, grade, sandbox_flags)
+        return HarnessGuardArtifact(harness, grade, sandbox_flags, directory=directory)
 
     metadata = {
         "allowed_tools": policy.allowed_tools,

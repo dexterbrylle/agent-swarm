@@ -310,6 +310,17 @@ def _worker(state: MissionState, role: str) -> dict[str, Any]:
     )
 
 
+def _apply_verdict(checklist: list[dict[str, Any]], claim_id: str, verdict: ClaimVerdict) -> None:
+    """VERIFIED resolves the rows linked to ``claim_id``; NOT_VERIFIED reopens them."""
+    for row in checklist:
+        if row.get("claim_id") != claim_id:
+            continue
+        if verdict is ClaimVerdict.VERIFIED:
+            row["resolved"] = True
+        elif verdict is ClaimVerdict.NOT_VERIFIED:
+            row.pop("resolved", None)
+
+
 def fold_events(events: list[LedgerEvent]) -> MissionState:
     """Fold one mission's events into its state. Pure: no I/O, clock, or randomness.
 
@@ -324,6 +335,7 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
     if any(event.mission_id != mission_id for event in ordered):
         raise ValueError("fold_events expects events from a single mission")
     state = MissionState(mission_id=mission_id, objective="", done_predicate="", playbook="")
+    verdicts: dict[str, ClaimVerdict] = {}  # latest CLAIM_VERIFIED verdict per claim_id
 
     for event in ordered:
         payload = copy.deepcopy(event.payload)
@@ -344,6 +356,14 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 state.checklist = [
                     item if isinstance(item, dict) else {"item": item} for item in payload["checklist"]
                 ]
+                # A row planned after its claim was verified starts resolved.
+                for claim_id, verdict in verdicts.items():
+                    _apply_verdict(state.checklist, claim_id, verdict)
+        elif kind is EventType.CHECKLIST_RESOLVED:
+            # An id that a later plan dropped is ignored: a stored ledger must always fold.
+            for row in state.checklist:
+                if row.get("id") == payload["id"]:
+                    row["resolved"] = True
         elif kind is EventType.DECISION:
             state.decisions.append(
                 DecisionRow(
@@ -380,6 +400,8 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 verdict=ClaimVerdict(payload["verdict"]),
                 evidence=evidence,
             )
+            verdicts[claim_id] = state.claims[key].verdict
+            _apply_verdict(state.checklist, claim_id, verdicts[claim_id])
         elif kind is EventType.MISSION_FINISH:
             state.status = payload.get("status", "FINISHED")
             state.gate_results = payload.get("gate_results", {})
@@ -400,14 +422,15 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 worker["details"] = {**worker.get("details", {}), **payload}
             elif kind is EventType.WORKER_COMPLETE:
                 result = worker_result_from_dict(payload["result"])
+                usage = payload.get("usage", {})
                 worker.update(
                     {
                         "state": WorkerRunState.COMPLETED.value,
                         "result_status": result.status.value,
                         "summary": result.summary,
                         "blocked_reason": result.blocked_reason,
-                        "tokens_used": result.tokens_used,
-                        "cost_usd": result.cost_usd,
+                        "tokens_used": usage.get("input_tokens", 0) + usage.get("output_tokens", 0),
+                        "cost_usd": usage.get("cost_usd"),
                         "enforcement_grade": result.enforcement_grade.value,
                     }
                 )
@@ -417,6 +440,10 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 worker["state"] = WorkerRunState.FAILED.value
                 worker["failures"] += 1
                 worker["fail_reasons"].append(payload.get("reason", ""))
+                if "usage" in payload:
+                    usage = payload["usage"]
+                    worker["tokens_used"] = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+                    worker["cost_usd"] = usage.get("cost_usd")
             elif kind is EventType.WORKER_REAP:
                 worker["state"] = WorkerRunState.REAPED.value
     return state
@@ -434,7 +461,8 @@ def unfilled_checklist(state: MissionState) -> list[dict[str, Any]]:
     return [
         item
         for item in state.checklist
-        if item.get("required", True) and not (item.get("filled") or item.get("result"))
+        if item.get("required", True)
+        and not (item.get("filled") or item.get("result") or item.get("resolved"))
     ]
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
 from pathlib import PurePath
@@ -52,6 +51,7 @@ class EventType(str, Enum):
     CLAIM_VERIFIED = "claim_verified"
     DECISION = "decision"
     MISSION_FINISH = "mission_finish"
+    CHECKLIST_RESOLVED = "checklist_resolved"
 
 
 @dataclass
@@ -81,8 +81,6 @@ class WorkerResult:
     claims: list[ClaimRecord] = field(default_factory=list)
     artifacts: list[str] = field(default_factory=list)
     blocked_reason: str | None = None
-    tokens_used: int = 0
-    cost_usd: float = 0.0
     enforcement_grade: EnforcementGrade = EnforcementGrade.ADVISORY
 
 
@@ -200,12 +198,6 @@ def worker_result_from_dict(data: dict[str, Any]) -> WorkerResult:
     try:
         claims = _validated(data.get("claims", []), list, "claims")
         artifacts = _validated(data.get("artifacts", []), list, "artifacts")
-        tokens_used = _validated(data.get("tokens_used", 0), int, "tokens_used")
-        cost_usd = float(_validated(data.get("cost_usd", 0.0), (int, float), "cost_usd"))
-        if tokens_used < 0:
-            raise ValueError("tokens_used must be non-negative")
-        if not math.isfinite(cost_usd) or cost_usd < 0:
-            raise ValueError("cost_usd must be finite and non-negative")
         return WorkerResult(
             role=_validated(data["role"], str, "role"),
             status=WorkerStatus(data["status"]),
@@ -213,8 +205,6 @@ def worker_result_from_dict(data: dict[str, Any]) -> WorkerResult:
             claims=[_claim_from_dict(claim) for claim in claims],
             artifacts=[_validated(artifact, str, "artifact") for artifact in artifacts],
             blocked_reason=_validated(data.get("blocked_reason"), (str, type(None)), "blocked_reason"),
-            tokens_used=tokens_used,
-            cost_usd=cost_usd,
             enforcement_grade=EnforcementGrade(data.get("enforcement_grade", EnforcementGrade.ADVISORY)),
         )
     except (KeyError, TypeError, OverflowError) as exc:
