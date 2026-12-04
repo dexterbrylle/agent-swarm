@@ -148,18 +148,26 @@ def test_make_targets_link_and_remove_only_symlinks(sandbox):
     env = {"HOME": str(sandbox["home"]), "PATH": os.defpath, "PYTHONPATH": str(ROOT / "src"),
            "PYTHONDONTWRITEBYTECODE": "1"}
 
-    def call(target):
-        done = subprocess.run([make, "-C", str(ROOT), target, f"ASW={sys.executable} -m asw.cli"],
+    def call(target, *overrides):
+        done = subprocess.run([make, "-C", str(ROOT), target, f"ASW={sys.executable} -m asw.cli", *overrides],
                               env=env, capture_output=True, text=True, timeout=60)
         assert done.returncode == 0, done.stderr
 
     real = sandbox["home"] / DEFAULTS[1] / SKILL
     call("install-skills")
     linked = [sandbox["home"] / target / SKILL for target in DEFAULTS]
-    assert all(path.is_symlink() for path in linked)
+    assert all(path.is_symlink() and path.resolve() == SOURCE.resolve() for path in linked)
     real.unlink()
     real.mkdir()
     call("uninstall-skills")
     assert real.is_dir()
     assert not any(os.path.lexists(path) for path in linked if path != real)
     assert SOURCE.is_dir()
+
+    # SKILL_DIRS redirects both targets; the other default directories stay untouched.
+    custom = sandbox["root"] / "custom"
+    call("install-skills", f"SKILL_DIRS={custom}")
+    assert (custom / SKILL).resolve() == SOURCE.resolve()
+    assert not any(os.path.lexists(path) for path in linked if path != real)
+    call("uninstall-skills", f"SKILL_DIRS={custom}")
+    assert not os.path.lexists(custom / SKILL)

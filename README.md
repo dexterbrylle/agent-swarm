@@ -106,7 +106,7 @@ asw install-skills [--target DIR ...] [--dry-run]
 
 It creates an `agent-swarm-skill` symlink to the bundled skill in each target directory. The default targets are `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, and `~/.pi/agent/skills`. Running it again is safe, and it replaces a stale symlink. It never replaces a real file or directory: that target is reported as `blocked` and the command exits 1. `--dry-run` changes nothing.
 
-Each entry in `links` has an `action` of `created`, `replaced`, `unchanged`, `blocked`, `would-create`, or `would-replace`. `make install-skills` runs the same command, and `make uninstall-skills` removes only symlinks from the default targets.
+Each entry in `links` has an `action` of `created`, `replaced`, `unchanged`, `blocked`, `would-create`, or `would-replace`. `make install-skills` runs the same command with the `asw` on your `PATH`, and `make uninstall-skills` removes only symlinks from the default targets.
 
 The link points into the installed package. Run `asw install-skills` again if you move the checkout or reinstall to a new location.
 

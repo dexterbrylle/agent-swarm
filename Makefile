@@ -3,7 +3,7 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 UV ?= uv
-ASW ?= $(UV) run asw
+ASW ?= asw
 PYTEST_FLAGS ?= -q
 SKILL_NAME := agent-swarm-skill
 SKILL_DIRS := \
@@ -49,7 +49,7 @@ install: ## Install asw and agent-swarm globally in editable mode
 	$(UV) tool install --editable . --force
 
 install-skills: ## Symlink agent-swarm-skill into Claude, Codex, Antigravity, and Pi skill directories
-	$(ASW) install-skills
+	$(ASW) install-skills $(foreach dir,$(SKILL_DIRS),--target "$(dir)")
 
 uninstall-skills: ## Remove agent-swarm-skill symlinks from agent CLI skill directories
 	@for dir in $(SKILL_DIRS); do \
