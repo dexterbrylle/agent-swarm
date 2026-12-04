@@ -67,7 +67,7 @@ Open Claude Code, Codex, Antigravity, or Pi and ask for a multi-agent investigat
 
 From the `agent-swarm` checkout, run `uv tool install --editable .` once to install `agent-swarm` and `asw` globally. Then run `asw install-skills` to link `agent-swarm-skill` into each agent CLI's skill directory.
 
-Start the mission from your project directory. If your project has no `agentswarm.toml`, the commands use your user config and the default bundled in the package. Worker briefs use the bundled `doctrine/worker.md`. The commands store mission state in `<project>/.squad/`.
+Start the mission from your project directory. If your project has no `agentswarm.toml`, the commands use your user config and the default bundled in the package. Worker briefs use the bundled `src/asw/data/doctrine/worker.md`. The commands store mission state in `<project>/.squad/`.
 
 ## Configuration layering
 
@@ -183,9 +183,9 @@ Measurement has two active layers today and one open gap.
 
 `agent-swarm` separates short operator rules (`src/asw/data/doctrine/`) from workflow routing (`src/asw/data/skills/`). That keeps prompts small and consistent across all four agent CLIs.
 
-### Worker doctrine (`doctrine/worker.md`)
+### Worker doctrine (`src/asw/data/doctrine/worker.md`)
 
-`doctrine/worker.md` is a single-paragraph contract under 200 tokens. The lead places it on line 1 of every worker brief inside the byte-identical shared prefix. It sets six rules for every worker:
+`src/asw/data/doctrine/worker.md` is a single-paragraph contract under 200 tokens. The lead places it on line 1 of every worker brief inside the byte-identical shared prefix. It sets six rules for every worker:
 
 1. Stay inside the assigned files and domain.
 2. Report `WorkerStatus` (`PASS`, `ISSUES`, or `BLOCKED`) separately from each `ClaimVerdict` (`VERIFIED`, `NOT_VERIFIED`, or `INCONCLUSIVE`).
@@ -194,9 +194,9 @@ Measurement has two active layers today and one open gap.
 5. Never run irreversible actions.
 6. Write the JSON result to the assigned path and stop.
 
-### Engineering principles (`doctrine/principles.md`)
+### Engineering principles (`src/asw/data/doctrine/principles.md`)
 
-`doctrine/principles.md` lists ten one-line operational triggers that guide leads and workers during a mission:
+`src/asw/data/doctrine/principles.md` lists ten one-line operational triggers that guide leads and workers during a mission:
 
 - **Attack the Premise.** Stop after two failed fixes on the same gate and question the underlying assumption.
 - **Prove It Works.** Run a check that can disprove the claim and record the output.
@@ -209,9 +209,9 @@ Measurement has two active layers today and one open gap.
 - **Laziness Protocol.** Reuse existing evidence when it covers the same claim and inputs.
 - **Test Behavior Not Implementation.** Assert observable behavior through the real entry point.
 
-### Coding discipline (`doctrine/karpathy.md`)
+### Coding discipline (`src/asw/data/doctrine/karpathy.md`)
 
-`doctrine/karpathy.md` distills the Karpathy coding rules into four hard gates and five implementation rules:
+`src/asw/data/doctrine/karpathy.md` distills the Karpathy coding rules into four hard gates and five implementation rules:
 
 1. Read existing code and callers before you edit a file.
 2. Scope every change strictly to the requested task, with no opportunistic refactors.
