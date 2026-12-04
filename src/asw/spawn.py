@@ -326,16 +326,10 @@ def _worker_result_schema() -> dict[str, Any]:
     })
 
 
-def _validate_worker_model(policy: WorkerPolicy) -> None:
-    if policy.model == "default" and policy.harness != "pi":
-        raise ValueError(f"Model 'default' is only supported by pi (got {policy.harness})")
-
-
 def build_headless_command(
     policy: WorkerPolicy, guard: HarnessGuardArtifact, prompt_path: Path, *,
     output_path: Path | None = None, prompt_text: str | None = None,
 ) -> list[str]:
-    _validate_worker_model(policy)
     harness = policy.harness
     flags = list(guard.cli_flags)
     if policy.model != "default":
@@ -605,7 +599,6 @@ def spawn_worker(
     """
     role = validate_role(policy.role)
     validate_mission_id(mission_id)
-    _validate_worker_model(policy)
     if dispatch_mode not in DISPATCH_MODES:
         raise ValueError(f"Unknown dispatch mode: {dispatch_mode!r}")
     if command_override is not None and not (

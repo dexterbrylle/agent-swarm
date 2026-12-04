@@ -136,7 +136,8 @@ def resolve_config(
         optional = (base / "agent-swarm" / "agentswarm.toml", Path(cwd) / "agentswarm.toml")
         layers = [path for path in optional if path.is_file()]
     for path in layers:
-        config = _deep_merge(config, load_config(path))
+        config = _deep_merge(config, _parse_toml(path.read_text(encoding="utf-8")))
+    _validate_panels(config)
     return config
 
 
@@ -144,7 +145,24 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
     """One file as written, or the resolved layered config when no path is given."""
     if config_path is None:
         return resolve_config(Path.cwd())
-    return _parse_toml(config_path.read_text(encoding="utf-8"))
+    config = _parse_toml(config_path.read_text(encoding="utf-8"))
+    _validate_panels(config)
+    return config
+
+
+def _validate_panels(config: dict[str, Any]) -> None:
+    panels = config.get("panels", {})
+    if not isinstance(panels, dict):
+        raise ValueError("[panels] must be a table")
+    for name, families in panels.items():
+        if not isinstance(families, list) or any(
+            not isinstance(family, str) or family not in _NATIVE_HARNESSES for family in families
+        ):
+            raise ValueError(f"[panels] {name} must be a list of known provider families")
+        if len(set(families)) < 2:
+            raise ValueError(f"[panels] {name} must contain at least two distinct provider families")
+    if "arena_judge" in panels and not set(panels["arena_judge"]).difference(panels.get("arena", [])):
+        raise ValueError("[panels] arena_judge must contain a provider family outside arena")
 
 
 def verify_allowed_prefixes(config: dict[str, Any]) -> tuple[str, ...] | None:
