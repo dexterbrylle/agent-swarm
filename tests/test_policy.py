@@ -51,7 +51,7 @@ def test_resolve_role_model_overrides_take_precedence():
     assert resolve_role_model("worker", "openai", model_override="custom", effort_override="") == (
         "openai", "custom", "",
     )
-    assert resolve_role_model("worker", "openai", effort_override="max") == ("openai", "gpt-6.2-sol", "max")
+    assert resolve_role_model("worker", "openai", effort_override="max") == ("openai", "default", "max")
     assert resolve_role_model("worker", "openai", model_override="custom") == ("openai", "custom", "medium")
 
 
@@ -77,17 +77,18 @@ def test_resolve_role_model_validates_the_configured_harness():
 def test_build_worker_policy_resolves_configured_model_and_effort():
     policy = build_worker_policy("worker", "codebase_write", "openai", model=None)
     assert (policy.provider_family, policy.harness, policy.model, policy.effort) == (
-        "openai", "codex", "gpt-6.2-sol", "medium",
+        "openai", "codex", "default", "medium",
     )
     policy = build_worker_policy("coder", "codebase_write", "google", role_profile="worker", effort="max")
-    assert (policy.role, policy.model, policy.effort) == ("coder", "gemini-4-hydrogen-high", "max")
+    assert (policy.role, policy.model, policy.effort) == ("coder", "default", "max")
 
 
-def test_strip_vendor_labels_redacts_configured_models():
+def test_strip_vendor_labels_redacts_configured_vendor_models():
     config = load_config(ROOT / "src/asw/data/agentswarm.toml")
     for role in config["roles"].values():
         for settings in role["models"].values():
-            assert strip_vendor_labels(settings["model"]) == "[REDACTED_VENDOR]"
+            model = settings["model"]
+            assert strip_vendor_labels(model) == ("default" if model == "default" else "[REDACTED_VENDOR]")
 
 
 @pytest.mark.parametrize(("family", "harness"), [

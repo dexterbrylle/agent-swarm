@@ -141,17 +141,17 @@ def test_karpathy_doctrine_exists_and_is_linked():
 def test_agentswarm_config_has_models_for_every_role_and_provider():
     config = load_config(ROOT / "src/asw/data/agentswarm.toml")
     defaults = {
-        "lead": ("anthropic", "claude-opus-5-5", "high"),
-        "scout": ("anthropic", "claude-sonnet-5-5", "medium"),
-        "worker": ("anthropic", "claude-sonnet-5-5", "high"),
-        "challenger": ("google", "gemini-4-neon-high", "high"),
-        "judge": ("openai", "gpt-6.2-sol", "high"),
+        "lead": ("anthropic", "opus", "high"),
+        "scout": ("anthropic", "haiku", "medium"),
+        "worker": ("anthropic", "sonnet", "high"),
+        "challenger": ("google", "default", "high"),
+        "judge": ("openai", "default", "high"),
     }
-    installed_models = {
-        "anthropic": {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
-        "openai": {"gpt-6.2-sol", "gpt-6.1-terra"},
-        "google": {"gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-neon-high", "gemini-4-neon-medium"},
-        "deepseek": {"deepseek-v4-pro", "deepseek-flash"},
+    portable_models = {
+        "anthropic": {"opus", "sonnet", "haiku"},
+        "openai": {"default"},
+        "google": {"default"},
+        "deepseek": {"default"},
     }
     for role, (provider, model, effort) in defaults.items():
         role_config = config["roles"][role]
@@ -159,9 +159,9 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
             provider, model, effort,
         )
         models = role_config["models"]
-        assert set(models) == set(installed_models)
+        assert set(models) == set(portable_models)
         for family, settings in models.items():
-            assert settings["model"] in installed_models[family]
+            assert settings["model"] in portable_models[family]
             assert settings["effort"] in {"low", "medium", "high", "max"}
 
 
@@ -169,7 +169,7 @@ def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
     tomllib = pytest.importorskip("tomllib")
     config = tomllib.loads((ROOT / "src/asw/data/agentswarm.toml").read_text(encoding="utf-8"))
     assert config["runtime"]["herdr_session"] == "agent-swarm"
-    assert config["runtime"]["worktree_root"] == "/Volumes/Codex/worktrees"
+    assert config["runtime"]["worktree_root"] == "~/.local/share/agent-swarm/worktrees"
     assert config["harnesses"] == {
         "anthropic": "claude",
         "openai": "codex",

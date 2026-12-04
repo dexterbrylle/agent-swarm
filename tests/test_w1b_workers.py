@@ -123,21 +123,15 @@ def test_f1_agy_cli_completion_records_host_usage(mission, tmp_path, capsys, fie
     assert spawn.mission_state(events).workers["scout"]["tokens_used"] == 24
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "openai", "google"])
-def test_f2_default_rejected_by_other_harnesses(tmp_path, provider):
-    policy = build_worker_policy("scout", "review", provider, "default")
-    guard = compile_harness_guard(policy, tmp_path)
-    with pytest.raises(ValueError, match="default.*only supported by pi"):
-        spawn.build_headless_command(policy, guard, tmp_path / "brief.md")
-
-
-def test_f2_spawn_rejects_default_for_non_pi_with_command_override(mission, tmp_path, capsys):
+def test_f2_spawn_accepts_default_for_codex_with_command_override(mission, tmp_path, capsys):
     store, flags = mission
     code, out = run(capsys, "spawn", *flags, "--role", "scout", "--slice", "read",
                     "--work-dir", str(tmp_path), "--dispatch", "headless", "--provider", "openai",
                     "--model", "default", "--command-json", json.dumps([sys.executable, "-c", "pass"]))
-    assert code == 2 and "only supported by pi" in out["message"]
-    assert not any(event.event_type is EventType.WORKER_SPAWNING for event in store.events("m1"))
+    assert code == 0
+    assert spawn._CHILDREN.pop(out["spawn"]["pid"]).wait(timeout=10) == 0
+    event = next(event for event in store.events("m1") if event.event_type is EventType.WORKER_SPAWNING)
+    assert (event.payload["harness"], event.payload["model"]) == ("codex", "default")
 
 
 @pytest.mark.parametrize("from_config", [False, True])
