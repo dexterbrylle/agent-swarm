@@ -7,6 +7,8 @@ description: Coordinate an agent-swarm mission across model vendors when investi
 
 Act as lead. Frame a falsifiable done predicate and a checklist of claims or acceptance checks. Choose one playbook relative to this skill directory.
 
+The lead orchestrates and never writes code or tests itself, including fixes, held-out tests, and test expectation updates. Dispatch every code or test change to a worker, review worker output, replay evidence, merge, and make the final pass. When the lead finds a defect, it writes a brief for a worker rather than patching.
+
 - [Investigate](../playbooks/investigate.md) for evidence across independent domains.
 - [Implement](../playbooks/implement.md) for one coordinated wave of code changes.
 - [Arena](../playbooks/arena.md) for competing implementations against one rubric.

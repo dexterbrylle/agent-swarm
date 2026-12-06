@@ -13,7 +13,7 @@ deepseek = "pi"
 [roles.lead]
 provider_family = "anthropic"
 model = "claude-opus-5-5"
-effort = "medium"
+effort = "high"
 
 [roles.lead.models.anthropic]
 model = "claude-opus-5-5"
@@ -28,29 +28,29 @@ model = "gemini-4-neon-medium"
 effort = "medium"
 
 [roles.lead.models.deepseek]
-model = "deepseek-v4-pro"
-effort = "high"
+model = "default"
+effort = "max"
 
 [roles.scout]
-provider_family = "google"
-model = "gemini-4-carbon-low"
-effort = "low"
+provider_family = "anthropic"
+model = "claude-sonnet-5-5"
+effort = "medium"
 
 [roles.scout.models.anthropic]
 model = "claude-haiku-5-5"
-effort = "low"
+effort = "high"
 
 [roles.scout.models.openai]
-model = "gpt-6.2-astra"
-effort = "low"
+model = "gpt-6.1-terra"
+effort = "medium"
 
 [roles.scout.models.google]
-model = "gemini-4-carbon-low"
-effort = "low"
+model = "gemini-4-hydrogen-medium"
+effort = "medium"
 
 [roles.scout.models.deepseek]
-model = "deepseek-flash"
-effort = "low"
+model = "default"
+effort = "medium"
 
 [roles.worker]
 provider_family = "anthropic"
@@ -66,17 +66,17 @@ model = "gpt-6.2-sol"
 effort = "medium"
 
 [roles.worker.models.google]
-model = "gemini-4-neon-medium"
-effort = "medium"
+model = "gemini-4-hydrogen-high"
+effort = "high"
 
 [roles.worker.models.deepseek]
-model = "deepseek-v4-pro"
+model = "default"
 effort = "high"
 
 [roles.challenger]
-provider_family = "deepseek"
-model = "deepseek-v4-pro"
-effort = "max"
+provider_family = "google"
+model = "gemini-4-neon-high"
+effort = "high"
 
 [roles.challenger.models.anthropic]
 model = "claude-opus-5-5"
@@ -87,11 +87,11 @@ model = "gpt-6.2-sol"
 effort = "high"
 
 [roles.challenger.models.google]
-model = "gemini-4-hydrogen-high"
+model = "gemini-4-neon-high"
 effort = "high"
 
 [roles.challenger.models.deepseek]
-model = "deepseek-v4-pro"
+model = "default"
 effort = "max"
 
 [roles.judge]
@@ -108,16 +108,16 @@ model = "gpt-6.2-sol"
 effort = "high"
 
 [roles.judge.models.google]
-model = "gemini-4-hydrogen-high"
+model = "gemini-4-neon-high"
 effort = "high"
 
 [roles.judge.models.deepseek]
-model = "deepseek-v4-pro"
+model = "default"
 effort = "max"
 
 [panels]
 arena = ["anthropic", "openai", "deepseek"]
-arena_judge = "google"
+arena_judge = ["google", "anthropic"]
 interrogate = ["anthropic", "openai", "deepseek", "google"]
 
 # Capabilities describe policy inputs for the native harness adapters.
