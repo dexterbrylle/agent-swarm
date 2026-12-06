@@ -177,7 +177,12 @@ def _evidence_from_dict(data: dict[str, Any]) -> EvidenceRecord:
         if len(window) != 2 or not all(isinstance(item, str) for item in window):
             raise ValueError("Invalid evidence.time_window")
         window = (window[0], window[1])
-    evidence = EvidenceRecord(**(data | {"mode": EvidenceMode(data["mode"]), "time_window": window}))
+    exit_code = data.get("exit_code")
+    evidence = EvidenceRecord(**(data | {
+        "mode": EvidenceMode(data["mode"]),
+        "time_window": window,
+        "exit_code": 0 if exit_code is None else exit_code,
+    }))
     _validated(evidence.command, str, "evidence.command")
     _validated(evidence.exit_code, int, "evidence.exit_code")
     for name in ("base_sha", "head_sha", "artifact_hash"):
@@ -200,8 +205,10 @@ def worker_result_from_dict(data: dict[str, Any]) -> WorkerResult:
     """Parse a worker payload, allowing report metadata outside the contract."""
     _validated(data, dict, "worker result")
     try:
-        claims = _validated(data.get("claims", []), list, "claims")
-        artifacts = _validated(data.get("artifacts", []), list, "artifacts")
+        claims = data.get("claims", [])
+        claims = [] if claims is None else _validated(claims, list, "claims")
+        artifacts = data.get("artifacts", [])
+        artifacts = [] if artifacts is None else _validated(artifacts, list, "artifacts")
         tokens_used = _validated(data.get("tokens_used", 0), int, "tokens_used")
         cost_usd = float(_validated(data.get("cost_usd", 0.0), (int, float), "cost_usd"))
         if tokens_used < 0:
@@ -223,12 +230,27 @@ def worker_result_from_dict(data: dict[str, Any]) -> WorkerResult:
         raise ValueError(f"Invalid worker result: {exc}") from exc
 
 
-WORKER_RESULT_JSON_SCHEMA: dict[str, Any] = {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "title": "WorkerResult",
+_EVIDENCE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["role", "status", "summary"],
+    "required": ["command", "mode", "exit_code", "base_sha", "head_sha", "time_window", "artifact_hash"],
+    "properties": {
+        "command": {"type": "string"},
+        "mode": {"type": "string", "enum": [mode.value for mode in EvidenceMode]},
+        "exit_code": {"anyOf": [{"type": "null"}, {"type": "integer"}]},
+        "base_sha": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+        "head_sha": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+        "time_window": {"anyOf": [{"type": "null"}, {"type": "array", "items": {"type": "string"}}]},
+        "artifact_hash": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+    },
+}
+
+# OpenAI Strict Structured Outputs: every object sets additionalProperties false and requires
+# every property, and nullable fields use an anyOf with null instead of a union type list.
+WORKER_RESULT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["role", "status", "summary", "claims", "artifacts", "blocked_reason"],
     "properties": {
         "role": {"type": "string"},
         "status": {"type": "string", "enum": [status.value for status in WorkerStatus]},
@@ -238,7 +260,7 @@ WORKER_RESULT_JSON_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["claim_id", "summary", "verdict"],
+                "required": ["claim_id", "summary", "verdict", "evidence"],
                 "properties": {
                     "claim_id": {"type": "string"},
                     "summary": {"type": "string"},
@@ -246,34 +268,13 @@ WORKER_RESULT_JSON_SCHEMA: dict[str, Any] = {
                         "type": "string",
                         "enum": [verdict.value for verdict in ClaimVerdict],
                     },
-                    "evidence": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["command", "mode"],
-                        "properties": {
-                            "command": {"type": "string"},
-                            "mode": {
-                                "type": "string",
-                                "enum": [mode.value for mode in EvidenceMode],
-                            },
-                            "exit_code": {"type": "integer"},
-                            "base_sha": {"type": ["string", "null"]},
-                            "head_sha": {"type": ["string", "null"]},
-                            "time_window": {
-                                "type": ["array", "null"],
-                                "items": {"type": "string"},
-                                "minItems": 2,
-                                "maxItems": 2,
-                            },
-                            "artifact_hash": {"type": ["string", "null"]},
-                        },
-                    },
+                    "evidence": {"anyOf": [{"type": "null"}, _EVIDENCE_SCHEMA]},
                 },
             },
         },
         "artifacts": {"type": "array", "items": {"type": "string"}},
         # Host-reported spend only: a worker may not declare tokens_used or cost_usd.
-        "blocked_reason": {"type": ["string", "null"]},
+        "blocked_reason": {"anyOf": [{"type": "null"}, {"type": "string"}]},
     },
 }
 

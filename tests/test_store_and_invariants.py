@@ -662,3 +662,20 @@ def test_agent_swarm_dry_run(monkeypatch, tmp_path, capsys, env, mode, first):
     assert plan["steps"][0]["argv"][:3] == first
     assert plan["lead_argv"][0] == "codex" and "fix auth race" in plan["lead_argv"][-1]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_fold_sums_spend_across_a_failed_attempt_and_its_retry(tmp_path):
+    store = LedgerStore.init(tmp_path / "squad", clock=counter_clock())
+    events = [
+        (EventType.WORKER_SPAWNING, {"harness": "pi"}),
+        (EventType.WORKER_FAIL, {"reason": "stalled", "tokens_used": 1000, "cost_usd": 0.4}),
+        (EventType.WORKER_SPAWNING, {"harness": "pi"}),
+        (EventType.WORKER_COMPLETE, {"result": {"role": "scout", "status": "PASS", "summary": "ok",
+                                                        "tokens_used": 500, "cost_usd": 0.25}}),
+    ]
+    for kind, payload in events:
+        store.append("m1", kind, payload, "scout")
+    worker = fold_events(store.events("m1")).workers["scout"]
+    assert worker["tokens_used"] == 1500
+    assert worker["cost_usd"] == pytest.approx(0.65)
+    assert worker["retries"] == 1

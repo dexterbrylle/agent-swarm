@@ -230,9 +230,16 @@ def test_agy_read_only_uses_plan_mode_and_sandbox_without_invented_settings(tmp_
 
 def test_agy_write_is_sandboxed_but_not_os_isolated(tmp_path):
     agy = compile_harness_guard(build_worker_policy("coder", "codebase_write", "google", "gemini"), tmp_path)
-    assert agy.cli_flags == ("--sandbox", "--settings", str(agy.config_path))
+    assert agy.cli_flags == ("--mode", "auto", "--sandbox", "--settings", str(agy.config_path))
     assert agy.enforcement_grade is EnforcementGrade.ADVISORY
     assert json.loads(agy.config_path.read_text()) == {}
+
+
+def test_agy_write_without_bash_uses_accept_edits_mode(tmp_path):
+    docs = build_worker_policy("writer", "docs", "google", "gemini")
+    assert "Bash" not in docs.allowed_tools
+    agy = compile_harness_guard(docs, tmp_path)
+    assert agy.cli_flags[:2] == ("--mode", "accept-edits")
 
 
 @pytest.mark.parametrize(("domain", "expected"), [

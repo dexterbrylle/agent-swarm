@@ -134,6 +134,65 @@ def test_run_demo_accepts_a_relative_dir(tmp_path):
     assert "G3 PASS" in done.stdout and (cwd / "mydemo" / "head" / "pkg" / "rate_limiter.py").is_file()
 
 
+@pytest.mark.parametrize("author, reviewer, pair", [
+    ("claude", "pi", "anthropic:deepseek"), ("codex", "agy", "openai:google"),
+    ("agy", "claude", "google:anthropic"), ("pi", "codex", "deepseek:openai"),
+])
+def test_run_demo_fast_accepts_any_cross_vendor_author_and_reviewer(tmp_path, author, reviewer, pair):
+    work = tmp_path / "work"
+    done = run_script("--fast", "--author", author, "--reviewer", reviewer, "--dir", str(work), "--keep")
+    assert done.returncode == 0, done.stderr + done.stdout
+    assert f"Author: {author}" in done.stderr and f"Reviewer: {reviewer}" in done.stderr
+    assert "G1 PASS" in done.stdout and "G3 PASS" in done.stdout and "G4 PASS" in done.stdout
+    status = json.loads(subprocess.run([sys.executable, "-m", "asw.cli", "status", "--mission-id", "demo",
+                                        "--squad-dir", str(work / ".squad")],
+                                       capture_output=True, text=True, check=True).stdout)
+    assert status["cross_vendor_pairs"] == [pair.split(":")]
+    families = {role: w["details"]["provider_family"] for role, w in status["workers"].items()}
+    assert families == {"coder": pair.split(":")[0], "challenger": pair.split(":")[1]}
+
+
+def test_run_demo_defaults_pick_a_cross_vendor_reviewer(tmp_path):
+    work = tmp_path / "work"
+    done = run_script("--fast", "--author", "codex", "--dir", str(work), "--keep")
+    assert done.returncode == 0, done.stderr + done.stdout
+    assert "Author: codex (openai)" in done.stderr and "Reviewer: claude (anthropic)" in done.stderr
+    done = run_script("--fast", "--dir", str(tmp_path / "w2"))
+    assert "Author: claude (anthropic)" in done.stderr and "Reviewer: codex (openai)" in done.stderr
+
+
+@pytest.mark.parametrize("args, fragment", [
+    (["--author", "gemini"], "--author must be"),
+    (["--reviewer", "gpt"], "--reviewer must be"),
+    (["--reviewer", ""], "--reviewer must be"),
+    (["--author", "claude", "--reviewer", "claude"], "different vendor"),
+    (["--author", "codex", "--reviewer", "codex"], "different vendor"),
+    (["--author"], "--author needs a value"),
+])
+def test_run_demo_refuses_bad_author_and_reviewer_before_creating_anything(tmp_path, args, fragment):
+    work = tmp_path / "work"
+    done = run_script("--fast", "--dir", str(work), *args)
+    assert done.returncode == 2 and fragment in done.stderr and not work.exists()
+
+
+def test_run_demo_live_checks_the_chosen_binaries_exist(tmp_path):
+    bare = tmp_path / "bin"
+    bare.mkdir()
+    (bare / "claude").write_text("#!/bin/sh\n")
+    (bare / "claude").chmod(0o755)
+    env = {**demo_env(), "PATH": f"{bare}:/usr/bin:/bin"}
+    work = tmp_path / "work"
+    done = subprocess.run(["bash", str(SCRIPT), "--live", "--author", "claude", "--reviewer", "codex", "--dir", str(work)],
+                          capture_output=True, text=True, env=env, timeout=60)
+    assert done.returncode == 2 and "codex CLI on PATH" in done.stderr and not work.exists()
+    done = subprocess.run(["bash", str(SCRIPT), "--live", "--author", "claude", "--dir", str(work)],
+                          capture_output=True, text=True, env=env, timeout=60)  # claude alone: no other vendor
+    assert done.returncode == 2 and "other than claude" in done.stderr and not work.exists()
+    done = subprocess.run(["bash", str(SCRIPT), "--live", "--author", "agy", "--reviewer", "claude", "--dir", str(work)],
+                          capture_output=True, text=True, env=env, timeout=60)
+    assert done.returncode == 2 and "agy CLI on PATH" in done.stderr and not work.exists()
+
+
 def test_run_demo_cleans_up_after_success_unless_asked_to_keep(tmp_path):
     work = tmp_path / "work"
     assert run_script("--dir", str(work)).returncode == 0

@@ -468,8 +468,8 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                         "result_status": result.status.value,
                         "summary": result.summary,
                         "blocked_reason": result.blocked_reason,
-                        "tokens_used": result.tokens_used,
-                        "cost_usd": result.cost_usd,
+                        "tokens_used": int(worker.get("tokens_used", 0)) + result.tokens_used,
+                        "cost_usd": float(worker.get("cost_usd", 0.0)) + result.cost_usd,
                         "enforcement_grade": result.enforcement_grade.value,
                     }
                 )
@@ -479,6 +479,8 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 worker["state"] = WorkerRunState.FAILED.value
                 worker["failures"] += 1
                 worker["fail_reasons"].append(payload.get("reason", ""))
+                worker["tokens_used"] = int(worker.get("tokens_used", 0)) + int(payload.get("tokens_used", 0))
+                worker["cost_usd"] = float(worker.get("cost_usd", 0.0)) + float(payload.get("cost_usd", 0.0))
             elif kind is EventType.WORKER_REAP:
                 worker["state"] = WorkerRunState.REAPED.value
     return state

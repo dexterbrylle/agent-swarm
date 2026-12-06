@@ -409,9 +409,14 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
     if harness == "codex":
         return HarnessGuardArtifact(harness, grade, ("--sandbox", mode))
     if harness == "agy":
-        mode_flags = ("--mode", "plan") if policy.read_only else ()
+        if policy.read_only:
+            mode_flag = "plan"
+        elif "Bash" in policy.allowed_tools:
+            mode_flag = "auto"
+        else:
+            mode_flag = "accept-edits"
         config_path = _write_text_atomic(directory / "settings.json", "{}", 0o444)
-        flags = (*mode_flags, "--sandbox", "--settings", str(config_path))
+        flags = ("--mode", mode_flag, "--sandbox", "--settings", str(config_path))
         return HarnessGuardArtifact(harness, grade, flags, config_path)
 
     metadata = {

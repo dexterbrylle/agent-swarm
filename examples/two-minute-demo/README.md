@@ -24,10 +24,18 @@ Options:
 | Option | Meaning |
 | --- | --- |
 | `--fast` | Default. Offline and deterministic. The "workers" are scripts. No agent CLI, network, token, or money is used. |
-| `--live` | Real CLIs. `claude` writes the fix. `pi`, `agy`, or `codex` (the first one found) reviews it. The CLIs spend real tokens. |
+| `--live` | Real CLIs. The author writes the fix and the reviewer reads it. The CLIs spend real tokens. Both binaries must be on `PATH`. |
+| `--author CLI` | The CLI that writes the fix: `claude` (default), `codex`, `agy`, or `pi`. |
+| `--reviewer CLI` | The CLI that reviews the fix: `pi`, `agy`, `codex`, or `claude`. Default: the first of `pi`, `agy`, `codex`, `claude` that is installed and from a different vendor than the author (`--fast`: `codex`, or `claude` when the author is `codex`). |
 | `--dir DIR` | Use `DIR` as the work directory. |
 | `--keep` | Keep the work directory after a successful run. A failed run always keeps it. |
 | `--verbose` | Print the JSON of every `asw` call. |
+
+Each CLI belongs to one vendor family: `claude` is `anthropic`, `codex` is `openai`, `agy` is `google`, and `pi` is `deepseek`. The author and the reviewer must be from different families. The script exits with code 2, before it creates any file, if a CLI name is not valid or both are from the same family. In `--live` mode it also exits with code 2 if a chosen binary is not on `PATH`.
+
+```bash
+uv run bash examples/two-minute-demo/run_demo.sh --live --author codex --reviewer claude
+```
 
 Set `ASW` to change the `asw` command (for example `ASW="python -m asw.cli"`) and `PYTHON` to change the interpreter.
 

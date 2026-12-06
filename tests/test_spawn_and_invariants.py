@@ -453,7 +453,7 @@ def test_headless_commands(tmp_path, provider, model, guard_flag):
                       *guard.cli_flags, *add_dir, "--model", model, instruction],
         "google": ["agy", "--output-format", "json", "--json-schema", str(schema),
                    *guard.cli_flags, *add_dir, "--model", model, "-p", instruction],
-        "openai": ["codex", "exec", "--json", *guard.cli_flags, "--model", model,
+        "openai": ["codex", "exec", "--json", "--skip-git-repo-check", *guard.cli_flags, "--model", model,
                    "--output-schema", str(schema), "-o", str(last), "-"],
         "deepseek": ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags,
                      "--tools", "read,find,grep", "--no-mcp", "--model", model],
@@ -479,6 +479,27 @@ def test_model_default_omits_the_model_flag_so_the_cli_picks_its_own(tmp_path, p
                                      schema_path=tmp_path / "s.json", codex_output_path=tmp_path / "l.json",
                                      briefs_dir=brief.parent)
     assert command[command.index("--model") + 1] == "gemini-flash"  # a real model name is still passed
+
+
+def test_codex_exec_is_headless_safe_and_only_write_domains_get_write_flags(tmp_path):
+    brief = tmp_path / "brief.md"
+
+    def codex_command(domain):
+        worker = build_worker_policy("coder" if domain == "codebase_write" else "scout", domain, "openai", "codex",
+                                     config=CONFIG)
+        return worker, build_headless_command(worker, compile_harness_guard(worker, tmp_path), brief)
+
+    worker, read = codex_command("codebase_readonly")
+    assert worker.read_only and "--skip-git-repo-check" in read
+    assert read[read.index("--sandbox") + 1] == "read-only"
+    assert "-c" not in read and not any("approval" in token for token in read)  # zero write permissions
+
+    worker, write = codex_command("codebase_write")
+    assert not worker.read_only and "--skip-git-repo-check" in write
+    assert write[write.index("--sandbox") + 1] == "workspace-write"
+    assert write[write.index("-c") + 1] == 'approval_policy="never"'  # piped stdin cannot answer a prompt
+    assert "--dangerously-bypass-approvals-and-sandbox" not in write
+    assert write[:2] == ["codex", "exec"] and write[-1] == "-"
 
 
 def test_agy_gets_the_brief_inline_and_no_squad_directory(tmp_path):

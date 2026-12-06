@@ -199,21 +199,50 @@ def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
         assert set(profile["capabilities"]) <= {"read", "search", "run_sandboxed_repro"}
 
 
+def _schema_objects(node):
+    if isinstance(node, dict):
+        if node.get("type") == "object":
+            yield node
+        for value in node.values():
+            yield from _schema_objects(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _schema_objects(value)
+
+
 def test_worker_result_json_schema_is_strict_and_excludes_worker_spend():
     schema = WORKER_RESULT_JSON_SCHEMA
+    objects = list(_schema_objects(schema))
+    assert len(objects) == 3  # WorkerResult, ClaimRecord, EvidenceRecord
+    for node in objects:
+        assert node["additionalProperties"] is False
+        assert set(node["required"]) == set(node["properties"])
     properties = schema["properties"]
-    assert schema["additionalProperties"] is False
-    assert schema["required"] == ["role", "status", "summary"]
     assert set(properties) == {"role", "status", "summary", "claims", "artifacts", "blocked_reason"}
     assert "tokens_used" not in json.dumps(schema) and "cost_usd" not in json.dumps(schema)
-    claim = properties["claims"]["items"]
-    assert claim["additionalProperties"] is False
-    assert claim["required"] == ["claim_id", "summary", "verdict"]
-    evidence = claim["properties"]["evidence"]
-    assert evidence["additionalProperties"] is False
-    assert evidence["required"] == ["command", "mode"]
+    evidence = properties["claims"]["items"]["properties"]["evidence"]
+    assert [option.get("type") for option in evidence["anyOf"]] == ["null", "object"]
+    assert "minItems" not in json.dumps(schema) and "maxItems" not in json.dumps(schema)
     assert properties["status"]["enum"] == [status.value for status in WorkerStatus]
-    assert claim["properties"]["verdict"]["enum"] == [verdict.value for verdict in ClaimVerdict]
+    assert properties["claims"]["items"]["properties"]["verdict"]["enum"] == [
+        verdict.value for verdict in ClaimVerdict
+    ]
+
+
+def test_worker_result_accepts_explicit_nulls_for_optional_fields():
+    claim = CLAIM | {"evidence": None}
+    parsed = worker_result_from_dict(
+        MINIMAL_RESULT | {"claims": [claim], "artifacts": None, "blocked_reason": None}
+    )
+    assert parsed.claims[0].evidence is None
+    assert parsed.artifacts == []
+    assert parsed.blocked_reason is None
+
+
+def test_worker_result_defaults_null_evidence_exit_code_to_zero():
+    evidence = {"command": "pytest", "mode": "REPLAY_VERIFIED", "exit_code": None}
+    result = worker_result_from_dict(MINIMAL_RESULT | {"claims": [CLAIM | {"evidence": evidence}]})
+    assert result.claims[0].evidence.exit_code == 0
 
 
 def test_host_still_injects_spend_into_worker_result():

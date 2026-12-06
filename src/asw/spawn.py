@@ -402,7 +402,12 @@ def build_headless_command(
     if harness == "codex":
         extra = ["--output-schema", str(schema_path)] if schema_path else []
         extra += ["-o", str(codex_output_path)] if codex_output_path else []
-        return ["codex", "exec", "--json", *effort, *guard.cli_flags, *model_flag, *extra, "-"]
+        # The brief arrives on stdin, so nobody can answer a prompt: never ask for approval on a write
+        # domain, and let a fresh directory outside a trusted git repo run. Read-only stays sandboxed.
+        headless = ["--skip-git-repo-check"]
+        if not policy.read_only:
+            headless += ["-c", 'approval_policy="never"']
+        return ["codex", "exec", "--json", *headless, *effort, *guard.cli_flags, *model_flag, *extra, "-"]
     if harness == "pi":
         return ["pi", "-p", "--mode", "json", "--no-session", *effort, *guard.cli_flags, *pi_tools,
                 *model_flag]

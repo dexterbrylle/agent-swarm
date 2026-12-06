@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Two-minute demo: fix two bugs in a small package, and let `asw` check the result.
 #
-#   run_demo.sh [--fast | --live] [--dir DIR] [--keep] [--verbose]
+#   run_demo.sh [--fast | --live] [--author CLI] [--reviewer CLI] [--dir DIR] [--keep] [--verbose]
 #
 # --fast  (default) Offline and deterministic. The "workers" are small scripts, so no agent CLI,
 #         network, tokens or money are used. Use it to see the control plane work, or in CI.
-# --live  Real CLIs: `claude` writes the fix; `pi`, `agy` or `codex` reviews it (first one found).
+# --live  Real CLIs: the author writes the fix and the reviewer reads it.
+# --author CLI    claude (default), codex, agy or pi: the CLI that writes the fix.
+# --reviewer CLI  pi, agy, codex or claude: the CLI that reviews it. It must come from a different
+#                 vendor than the author. Default: the first of pi, agy, codex, claude that is
+#                 installed (--live), or codex, else claude (--fast).
 #
 # Environment: ASW (the asw command, default: asw on PATH, else .venv/bin/asw in the checkout;
 #              may hold spaces, e.g. "python -m asw.cli"),
@@ -13,15 +17,20 @@
 set -euo pipefail
 
 HERE="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
-MODE=fast KEEP=0 VERBOSE=0 DIR=""
+MODE=fast KEEP=0 VERBOSE=0 DIR="" AUTHOR_CLI=claude REVIEWER_CLI="" REVIEWER_EXPLICIT=0
+need_value() {  # need_value OPTION VALUE...: an option that takes a value must have one
+  if [ $# -lt 2 ]; then echo "run_demo.sh: $1 needs a value (try --help)" >&2; exit 2; fi
+}
 while [ $# -gt 0 ]; do
   case "$1" in
     --fast) MODE=fast ;;
     --live) MODE=live ;;
     --keep) KEEP=1 ;;
     --verbose) VERBOSE=1 ;;
-    --dir) DIR="${2:?--dir needs a directory}"; shift ;;
-    -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --author) need_value "$@"; AUTHOR_CLI="$2"; shift ;;
+    --reviewer) need_value "$@"; REVIEWER_CLI="$2"; REVIEWER_EXPLICIT=1; shift ;;
+    --dir) need_value "$@"; DIR="$2"; shift ;;
+    -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "run_demo.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
   esac
   shift
@@ -42,13 +51,34 @@ for candidate in "${PYTHON:-}" python3 "$CHECKOUT_VENV/python"; do  # the first 
 done
 [ -n "$PY" ] || { echo "run_demo.sh: no python3 with pytest found; run 'uv run bash $0' or set PYTHON" >&2; exit 2; }
 
-AUTHOR=anthropic REVIEWER=openai
+# Each CLI belongs to one vendor family. The author and the reviewer must not share one.
+family_of() {
+  case "$1" in
+    claude) echo anthropic ;; codex) echo openai ;; agy) echo google ;; pi) echo deepseek ;;
+    *) return 1 ;;
+  esac
+}
+AUTHOR="$(family_of "$AUTHOR_CLI")" || { echo "run_demo.sh: --author must be claude, codex, agy or pi (got '$AUTHOR_CLI')" >&2; exit 2; }
+if [ "$REVIEWER_EXPLICIT" = 0 ]; then
+  if [ "$MODE" = live ]; then
+    for candidate in pi agy codex claude; do  # the first installed CLI from another vendor
+      [ "$(family_of "$candidate")" = "$AUTHOR" ] && continue
+      if command -v "$candidate" >/dev/null 2>&1; then REVIEWER_CLI="$candidate"; break; fi
+    done
+    [ -n "$REVIEWER_CLI" ] || { echo "run_demo.sh --live needs a reviewer CLI from a vendor other than $AUTHOR_CLI on PATH (pi, agy, codex or claude)" >&2; exit 2; }
+  else
+    REVIEWER_CLI=codex; [ "$AUTHOR_CLI" = codex ] && REVIEWER_CLI=claude
+  fi
+fi
+REVIEWER="$(family_of "$REVIEWER_CLI")" || { echo "run_demo.sh: --reviewer must be pi, agy, codex or claude (got '$REVIEWER_CLI')" >&2; exit 2; }
+if [ "$AUTHOR" = "$REVIEWER" ]; then
+  echo "run_demo.sh: --author $AUTHOR_CLI and --reviewer $REVIEWER_CLI are both $AUTHOR; the reviewer must come from a different vendor" >&2
+  exit 2
+fi
 if [ "$MODE" = live ]; then
-  command -v claude >/dev/null 2>&1 || { echo "run_demo.sh --live needs the claude CLI on PATH" >&2; exit 2; }
-  if   command -v pi    >/dev/null 2>&1; then REVIEWER=deepseek
-  elif command -v agy   >/dev/null 2>&1; then REVIEWER=google
-  elif command -v codex >/dev/null 2>&1; then REVIEWER=openai
-  else echo "run_demo.sh --live needs a second CLI on PATH: pi, agy or codex" >&2; exit 2; fi
+  for cli in "$AUTHOR_CLI" "$REVIEWER_CLI"; do
+    command -v "$cli" >/dev/null 2>&1 || { echo "run_demo.sh --live needs the $cli CLI on PATH" >&2; exit 2; }
+  done
 fi
 
 WORK="${DIR:-$(mktemp -d "${TMPDIR:-/tmp}/asw-demo.XXXXXX")}"
@@ -74,7 +104,7 @@ json_list() { "$PY" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; 
 setup() { "$PY" "$HERE/setup_demo_repo.py" "$@"; }
 
 START="$(now)"
-echo "Mode: $MODE   Work directory: $WORK" >&2
+echo "Mode: $MODE   Author: $AUTHOR_CLI ($AUTHOR)   Reviewer: $REVIEWER_CLI ($REVIEWER)   Work directory: $WORK" >&2
 setup create "$WORK" >/dev/null
 BASE="$WORK/base" HEAD="$WORK/head" HELD="$WORK/held_src" BUNDLE="$WORK/bundle"
 F=(--mission-id demo --squad-dir "$WORK/.squad")

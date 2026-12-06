@@ -2,7 +2,7 @@
 title: agent-swarm
 eyebrow: MULTI-AGENT CONTROL PLANE
 lead: A Python standard-library control plane (`asw`) and Herdr workspace launcher (`agent-swarm`) for Claude Code, Codex, Antigravity, and Pi. It stores mission state in SQLite WAL and checks four finish gates before a mission closes.
-metrics: Modules=9, Runtime Dependencies=0, Invariants=11, Tests=557
+metrics: Modules=9, Runtime Dependencies=0, Invariants=11, Tests=572
 ---
 
 # agent-swarm
@@ -96,9 +96,13 @@ asw init --mission-id m-auth --objective "Fix token race" --done "Held-out G3 pa
 2. If the mission uses held-out tests, lock the test bundle outside the worker worktrees and pin it before you spawn the first worker. `asw` rejects a bundle pin after a worker spawns.
 
 ```bash
+asw bundle lock --repo-root . --out ~/.local/share/agent-swarm/worktrees/m-auth-heldout tests/test_auth.py
+
 asw plan --mission-id m-auth \
 	--pair anthropic:deepseek \
 	--pair openai:google \
+	--checklist "repro=c1" \
+	--checklist write-docs \
 	--held-out-bundle ~/.local/share/agent-swarm/worktrees/m-auth-heldout
 ```
 
@@ -116,10 +120,10 @@ asw spawn --mission-id m-auth --role coder --role-profile worker --domain codeba
 asw wait --mission-id m-auth --role coder --wall-timeout 1800 --stall 300
 ```
 
-5. Record the worker result file. `asw complete` validates the JSON schema and scans the text for prompt-injection anomalies.
+5. Collect the worker result. `asw complete` reads the WorkerResult JSON from the worker stdout, validates the schema, writes `.squad/m-auth/results/coder.json` on the host, and scans the text for prompt-injection anomalies.
 
 ```bash
-asw complete --mission-id m-auth --role coder --result-file .squad/m-auth/results/coder.json
+asw complete --mission-id m-auth --role coder
 ```
 
 6. Replay the proof command on both the base tree and the head tree without calling an LLM.
@@ -129,18 +133,25 @@ asw verify --mission-id m-auth --role coder --claim-id c1 \
 	--base-dir /path/to/base --head-dir /path/to/head --command "pytest -q tests/test_auth.py"
 ```
 
-7. View live mission progress in a terminal pane.
+7. Resolve a checklist row. `asw verify` resolves a row that is linked by `claim_id`. `asw checklist --resolve` closes a row that has no claim.
+
+```bash
+asw checklist --mission-id m-auth --resolve write-docs
+```
+
+8. View live mission progress in a terminal pane.
 
 ```bash
 asw watch --mission-id m-auth
 ```
 
-8. Close the mission through gates G1 through G4.
+9. Close the mission through gates G1 through G4. `--allowed-prefix` names the paths that G3 may apply from the head tree, and it defaults to the `[verify]` value in `agentswarm.toml`.
 
 ```bash
 asw finish --mission-id m-auth \
 	--base-repo /path/to/base --head-repo /path/to/merged \
 	--held-out-bundle ~/.local/share/agent-swarm/worktrees/m-auth-heldout \
+	--allowed-prefix src/ \
 	--g3-cmd-json '["pytest", "-q"]'
 ```
 
@@ -148,7 +159,7 @@ asw finish --mission-id m-auth \
 
 Measurement has three active layers today.
 
-- **Control-plane correctness and safety.** The test suite in `tests/` runs 557 tests (`uv run pytest -q`, about 40 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, a 360 KB regex backtracking payload, and full `herdr-core` terminal spawn, wait, G1, and cleanup paths.
+- **Control-plane correctness and safety.** The test suite in `tests/` runs 572 tests (`uv run pytest -q`, about 50 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, a 360 KB regex backtracking payload, and full `herdr-core` terminal spawn, wait, G1, and cleanup paths.
 - **Per-mission operational metrics.** The ledger records `spawns_used`, `tokens_used`, `cost_usd`, worker elapsed time, retry counts per role, and gate results for G1 through G4. `asw watch` displays these numbers live, and `asw finish` writes them to `result.json`.
 - **Two-minute demo and measured baseline.** `examples/two-minute-demo/run_demo.sh` runs a small mission on `pkg/rate_limiter.py` with two seeded bugs. Use `--fast` for an offline run with scripted workers and no token cost. Use `--live` for real CLIs, where Claude writes the fix and a read-only challenger reviews it. Measured runs from 2026-12-06:
   - Single agent (`claude-sonnet-5-5`): 15.6 s wall clock, 143,358 tokens, $0.1224, 4 of 4 held-out tests passed. No cross-vendor review, no tamper-isolated G3, and no ledger audit trail.
@@ -208,7 +219,7 @@ Measurement has three active layers today.
 
 ## Architecture
 
-The `asw` package contains eight Python modules under `src/asw/`. Each module owns one part of the control plane.
+The `asw` package contains nine Python modules under `src/asw/`. Each module owns one part of the control plane.
 
 ```text title="Diagram 1. Control plane and agent CLI layout"
 +----------------------------------------------------------------------------+
@@ -218,7 +229,7 @@ The `asw` package contains eight Python modules under `src/asw/`. Each module ow
                                       |
                                       v
 +----------------------------------------------------------------------------+
-| `asw` CONTROL PLANE (src/asw/, 8 standard-library modules, 0 runtime deps) |
+| `asw` CONTROL PLANE (src/asw/, 9 standard-library modules, 0 runtime deps) |
 |  schema.py  Separates WorkerStatus from ClaimVerdict. Serializes JSON.     |
 |  store.py   Writes SQLite WAL events on local disk. Folds mission state.   |
 |  policy.py  Maps providers to CLIs. Resolves role models and tool guards.  |
@@ -226,6 +237,7 @@ The `asw` package contains eight Python modules under `src/asw/`. Each module ow
 |  spawn.py   Commits SPAWNING before launch. Enforces budgets and timeouts. |
 |  verify.py  Replays evidence without an LLM. Runs clean-base G3 and G1-G4. |
 |  guard.py   Wraps untrusted worker text. Flags suspicious output patterns. |
+|  resources.py Bundles default config, doctrine, and skill files.           |
 |  cli.py     Provides the `asw` CLI, `asw watch`, and `agent-swarm`.        |
 +-----------+-----------------+-----------------+-----------------+----------+
             |                 |                 |                 |
@@ -239,14 +251,14 @@ The `asw` package contains eight Python modules under `src/asw/`. Each module ow
 
 ## Provider routing and role models in `agentswarm.toml`
 
-Each model family runs on its own agent CLI. Every role (`lead`, `scout`, `worker`, `challenger`, and `judge`) defines `[roles.<role>.models.<provider>]` entries so you can customize the model ID and reasoning effort per CLI.
+Each provider family runs on its native agent CLI by default. The `[harnesses]` table in `agentswarm.toml` can route any family through another supported CLI. Every role (`lead`, `scout`, `worker`, `challenger`, and `judge`) defines `[roles.<role>.models.<provider>]` entries so you can customize the model ID and reasoning effort per CLI.
 
 | Provider family | Agent CLI | Default worker / scout models | Runtime guard |
 | --- | --- | --- | --- |
-| `anthropic` | `claude` | `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5` | `--allowedTools` and a fail-closed `PreToolUse` hook |
-| `openai` | `codex` | `gpt-6.2-sol`, `gpt-6.2-astra` | macOS Seatbelt `--sandbox read-only` or `--sandbox workspace-write` |
-| `google` | `agy` | `gemini-4-neon-medium`, `gemini-4-hydrogen-high`, `gemini-4-carbon-low` | `--sandbox` and an ephemeral `--settings` file |
-| `deepseek` | `pi` | `deepseek-v4-pro`, `deepseek-flash` | Generated `pi.on("tool_call", ...)` extension |
+| `anthropic` | `claude` | `claude-sonnet-5-5`, `claude-haiku-5-5` | `--allowedTools` and a fail-closed `PreToolUse` hook |
+| `openai` | `codex` | `gpt-6.2-sol`, `gpt-6.1-terra` | macOS Seatbelt `--sandbox read-only` or `--sandbox workspace-write` |
+| `google` | `agy` | `gemini-4-hydrogen-high`, `gemini-4-hydrogen-medium` | `--mode plan` for read-only, `--mode auto` or `--mode accept-edits` for writes, plus `--sandbox` and an ephemeral `--settings` file |
+| `deepseek` | `pi` | `default` | Generated `pi.on("tool_call", ...)` extension |
 
 ## What `.squad/` stores
 
@@ -254,7 +266,7 @@ Each model family runs on its own agent CLI. Every role (`lead`, `scout`, `worke
 
 - `.squad/ledger.db` stores the append-only SQLite WAL event log. `asw` rejects network filesystems before it creates this file.
 - `.squad/briefs/` stores markdown task briefs for workers.
-- `.squad/results/` stores structured JSON reports that workers write when they finish.
+- `.squad/results/` stores result JSON that `asw complete` captures from worker stdout and writes on the host. Workers do not write these files.
 - `.squad/decisions.tsv` stores a tab-separated audit log of orchestration decisions.
 - `.squad/resume.md` stores a short state summary so a lead can compact context or resume after a disconnect.
 - `.squad/<mission_id>/` stores compiled CLI guards, worker logs, isolated temporary directories, and final mission outputs (`result.json`, `resume.md`, and `decisions.tsv`).
@@ -288,7 +300,6 @@ Each model family runs on its own agent CLI. Every role (`lead`, `scout`, `worke
 
 ```text title="Diagram 2. Repository layout"
 agent-swarm/
-├── .github/workflows/ci.yml  # Linux and macOS matrix on Python 3.10 and 3.13
 ├── pyproject.toml       # Python 3.10+, 0 runtime deps, pytest in dev group
 ├── uv.lock              # Lockfile for development tools
 ├── agentswarm.toml      # Default session, worktree root, CLIs, and roles
@@ -306,6 +317,6 @@ agent-swarm/
 │   └── two-minute-demo/ # Offline and live demo on a seeded rate limiter
 ├── src/asw/             # Nine standard-library control-plane modules
 │   └── resources.py     # Bundled config, doctrine, and skill lookup
-├── tests/               # 557 tests covering invariants I1 through I11
+├── tests/               # 572 tests covering invariants I1 through I11
 └── README.md            # Project documentation (render README.html locally via /to-html)
 ```
