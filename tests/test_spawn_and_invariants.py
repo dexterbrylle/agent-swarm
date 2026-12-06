@@ -463,6 +463,24 @@ def test_headless_commands(tmp_path, provider, model, guard_flag):
         assert str(brief) not in command and str(brief.parent) not in command
 
 
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "deepseek", "google"])
+@pytest.mark.parametrize("model", ["default", "DEFAULT", " Default ", ""])
+def test_model_default_omits_the_model_flag_so_the_cli_picks_its_own(tmp_path, provider, model):
+    worker = policy("scout", provider, "sonnet")
+    object.__setattr__(worker, "model", model)  # the policy may be frozen; the config value is what matters
+    brief = tmp_path / "briefs" / "scout.md"
+    command = build_headless_command(worker, compile_harness_guard(worker, tmp_path), brief,
+                                     schema_path=tmp_path / "s.json", codex_output_path=tmp_path / "l.json",
+                                     briefs_dir=brief.parent)
+    assert "--model" not in command and model not in command
+    assert command[0] == {"anthropic": "claude", "openai": "codex", "deepseek": "pi", "google": "agy"}[provider]
+    named = policy("scout", provider, "gemini-flash")
+    command = build_headless_command(named, compile_harness_guard(named, tmp_path), brief,
+                                     schema_path=tmp_path / "s.json", codex_output_path=tmp_path / "l.json",
+                                     briefs_dir=brief.parent)
+    assert command[command.index("--model") + 1] == "gemini-flash"  # a real model name is still passed
+
+
 def test_agy_gets_the_brief_inline_and_no_squad_directory(tmp_path):
     worker = policy("scout", "google", "gemini-flash")
     guard = compile_harness_guard(worker, tmp_path)

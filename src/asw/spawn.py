@@ -383,26 +383,29 @@ def build_headless_command(
     never before another flag); with ``prompt_text`` the brief is inlined and nothing under
     ``.squad`` is added to its workspace.
     """
-    harness, model = policy.harness, policy.model
+    harness = policy.harness
+    # "default" (or nothing) means: let the CLI choose its own model, so pass no --model at all.
+    name = (policy.model or "").strip()
+    model_flag = [] if name.lower() in ("", "default") else ["--model", policy.model]
     effort, pi_tools = _effort_flags(policy), _pi_tool_flags(policy)
     instruction = f"Read and execute {prompt_path}"
     inline_schema = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
     add_dir = ["--add-dir", str(briefs_dir)] if briefs_dir is not None else []
     if harness == "claude":
         return ["claude", "-p", "--output-format", "json", "--json-schema", inline_schema,
-                *effort, *guard.cli_flags, *add_dir, "--model", model, instruction]
+                *effort, *guard.cli_flags, *add_dir, *model_flag, instruction]
     if harness == "agy":
         return ["agy", "--output-format", "json",
                 "--json-schema", str(schema_path) if schema_path else inline_schema,
-                *effort, *guard.cli_flags, *([] if prompt_text is not None else add_dir), "--model", model,
+                *effort, *guard.cli_flags, *([] if prompt_text is not None else add_dir), *model_flag,
                 "-p", prompt_text if prompt_text is not None else instruction]
     if harness == "codex":
         extra = ["--output-schema", str(schema_path)] if schema_path else []
         extra += ["-o", str(codex_output_path)] if codex_output_path else []
-        return ["codex", "exec", "--json", *effort, *guard.cli_flags, "--model", model, *extra, "-"]
+        return ["codex", "exec", "--json", *effort, *guard.cli_flags, *model_flag, *extra, "-"]
     if harness == "pi":
         return ["pi", "-p", "--mode", "json", "--no-session", *effort, *guard.cli_flags, *pi_tools,
-                "--model", model]
+                *model_flag]
     raise ValueError(f"Unknown harness: {harness}")
 
 

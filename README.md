@@ -2,7 +2,7 @@
 title: agent-swarm
 eyebrow: MULTI-AGENT CONTROL PLANE
 lead: A Python standard-library control plane (`asw`) and Herdr workspace launcher (`agent-swarm`) for Claude Code, Codex, Antigravity, and Pi. It stores mission state in SQLite WAL and checks four finish gates before a mission closes.
-metrics: Modules=8, Runtime Dependencies=0, Invariants=11, Tests=379
+metrics: Modules=9, Runtime Dependencies=0, Invariants=11, Tests=557
 ---
 
 # agent-swarm
@@ -146,11 +146,14 @@ asw finish --mission-id m-auth \
 
 ## How this is measured
 
-Measurement has two active layers today and one open gap.
+Measurement has three active layers today.
 
-- **Control-plane correctness and safety.** The test suite in `tests/` runs 379 tests (`uv run pytest -q`, about 18 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, a 360 KB regex backtracking payload, and full `herdr-core` terminal spawn, wait, G1, and cleanup paths.
+- **Control-plane correctness and safety.** The test suite in `tests/` runs 557 tests (`uv run pytest -q`, about 40 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, a 360 KB regex backtracking payload, and full `herdr-core` terminal spawn, wait, G1, and cleanup paths.
 - **Per-mission operational metrics.** The ledger records `spawns_used`, `tokens_used`, `cost_usd`, worker elapsed time, retry counts per role, and gate results for G1 through G4. `asw watch` displays these numbers live, and `asw finish` writes them to `result.json`.
-- **What is not measured yet.** Live end-to-end LLM wall-clock speed and token-cost savings against a single-agent baseline have not been benchmarked yet. Any speedup estimates in `docs/agent-swarm-plan.md` are design targets, not measured production benchmarks.
+- **Two-minute demo and measured baseline.** `examples/two-minute-demo/run_demo.sh` runs a small mission on `pkg/rate_limiter.py` with two seeded bugs. Use `--fast` for an offline run with scripted workers and no token cost. Use `--live` for real CLIs, where Claude writes the fix and a read-only challenger reviews it. Measured runs from 2026-12-06:
+  - Single agent (`claude-sonnet-5-5`): 15.6 s wall clock, 143,358 tokens, $0.1224, 4 of 4 held-out tests passed. No cross-vendor review, no tamper-isolated G3, and no ledger audit trail.
+  - `agent-swarm` live (`claude-sonnet-5-5` coder and `pi` DeepSeek read-only challenger): 68.3 s wall clock, 249,036 tokens total ($0.1437 coder and $0.0161 challenger, $0.1598 total), 4 of 4 held-out tests passed, and G1 through G4 passed with `asw finish` exit 0. The run also produced a cross-vendor review and deterministic audit artifacts.
+  The swarm spends more wall clock time and tokens on tiny tasks. In return it adds independent cross-vendor review, tamper-isolated held-out verification, and a crash-safe audit ledger.
 
 ## Doctrine, principles, and skills
 
@@ -285,9 +288,12 @@ Each model family runs on its own agent CLI. Every role (`lead`, `scout`, `worke
 
 ```text title="Diagram 2. Repository layout"
 agent-swarm/
+├── .github/workflows/ci.yml  # Linux and macOS matrix on Python 3.10 and 3.13
 ├── pyproject.toml       # Python 3.10+, 0 runtime deps, pytest in dev group
 ├── uv.lock              # Lockfile for development tools
 ├── agentswarm.toml      # Default session, worktree root, CLIs, and roles
+├── LICENSE              # MIT license
+├── Makefile             # check and check-wheel targets
 ├── doctrine/
 │   ├── worker.md        # Worker contract under 200 tokens
 │   ├── karpathy.md      # Coding discipline gates and surgical change rules
@@ -296,8 +302,10 @@ agent-swarm/
 │   └── agent-swarm-skill/
 │       ├── SKILL.md     # Skill router for Claude, Codex, Antigravity, and Pi
 │       └── playbooks/   # investigate, implement, arena, and interrogate
-├── src/asw/             # Eight standard-library control-plane modules
-├── tests/               # 379 tests covering invariants I1 through I11
-├── docs/                # Architecture spec and Herdr guide
+├── examples/
+│   └── two-minute-demo/ # Offline and live demo on a seeded rate limiter
+├── src/asw/             # Nine standard-library control-plane modules
+│   └── resources.py     # Bundled config, doctrine, and skill lookup
+├── tests/               # 557 tests covering invariants I1 through I11
 └── README.md            # Project documentation (render README.html locally via /to-html)
 ```

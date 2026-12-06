@@ -400,6 +400,10 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
     if directory.is_symlink():
         raise ValueError(f"Guard directory is a symlink: {directory}")
     directory.mkdir(parents=True, exist_ok=True)
+    tools = policy.allowed_tools
+    if harness == "claude":
+        # Claude's --json-schema returns through a synthetic tool; it only formats the final JSON.
+        tools = tuple(dict.fromkeys((*tools, "StructuredOutput")))
     grade = _grade_for(harness, policy.read_only)
     mode = "read-only" if policy.read_only else "workspace-write"
     if harness == "codex":
@@ -411,7 +415,7 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
         return HarnessGuardArtifact(harness, grade, flags, config_path)
 
     metadata = {
-        "allowed_tools": policy.allowed_tools,
+        "allowed_tools": tools,
         "denied_tools": policy.denied_tools,
         "read_only": policy.read_only,
         "destructive_patterns": DESTRUCTIVE_COMMAND_PATTERNS,
@@ -432,7 +436,7 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
         {"type": "command", "command": command},
     ]}]}}
     config_path = _write_text_atomic(directory / "settings.json", to_canonical_json(settings), 0o444)
-    flags = ("--allowedTools", ",".join(policy.allowed_tools), "--settings", str(config_path))
+    flags = ("--allowedTools", ",".join(tools), "--settings", str(config_path))
     return HarnessGuardArtifact(harness, grade, flags, config_path, hook_path, policy_path)
 
 

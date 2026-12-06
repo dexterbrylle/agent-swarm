@@ -152,7 +152,7 @@ def test_claude_hook_blocks_disallowed_tools_and_commands(tmp_path):
     artifact = compile_harness_guard(policy, tmp_path / "guard files")
     assert policy.enforcement_grade is artifact.enforcement_grade is EnforcementGrade.ADVISORY
     assert artifact.cli_flags == (
-        "--allowedTools", ",".join(policy.allowed_tools), "--settings", str(artifact.config_path)
+        "--allowedTools", ",".join((*policy.allowed_tools, "StructuredOutput")), "--settings", str(artifact.config_path)
     )
     assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o555
     for path in (artifact.config_path, artifact.policy_path):
@@ -190,6 +190,25 @@ def test_claude_hook_blocks_bash_for_read_only_workers(tmp_path):
         assert check.returncode == expected, check.stderr
     with pytest.raises(ValueError, match="Bash"):
         compile_harness_guard(replace(policy, allowed_tools=("Bash",)), tmp_path)
+
+
+def test_claude_hook_allows_structured_output_on_read_only_workers(tmp_path):
+    policy = build_worker_policy("scout", "review", "anthropic", "haiku")
+    artifact = compile_harness_guard(policy, tmp_path)
+    assert "StructuredOutput" in artifact.cli_flags[1].split(",")
+    assert "StructuredOutput" in json.loads(artifact.policy_path.read_text())["allowed_tools"]
+    for tool, tool_input, expected in [
+        ("StructuredOutput", {"role": "scout", "status": "PASS", "summary": "ok"}, 0),
+        ("Write", {"file_path": "x"}, 2),
+        ("Edit", {"file_path": "x", "old_string": "a", "new_string": "b"}, 2),
+        ("Bash", {"command": "ls"}, 2),
+    ]:
+        check = subprocess.run(
+            [str(artifact.hook_path)],
+            input=json.dumps({"tool_name": tool, "tool_input": tool_input}),
+            text=True, capture_output=True, timeout=5,
+        )
+        assert check.returncode == expected, (tool, check.stderr)
 
 
 @pytest.mark.parametrize(("domain", "mode"), [

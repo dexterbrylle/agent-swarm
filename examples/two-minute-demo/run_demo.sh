@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Two-minute demo: fix two bugs in a small package, and let `asw` check the result.
+#
+#   run_demo.sh [--fast | --live] [--dir DIR] [--keep] [--verbose]
+#
+# --fast  (default) Offline and deterministic. The "workers" are small scripts, so no agent CLI,
+#         network, tokens or money are used. Use it to see the control plane work, or in CI.
+# --live  Real CLIs: `claude` writes the fix; `pi`, `agy` or `codex` reviews it (first one found).
+#
+# Environment: ASW (the asw command, default: asw on PATH, else .venv/bin/asw in the checkout;
+#              may hold spaces, e.g. "python -m asw.cli"),
+#              PYTHON (a python3 that has pytest, default: python3, else .venv/bin/python in the checkout).
+set -euo pipefail
+
+HERE="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+MODE=fast KEEP=0 VERBOSE=0 DIR=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fast) MODE=fast ;;
+    --live) MODE=live ;;
+    --keep) KEEP=1 ;;
+    --verbose) VERBOSE=1 ;;
+    --dir) DIR="${2:?--dir needs a directory}"; shift ;;
+    -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "run_demo.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+CHECKOUT_VENV="$HERE/../../.venv/bin"  # present when you run the demo from a checkout after `uv sync`
+if [ -z "${ASW:-}" ]; then  # default: asw on PATH, else the checkout's virtual environment
+  if command -v asw >/dev/null 2>&1; then ASW=asw; else ASW="$CHECKOUT_VENV/asw"; fi
+fi
+run_asw() { $ASW "$@"; }  # ASW is split into words on purpose
+command -v "${ASW%% *}" >/dev/null 2>&1 || { echo "run_demo.sh: '${ASW%% *}' not found; install asw (uv tool install .) or set ASW" >&2; exit 2; }
+PY=""
+for candidate in "${PYTHON:-}" python3 "$CHECKOUT_VENV/python"; do  # the first python that has pytest
+  [ -n "$candidate" ] || continue
+  found="$(command -v "$candidate" || true)"
+  if [ -n "$found" ] && "$found" -c 'import pytest' 2>/dev/null; then PY="$found"; break; fi
+  [ -n "${PYTHON:-}" ] && [ "$candidate" = "$PYTHON" ] && break  # an explicit PYTHON is never replaced
+done
+[ -n "$PY" ] || { echo "run_demo.sh: no python3 with pytest found; run 'uv run bash $0' or set PYTHON" >&2; exit 2; }
+
+AUTHOR=anthropic REVIEWER=openai
+if [ "$MODE" = live ]; then
+  command -v claude >/dev/null 2>&1 || { echo "run_demo.sh --live needs the claude CLI on PATH" >&2; exit 2; }
+  if   command -v pi    >/dev/null 2>&1; then REVIEWER=deepseek
+  elif command -v agy   >/dev/null 2>&1; then REVIEWER=google
+  elif command -v codex >/dev/null 2>&1; then REVIEWER=openai
+  else echo "run_demo.sh --live needs a second CLI on PATH: pi, agy or codex" >&2; exit 2; fi
+fi
+
+WORK="${DIR:-$(mktemp -d "${TMPDIR:-/tmp}/asw-demo.XXXXXX")}"
+WORK="$("$PY" -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$WORK")"  # a relative --dir must survive the later cd
+OK=0
+cleanup() {
+  if [ "$KEEP" = 1 ] || [ "$OK" = 0 ]; then echo "Demo files kept in $WORK" >&2
+  else chmod -R u+w "$WORK" 2>/dev/null || true; rm -rf "$WORK"; fi
+}
+trap cleanup EXIT
+
+now() { "$PY" -c 'import time; print(time.time())'; }
+step() { printf '\n==> %s\n' "$*" >&2; }
+OUT=""
+call() { # call ASW_ARGS...: run asw, keep stdout in $OUT, stop the demo if asw fails
+  local code=0
+  OUT="$(run_asw "$@")" || code=$?
+  [ "$VERBOSE" = 1 ] && printf '%s\n' "$OUT" >&2
+  if [ "$code" -ne 0 ]; then echo "asw $1 failed (exit $code):" >&2; printf '%s\n' "$OUT" >&2; exit "$code"; fi
+  return 0
+}
+json_list() { "$PY" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+setup() { "$PY" "$HERE/setup_demo_repo.py" "$@"; }
+
+START="$(now)"
+echo "Mode: $MODE   Work directory: $WORK" >&2
+setup create "$WORK" >/dev/null
+BASE="$WORK/base" HEAD="$WORK/head" HELD="$WORK/held_src" BUNDLE="$WORK/bundle"
+F=(--mission-id demo --squad-dir "$WORK/.squad")
+cd "$WORK"
+
+step "1/9 asw init"
+call init "${F[@]}" --objective "Fix the two bugs in pkg/rate_limiter.py" \
+  --done "The held-out tests pass on the merged tree" --playbook implement
+
+step "2/9 asw bundle lock: copy the held-out tests out of reach of the workers"
+call bundle lock --repo-root "$HELD" --out "$BUNDLE" held_out conftest.py pyproject.toml
+
+step "3/9 asw plan: cross-vendor pair $AUTHOR:$REVIEWER, checklist, pinned bundle, budget"
+call plan "${F[@]}" --pair "$AUTHOR:$REVIEWER" --checklist burst=c1 --checklist window=c2 \
+  --checklist reviewed --held-out-bundle "$BUNDLE" --max-usd 5
+
+step "4/9 asw spawn + wait + complete: the coder ($AUTHOR)"
+if [ "$MODE" = fast ]; then
+  CODER=(--command-json "$(json_list "$PY" "$HERE/setup_demo_repo.py" fast-worker "$HEAD")")
+  REVIEW=(--command-json "$(json_list "$PY" "$HERE/setup_demo_repo.py" fast-reviewer)")
+  SLICE="Fix pkg/rate_limiter.py."
+  RSLICE="Review the fix."
+  WAIT=()
+else
+  CODER=() REVIEW=()
+  SLICE="Fix the bugs in pkg/rate_limiter.py so it behaves as its docstring says. Only edit pkg/rate_limiter.py. \
+Your final output must be one WorkerResult JSON object with status PASS and exactly two claims, both with \
+verdict VERIFIED and evidence null (the host replays them): c1 'A burst of limit+1 calls allows exactly limit' \
+and c2 'A rejected call does not extend the window'."
+  RSLICE="Read pkg/rate_limiter.py and its docstring in this directory. Report PASS with no claims if the code \
+follows the docstring, or ISSUES with a summary of the defect. Do not edit files."
+  WAIT=(--wall-timeout 900 --stall 300)
+fi
+call spawn "${F[@]}" --role coder --provider "$AUTHOR" --domain codebase_write --work-dir "$HEAD" \
+  --slice "$SLICE" ${CODER[@]+"${CODER[@]}"}
+call wait "${F[@]}" --role coder ${WAIT[@]+"${WAIT[@]}"}
+call complete "${F[@]}" --role coder
+
+step "5/9 asw spawn + wait + complete: the reviewer ($REVIEWER, a different vendor)"
+call spawn "${F[@]}" --role challenger --provider "$REVIEWER" --reviewing coder --domain codebase_readonly \
+  --work-dir "$HEAD" --slice "$RSLICE" ${REVIEW[@]+"${REVIEW[@]}"}
+call wait "${F[@]}" --role challenger ${WAIT[@]+"${WAIT[@]}"}
+call complete "${F[@]}" --role challenger
+
+step "6/9 asw checklist: the reviewer has read the diff"
+call checklist "${F[@]}" --resolve reviewed --role challenger
+
+step "7/9 asw verify: replay both claims on base and on head (they must fail on base and pass on head)"
+C1="$(setup replay-command c1 --python "$PY")" C2="$(setup replay-command c2 --python "$PY")"
+VERIFY=0
+run_asw verify "${F[@]}" --base-dir "$BASE" --head-dir "$HEAD" --claim "coder:c1:$C1" --claim "coder:c2:$C2" \
+  > "$WORK/verify.json" || VERIFY=$?
+[ "$VERBOSE" = 1 ] && cat "$WORK/verify.json" >&2
+"$PY" - "$WORK/verify.json" <<'PYEOF'
+import json, sys
+for item in json.load(open(sys.argv[1])).get("results", []):
+    print(f"    {item['claim_id']}: {item['replay']['verdict']} ({item['replay']['reason']})", file=sys.stderr)
+PYEOF
+
+step "8/9 asw finish: G1 liveness, G2 checklist, G3 held-out tests on the merged tree, G4 evidence"
+G3_CMD="$(json_list "$PY" -m pytest -q -p no:cacheprovider)"
+FINISH=0
+run_asw finish "${F[@]}" --base-repo "$BASE" --head-repo "$HEAD" --held-out-bundle "$BUNDLE" \
+  --g3-cmd-json "$G3_CMD" --allowed-prefix pkg/ > "$WORK/finish.json" || FINISH=$?
+[ "$VERBOSE" = 1 ] && cat "$WORK/finish.json" >&2
+
+step "9/9 summary"
+run_asw status "${F[@]}" > "$WORK/status.json"
+END="$(now)"
+"$PY" - "$WORK/finish.json" "$WORK/status.json" "$START" "$END" "$MODE" "$VERIFY" "$FINISH" <<'PYEOF'
+import json, sys
+finish, status = (json.load(open(path)) for path in sys.argv[1:3])
+start, end, mode, verify, code = float(sys.argv[3]), float(sys.argv[4]), sys.argv[5], sys.argv[6], sys.argv[7]
+gates = finish.get("gate_results", {})
+workers = status.get("workers", {})
+tokens = sum(int(w.get("tokens_used", 0)) for w in workers.values())
+cost = sum(float(w.get("cost_usd", 0.0)) for w in workers.values())
+print()
+for name in ("G1", "G2", "G3", "G4"):
+    gate = gates.get(name, {})
+    state = "PASS" if gate.get("passed") else "FAIL"
+    detail = gate.get("reason") or ("unresolved: " + ", ".join(
+        str(r.get("id", r)) for r in gate.get("unfilled_checklist", [])) if gate.get("unfilled_checklist") else "")
+    print(f"{name} {state}" + (f"  ({detail})" if detail and state == "FAIL" else ""))
+print(f"asw finish exit code: {code}   asw verify exit code: {verify}")
+print(f"Wall-clock time: {end - start:.1f} s")
+print(f"Tokens used: {tokens}")
+print(f"Cost: ${cost:.4f}")
+if mode == "fast":
+    print("(fast mode: the workers are scripts, so no tokens or money were spent)")
+PYEOF
+if [ "$FINISH" -eq 0 ]; then OK=1; fi
+exit "$FINISH"
