@@ -52,6 +52,7 @@ class EventType(str, Enum):
     CLAIM_VERIFIED = "claim_verified"
     DECISION = "decision"
     MISSION_FINISH = "mission_finish"
+    CHECKLIST_RESOLVED = "checklist_resolved"
 
 
 @dataclass
@@ -219,6 +220,61 @@ def worker_result_from_dict(data: dict[str, Any]) -> WorkerResult:
         )
     except (KeyError, TypeError, OverflowError) as exc:
         raise ValueError(f"Invalid worker result: {exc}") from exc
+
+
+WORKER_RESULT_JSON_SCHEMA: dict[str, Any] = {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "WorkerResult",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["role", "status", "summary"],
+    "properties": {
+        "role": {"type": "string"},
+        "status": {"type": "string", "enum": [status.value for status in WorkerStatus]},
+        "summary": {"type": "string"},
+        "claims": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["claim_id", "summary", "verdict"],
+                "properties": {
+                    "claim_id": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "verdict": {
+                        "type": "string",
+                        "enum": [verdict.value for verdict in ClaimVerdict],
+                    },
+                    "evidence": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["command", "mode"],
+                        "properties": {
+                            "command": {"type": "string"},
+                            "mode": {
+                                "type": "string",
+                                "enum": [mode.value for mode in EvidenceMode],
+                            },
+                            "exit_code": {"type": "integer"},
+                            "base_sha": {"type": ["string", "null"]},
+                            "head_sha": {"type": ["string", "null"]},
+                            "time_window": {
+                                "type": ["array", "null"],
+                                "items": {"type": "string"},
+                                "minItems": 2,
+                                "maxItems": 2,
+                            },
+                            "artifact_hash": {"type": ["string", "null"]},
+                        },
+                    },
+                },
+            },
+        },
+        "artifacts": {"type": "array", "items": {"type": "string"}},
+        # Host-reported spend only: a worker may not declare tokens_used or cost_usd.
+        "blocked_reason": {"type": ["string", "null"]},
+    },
+}
 
 
 def decision_row_to_tsv(row: DecisionRow) -> str:

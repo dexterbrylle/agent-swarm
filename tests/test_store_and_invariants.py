@@ -23,6 +23,7 @@ from asw.store import (
     fold_events,
     render_decisions_tsv,
     render_resume_md,
+    unfilled_checklist,
 )
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -296,6 +297,63 @@ def test_i11_same_claim_id_from_two_roles_does_not_collide():
     assert cli.evaluate_gates(state)["G2"]["inconclusive_claims"] == [claim_key("a", "c1")]
 
 
+def checklist_events(*extra, plan=None):
+    rows = [{"item": "repro"}, {"item": "fix", "claim_id": "c2"}, {"id": "docs-row", "item": "docs"}]
+    script = [
+        (EventType.MISSION_INIT, None, {"objective": "o", "done_predicate": "d", "playbook": "p"}),
+        (EventType.MISSION_PLAN, None, {"wave": 1, "checklist": plan if plan is not None else rows}),
+        *extra,
+    ]
+    return [
+        LedgerEvent(seq=index, mission_id="m1", event_type=kind, timestamp="t", payload=payload, role=role)
+        for index, (kind, role, payload) in enumerate(script, 1)
+    ]
+
+
+def test_i11_checklist_rows_get_stable_ids():
+    state = fold_events(checklist_events())
+    assert [(row["id"], row["claim_id"]) for row in state.checklist] == [
+        ("repro", None), ("fix", "c2"), ("docs-row", None)
+    ]
+    assert [row["item"] for row in unfilled_checklist(state)] == ["repro", "fix", "docs"]
+    assert fold_events(checklist_events(plan=[{"id": "r", "item": "repro", "resolved": True}])).checklist == [
+        {"id": "r", "item": "repro", "claim_id": None, "resolved": True}
+    ]
+
+
+def test_i11_checklist_resolved_event_marks_matching_rows():
+    def resolve(item_id, by="lead"):
+        return (EventType.CHECKLIST_RESOLVED, by, {"item_id": item_id, "resolved_by": by})
+
+    state = fold_events(checklist_events(resolve("docs-row"), resolve("repro")))
+    assert [row["item"] for row in unfilled_checklist(state)] == ["fix"]
+    assert [row["resolved"] for row in state.checklist] == [True, False, True]
+    # An id no plan row ever had, or a missing key, is ignored rather than fatal.
+    stale = fold_events(checklist_events(resolve("missing"), (EventType.CHECKLIST_RESOLVED, None, {})))
+    assert len(unfilled_checklist(stale)) == 3
+
+
+def test_i11_verified_claim_auto_resolves_linked_checklist_rows():
+    def claimed(role="scout"):
+        return (EventType.CLAIM_VERIFIED, role, {"claim_id": "c2", "verdict": "VERIFIED"})
+
+    state = fold_events(checklist_events(claimed()))
+    assert [row["item"] for row in unfilled_checklist(state)] == ["repro", "docs"]
+
+    gated = fold_events(checklist_events(
+        claimed(role="challenger"), plan=[{"item": "fix", "claim_id": "c2", "role": "scout"}]
+    ))
+    assert len(unfilled_checklist(gated)) == 1
+
+
+def test_unfilled_checklist_honors_resolved_and_legacy_markers():
+    state = fold_events(checklist_events(plan=[
+        {"item": "a", "resolved": True}, {"item": "b", "status": "DONE"},
+        {"item": "c", "verdict": "VERIFIED"}, {"item": "d"},
+    ]))
+    assert [row["item"] for row in unfilled_checklist(state)] == ["d"]
+
+
 # --- CLI --------------------------------------------------------------------
 
 
@@ -403,7 +461,9 @@ def test_cli_finish_blocks_inconclusive_claim_and_open_checklist(mission, tmp_pa
     code, out = run_json(capsys, "finish", *flags)
     gate = out["gate_results"]["G2"]
     assert code == 1 and gate["inconclusive_claims"] == [claim_key("scout", "c1")]
-    assert gate["unfilled_checklist"] == [{"item": "repro"}]
+    assert gate["unfilled_checklist"] == [
+        {"id": "repro", "item": "repro", "claim_id": None, "resolved": False}
+    ]
 
 
 def test_cli_fail_and_watch_once(mission, capsys):

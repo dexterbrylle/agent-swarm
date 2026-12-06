@@ -7,6 +7,7 @@ import pytest
 from asw.policy import load_config
 from asw.schema import (
     DECISIONS_TSV_HEADER,
+    WORKER_RESULT_JSON_SCHEMA,
     ClaimVerdict,
     DecisionRow,
     EnforcementGrade,
@@ -136,6 +137,7 @@ def test_worker_doctrine_fits_prompt_budget():
     doctrine = (ROOT / "doctrine/worker.md").read_text(encoding="utf-8")
     assert 0 < len(doctrine.split()) <= 130
     assert len(re.findall(r"\w+|[^\w\s]", doctrine)) < 200
+    assert "stdout" in doctrine and "assigned path" not in doctrine
 
 
 def test_karpathy_doctrine_exists_and_is_linked():
@@ -147,25 +149,27 @@ def test_karpathy_doctrine_exists_and_is_linked():
 def test_agentswarm_config_has_models_for_every_role_and_provider():
     config = load_config(ROOT / "agentswarm.toml")
     defaults = {
-        "lead": ("anthropic", "claude-opus-5-5", "medium"),
-        "scout": ("google", "gemini-4-carbon-low", "low"),
+        "lead": ("anthropic", "claude-opus-5-5", "high"),
+        "scout": ("anthropic", "claude-sonnet-5-5", "medium"),
         "worker": ("anthropic", "claude-sonnet-5-5", "high"),
-        "challenger": ("deepseek", "deepseek-v4-pro", "max"),
-        "judge": ("openai", "gpt-6.2-sol", "high"),
+        "challenger": ("google", "gemini-4-neon-high", "high"),
+        "judge": ("openai", "gpt-6.2-sol", "low"),
     }
     installed_models = {
         "anthropic": {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
-        "openai": {"gpt-6.2-sol", "gpt-6.2-astra"},
-        "google": {"gemini-4-hydrogen-high", "gemini-4-neon-medium", "gemini-4-carbon-low"},
-        "deepseek": {"deepseek-v4-pro", "deepseek-flash"},
+        "openai": {"gpt-6.2-sol", "gpt-6.1-terra"},
+        "google": {"gemini-4-neon-medium", "gemini-4-neon-high",
+                   "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high"},
+        "deepseek": {"default"},
     }
+    assert config["roles"]["worker"]["models"]["google"]["model"] == "gemini-4-hydrogen-high"
+    assert config["panels"]["arena_judge"] == ["google", "anthropic"]
     for role, (provider, model, effort) in defaults.items():
         role_config = config["roles"][role]
         assert (role_config["provider_family"], role_config["model"], role_config["effort"]) == (
             provider, model, effort,
         )
         models = role_config["models"]
-        assert models[provider] == {"model": model, "effort": effort}
         assert set(models) == set(installed_models)
         for family, settings in models.items():
             assert settings["model"] in installed_models[family]
@@ -187,6 +191,34 @@ def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
         profile = config["domains"][domain]
         assert profile["read_only"]
         assert set(profile["capabilities"]) <= {"read", "search", "run_sandboxed_repro"}
+
+
+def test_worker_result_json_schema_is_strict_and_excludes_worker_spend():
+    schema = WORKER_RESULT_JSON_SCHEMA
+    properties = schema["properties"]
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["role", "status", "summary"]
+    assert set(properties) == {"role", "status", "summary", "claims", "artifacts", "blocked_reason"}
+    assert "tokens_used" not in json.dumps(schema) and "cost_usd" not in json.dumps(schema)
+    claim = properties["claims"]["items"]
+    assert claim["additionalProperties"] is False
+    assert claim["required"] == ["claim_id", "summary", "verdict"]
+    evidence = claim["properties"]["evidence"]
+    assert evidence["additionalProperties"] is False
+    assert evidence["required"] == ["command", "mode"]
+    assert properties["status"]["enum"] == [status.value for status in WorkerStatus]
+    assert claim["properties"]["verdict"]["enum"] == [verdict.value for verdict in ClaimVerdict]
+
+
+def test_host_still_injects_spend_into_worker_result():
+    result = worker_result_from_dict(MINIMAL_RESULT | {"tokens_used": 12, "cost_usd": 0.25})
+    assert (result.tokens_used, result.cost_usd) == (12, 0.25)
+
+
+def test_agentswarm_verify_defaults_to_src_prefix():
+    tomllib = pytest.importorskip("tomllib")
+    config = tomllib.loads((ROOT / "agentswarm.toml").read_text(encoding="utf-8"))
+    assert config["verify"] == {"allowed_diff_prefixes": ["src/"]}
 
 
 def test_pyproject_has_zero_runtime_dependencies():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -39,6 +40,8 @@ from asw.spawn import (
     PremiseStopError,
     SpawnRecord,
     check_g1_liveness,
+    collect_worker_result,
+    host_usage,
     mission_state,
     owns_group,
     reap_worker,
@@ -65,6 +68,7 @@ from asw.verify import (
     bundle_digest,
     evaluate_all_gates,
     git_head,
+    lock_held_out_bundle,
     replay_code_evidence,
     replayed_claims,
     run_clean_base_g3,
@@ -86,8 +90,10 @@ RESULT_CONTRACT = (
     'JSON object: {"role": str, "status": "PASS|ISSUES|BLOCKED", "summary": str, '
     '"claims": [{"claim_id": str, "summary": str, "verdict": "VERIFIED|NOT_VERIFIED|INCONCLUSIVE", '
     '"evidence": {"command": str, "mode": "REPLAY_VERIFIED|ARTIFACT_VERIFIED", "exit_code": int} | null}], '
-    '"artifacts": [str], "blocked_reason": str | null, "tokens_used": int, "cost_usd": number}'
+    '"artifacts": [str], "blocked_reason": str | null}. Print it as your final output; '
+    "the host records it, along with the tokens and cost it observes."
 )
+DEFAULT_ALLOWED_PREFIXES = ("src/",)
 DEFAULT_SESSION = "agent-swarm"
 
 EXIT_OK, EXIT_GATE_BLOCKED, EXIT_ERROR = 0, 1, 2
@@ -230,12 +236,28 @@ def cmd_log(args: argparse.Namespace) -> int:
 
 
 def cmd_complete(args: argparse.Namespace) -> int:
+    """Record a worker's result.
+
+    Without ``--result-file`` the host collects it from the worker's own output and writes
+    ``results/<role>.json`` itself. Tokens and cost are always the host's own observation
+    when the worker's CLI output has any; only a result with none keeps the file's numbers.
+    """
     validate_role(args.role)
 
     def reject_constant(name: str) -> None:
         raise ValueError(f"Non-finite number in result file: {name}")
 
-    data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
+    store = LedgerStore(args.squad_dir)
+    with store.transaction() as tx:
+        if _state_in(tx, args.mission_id).status != "ACTIVE":
+            raise ValueError(f"Mission already finished: {args.mission_id}")
+    if args.result_file is None:
+        _, data, _, _ = collect_worker_result(store, args.mission_id, args.role, squad_dir=args.squad_dir)
+    else:
+        data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
+        tokens, cost = host_usage(store, args.mission_id, args.role)
+        if isinstance(data, dict) and (tokens or cost):
+            data = {**data, "tokens_used": tokens, "cost_usd": cost}
     result, flags = guard_worker_result(data)
     if result.role != args.role:
         raise ValueError(f"Result role {result.role!r} does not match --role {args.role!r}")
@@ -259,9 +281,17 @@ def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
         return {"herdr_cleanup": {"terminal_id": details["terminal_id"], "error": str(exc)}}
 
 
+def _fail_payload(store: LedgerStore, mission_id: str, role: str, reason: str) -> dict[str, Any]:
+    """The failure reason plus any spend the worker's CLI output shows, so failed runs count too."""
+    tokens, cost = host_usage(store, mission_id, role)
+    return {"reason": reason, **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost else {})}
+
+
 def cmd_fail(args: argparse.Namespace) -> int:
     validate_role(args.role)
-    return _append_worker_event(args, EventType.WORKER_FAIL, {"reason": args.reason})
+    return _append_worker_event(
+        args, EventType.WORKER_FAIL, _fail_payload(LedgerStore(args.squad_dir), args.mission_id, args.role, args.reason)
+    )
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
@@ -280,6 +310,30 @@ def cmd_decide(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _allowed_prefixes(given: list[str], config_path: str | None) -> tuple[str, ...]:
+    """``--allowed-prefix`` flags, else ``[verify].allowed_diff_prefixes``, else ``src/``."""
+    prefixes = given
+    if not prefixes:
+        try:
+            configured = _config(config_path).get("verify", {}).get("allowed_diff_prefixes")
+        except (OSError, ValueError):
+            if config_path:
+                raise
+            configured = None
+        if configured is not None and not (
+            isinstance(configured, (list, tuple)) and all(isinstance(p, str) for p in configured)
+        ):
+            raise ValueError("[verify].allowed_diff_prefixes must be a list of strings")
+        prefixes = list(configured or DEFAULT_ALLOWED_PREFIXES)
+    normalized = []
+    for prefix in prefixes:
+        text = prefix.strip().replace("\\", "/")
+        if not text.strip("/") or text.startswith("/") or ".." in text.split("/") or text in (".", "./"):
+            raise ValueError(f"Unsafe --allowed-prefix: {prefix!r}")
+        normalized.append(text.rstrip("/") + "/")
+    return tuple(normalized)
+
+
 def cmd_finish(args: argparse.Namespace) -> int:
     g3_flags = (args.base_repo, args.head_repo, args.held_out_bundle, args.g3_cmd_json)
     configured = all(flag is not None for flag in g3_flags)
@@ -291,6 +345,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
         if not (isinstance(command, list) and command and all(isinstance(c, str) for c in command)):
             raise ValueError("--g3-cmd-json must be a non-empty JSON list of strings")
 
+    prefixes = _allowed_prefixes(args.allowed_prefix, args.config) if configured else DEFAULT_ALLOWED_PREFIXES
     store = LedgerStore(args.squad_dir)
     out = _mission_dir(store, args.mission_id)
     g3_output: dict[str, Any] | None = None
@@ -321,6 +376,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
             full = run_clean_base_g3(
                 Path(args.base_repo), Path(args.head_repo), Path(args.held_out_bundle), command,
                 g1_result=g1, timeout_s=args.g3_timeout, expected_manifest_sha256=pin,
+                allowed_diff_prefixes=prefixes,
             )
             g3 = {key: full[key] for key in G3_PERSISTED if key in full}
             g3_output = {  # test output comes from worker code: untrusted
@@ -512,6 +568,84 @@ def _config(path: str | None) -> dict[str, Any]:
     return load_config(local if local.is_file() else Path(__file__).resolve().parents[2] / local)
 
 
+_CHECKLIST_LINK = re.compile(r"^([A-Za-z0-9_.-]+)=([A-Za-z0-9_.:-]+)$")
+_CHECKLIST_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
+_CHECKLIST_KEYS = {"id", "item", "claim_id", "required"}
+
+
+def checklist_rows(items: list[str]) -> list[dict[str, Any]]:
+    """Normalize ``--checklist`` values to rows with a stable ``id`` and an optional ``claim_id``.
+
+    A value is plain text (the id is its slug), ``ID=CLAIM_ID``, or a JSON object with
+    ``id``, ``item``, ``claim_id`` and ``required``.
+    """
+    rows: list[dict[str, Any]] = []
+    for position, raw in enumerate(items, 1):
+        text = raw.strip()
+        if not text:
+            raise ValueError("--checklist item must not be empty")
+        required, claim_id = True, None
+        if text.startswith("{"):
+            data = json.loads(text)
+            if not isinstance(data, dict) or set(data) - _CHECKLIST_KEYS:
+                raise ValueError(f"--checklist JSON may only have {sorted(_CHECKLIST_KEYS)}: {text}")
+            item = data.get("item") or data.get("id")
+            row_id = data.get("id")
+            claim_id = data.get("claim_id")
+            required = data.get("required", True)
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"--checklist JSON needs an item or id: {text}")
+            if not isinstance(required, bool) or not (claim_id is None or isinstance(claim_id, str) and claim_id):
+                raise ValueError(f"--checklist JSON has an invalid required or claim_id: {text}")
+        elif linked := _CHECKLIST_LINK.match(text):
+            row_id, claim_id = linked.groups()
+            item = row_id
+        else:
+            item, row_id = text, None
+        if row_id is None:
+            row_id = re.sub(r"[^a-z0-9]+", "-", item.casefold()).strip("-")[:48] or f"item-{position}"
+        if not _CHECKLIST_ID.match(row_id):
+            raise ValueError(f"Invalid checklist id {row_id!r}: use letters, digits, '.', '_' or '-'")
+        if any(row["id"] == row_id for row in rows):
+            raise ValueError(f"Duplicate checklist id: {row_id!r}")
+        rows.append({"id": row_id, "item": item, "required": required, **({"claim_id": claim_id} if claim_id else {})})
+    return rows
+
+
+def cmd_checklist(args: argparse.Namespace) -> int:
+    """Resolve one planned checklist row, so Gate G2 can clear through the CLI."""
+    role = validate_role(args.role) if args.role else None
+    store = LedgerStore(args.squad_dir)
+    with store.transaction() as tx:
+        state = _state_in(tx, args.mission_id)
+        if state.status != "ACTIVE":
+            raise ValueError(f"Mission already finished: {args.mission_id}")
+        known = [row.get("id") for row in state.checklist]
+        if args.resolve not in known:
+            raise ValueError(f"No checklist item {args.resolve!r}; planned: {known}")
+        event = tx.append(
+            args.mission_id, EventType.CHECKLIST_RESOLVED,
+            {"item_id": args.resolve, "resolved_by": role}, role,
+        )
+    _emit({"ok": True, "event": event})
+    return EXIT_OK
+
+
+def cmd_bundle_lock(args: argparse.Namespace) -> int:
+    """Copy held-out files out of the repository into a read-only, hashed bundle."""
+    manifest = lock_held_out_bundle(
+        [Path(path) for path in args.paths], Path(args.out), repo_root=Path(args.repo_root)
+    )
+    bundle = Path(args.out).resolve()
+    _emit({
+        "ok": True,
+        "bundle_dir": bundle,
+        "manifest_sha256": bundle_digest(bundle),
+        "file_count": len(manifest["files"]),
+    })
+    return EXIT_OK
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
     config = _config(args.config)
     pairs = []
@@ -532,7 +666,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if budget:
         payload["budget"] = budget
     if args.checklist:
-        payload["checklist"] = [{"item": item, "required": True} for item in args.checklist]
+        payload["checklist"] = checklist_rows(args.checklist)
     if args.wave is not None:
         payload["wave"] = args.wave
     if not payload and not args.held_out_bundle:
@@ -605,7 +739,11 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     )
     result_path = (_mission_dir(store, args.mission_id) / "results" / f"{args.role}.json").resolve()
     result_path.parent.mkdir(parents=True, exist_ok=True)
-    prompt = build_worker_prompt(prefix, policy, f"{slice_text}\n\nWrite your result to {result_path}")
+    prompt = build_worker_prompt(
+        prefix, policy,
+        f"{slice_text}\n\nPrint your result JSON as your final output. Do not write result files: "
+        f"the host records it as {result_path.name}.",
+    )
     record = spawn_worker(
         store, args.mission_id, policy, prompt, work_dir,
         slot_index=args.slot_index if args.slot_index is not None else state.spawns_used,
@@ -662,6 +800,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
         poll_interval_s=args.poll_interval,
     )
     failure = "wall_timeout" if outcome.timed_out else "no_output_stall" if outcome.stalled else None
+    failed = _fail_payload(store, args.mission_id, args.role, failure) if failure else None  # read before locking
     with store.transaction() as tx:
         current = _state_in(tx, args.mission_id)
         latest = current.workers[args.role]
@@ -671,7 +810,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             and args.role in active_workers(current)
             and latest["details"].get("spawn_token") == record.spawn_token
         ):
-            tx.append(args.mission_id, EventType.WORKER_FAIL, {"reason": failure}, args.role)
+            tx.append(args.mission_id, EventType.WORKER_FAIL, failed, args.role)
             current = _state_in(tx, args.mission_id)
     _emit({"ok": failure is None, **report, "state": current.workers[args.role]["state"], "outcome": outcome})
     return EXIT_GATE_BLOCKED if failure else EXIT_OK
@@ -705,7 +844,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     complete = add("complete", cmd_complete)
     complete.add_argument("--role", required=True)
-    complete.add_argument("--result-file", required=True)
+    complete.add_argument("--result-file", help="default: collect the worker's own output")
 
     fail = add("fail", cmd_fail)
     fail.add_argument("--role", required=True)
@@ -723,6 +862,9 @@ def _build_parser() -> argparse.ArgumentParser:
     for flag in ("--base-repo", "--head-repo", "--held-out-bundle", "--g3-cmd-json"):
         finish.add_argument(flag)
     finish.add_argument("--g3-timeout", type=float, default=120.0)
+    finish.add_argument("--allowed-prefix", action="append", default=[],
+                        help="source prefix G3 takes from the head (repeatable; default: [verify] or src/)")
+    finish.add_argument("--config")
     finish.add_argument("--check-herdr", action="store_true", help="also require no live herdr-core terminal")
 
     verify = add("verify", cmd_verify)
@@ -742,6 +884,18 @@ def _build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--held-out-bundle")
     for name, kind in BUDGET_FLAGS.items():
         plan.add_argument("--" + name.replace("_", "-"), type=kind)
+
+    checklist = add("checklist", cmd_checklist)
+    checklist.add_argument("--resolve", required=True, metavar="ITEM_ID")
+    checklist.add_argument("--role")
+
+    bundle = commands.add_parser("bundle")
+    bundle_commands = bundle.add_subparsers(dest="bundle_command", required=True)
+    lock = bundle_commands.add_parser("lock")
+    lock.set_defaults(handler=cmd_bundle_lock)
+    lock.add_argument("--repo-root", required=True)
+    lock.add_argument("--out", required=True)
+    lock.add_argument("paths", nargs="+")
 
     spawn = add("spawn", cmd_spawn)
     spawn.add_argument("--role", required=True)

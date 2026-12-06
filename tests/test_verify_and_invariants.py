@@ -716,3 +716,123 @@ def test_watch_marks_unconfigured_g3_and_self_reported_g4(mission, tmp_path, cap
              claim(evidence={"command": "x", "mode": "REPLAY_VERIFIED", "exit_code": 0}))
     assert cli.main(["watch", *flags, "--once"]) == 0
     assert "G3:- G4:BLOCK" in capsys.readouterr().out
+
+
+# --- Wave 1: bundle lock, allowed prefixes, resolvable checklists -----------
+
+
+def pkg_project(root: Path, calc: str) -> Path:
+    """The same project with its code in ``pkg/`` instead of ``src/``."""
+    return write(root, {
+        "pkg/calc.py": calc,
+        "tests/test_held_out.py": "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        "conftest.py": "# runner config\n",
+        "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["pkg"]\ntestpaths = ["tests"]\n',
+    })
+
+
+def test_cli_bundle_lock_builds_a_read_only_bundle_outside_the_repo(tmp_path, capsys):
+    base = project(tmp_path / "base")
+    bundle = tmp_path / "bundle"
+    code, out = run_json(capsys, "bundle", "lock", "--repo-root", str(base), "--out", str(bundle), *HELD_OUT)
+    assert code == 0
+    assert out == {"ok": True, "bundle_dir": str(bundle.resolve()),
+                   "manifest_sha256": verify.bundle_digest(bundle), "file_count": len(HELD_OUT)}
+    assert verify_held_out_manifest(bundle) == (True, [])
+    assert (bundle / "files" / "conftest.py").stat().st_mode & 0o777 == 0o444
+    assert bundle.stat().st_mode & 0o777 == 0o555
+
+    # A directory argument is walked, and refusals are usage errors with a message.
+    again = tmp_path / "again"
+    assert run_json(capsys, "bundle", "lock", "--repo-root", str(base), "--out", str(again), "tests")[0] == 0
+    for target, paths in ((base / "inside", HELD_OUT), (bundle, HELD_OUT), (tmp_path / "x", ["missing.py"])):
+        code, out = run_json(capsys, "bundle", "lock", "--repo-root", str(base), "--out", str(target), *paths)
+        assert code == 2 and out["ok"] is False and out["message"]
+    assert cli.main(["bundle", "lock", "--repo-root", str(base), "--out", str(tmp_path / "y")]) == 2  # no paths
+
+
+def test_cli_bundle_lock_pins_and_passes_g3_on_a_pkg_layout(mission, tmp_path, capsys):
+    store, flags = mission
+    base = pkg_project(tmp_path / "base", CALC_BROKEN)
+    head = pkg_project(tmp_path / "head", CALC_OK)
+    bundle = tmp_path / "bundle"
+    assert run_json(capsys, "bundle", "lock", "--repo-root", str(base), "--out", str(bundle), *HELD_OUT)[0] == 0
+    pinned = pin_before_dispatch(capsys, flags, bundle)
+    assert pinned == verify.bundle_digest(bundle)
+    g3 = g3_args((base, head, bundle))
+
+    # The default prefix is src/, so the fix in pkg/ never reaches the tested tree.
+    code, out = run_json(capsys, "finish", *flags, *g3)
+    assert code == 1 and out["gate_results"]["G3"]["status"] == "FAIL" and status_of(store) == "ACTIVE"
+
+    code, out = run_json(capsys, "finish", *flags, *g3, "--allowed-prefix", "pkg/")
+    assert code == 0 and out["gate_results"]["G3"]["status"] == "PASS" and status_of(store) == "FINISHED"
+
+
+def test_cli_allowed_prefix_is_normalized_repeatable_and_validated(mission, tmp_path, capsys, monkeypatch):
+    store, flags = mission
+    seen = []
+
+    def fake(*args, **kwargs):
+        seen.append(kwargs["allowed_diff_prefixes"])
+        return {"passed": False, "reason": "stub", "tamper_detected": [], "exit_code": None}
+
+    monkeypatch.setattr(cli, "run_clean_base_g3", fake)
+    repos = tuple(pkg_project(tmp_path / name, CALC_OK) for name in ("base", "head"))
+    bundle = tmp_path / "bundle"
+    lock_held_out_bundle([Path(p) for p in HELD_OUT], bundle, repo_root=repos[0])
+    pin_before_dispatch(capsys, flags, bundle)
+    g3 = g3_args((*repos, bundle))
+    run_json(capsys, "finish", *flags, *g3, "--allowed-prefix", "pkg", "--allowed-prefix", "lib/sub/")
+    run_json(capsys, "finish", *flags, *g3)
+    assert seen[0] == ("pkg/", "lib/sub/") and seen[1] == ("src/",)  # [verify] in agentswarm.toml
+    for bad in ("", "/", "/abs", "../up", "a/../b", "."):
+        code, out = run_json(capsys, "finish", *flags, *g3, "--allowed-prefix", bad)
+        assert code == 2 and "Unsafe --allowed-prefix" in out["message"], bad
+    assert len(seen) == 2
+
+
+def test_cli_allowed_prefixes_default_from_the_config_file(mission, tmp_path, capsys):
+    store, flags = mission
+    base = pkg_project(tmp_path / "base", CALC_BROKEN)
+    head = pkg_project(tmp_path / "head", CALC_OK)
+    bundle = tmp_path / "bundle"
+    lock_held_out_bundle([Path(p) for p in HELD_OUT], bundle, repo_root=base)
+    pin_before_dispatch(capsys, flags, bundle)
+    config = tmp_path / "custom.toml"
+    config.write_text('[verify]\nallowed_diff_prefixes = ["pkg/"]\n')
+    code, out = run_json(capsys, "finish", *flags, *g3_args((base, head, bundle)), "--config", str(config))
+    assert code == 0 and out["gate_results"]["G3"]["status"] == "PASS"
+
+    config.write_text('[verify]\nallowed_diff_prefixes = "pkg/"\n')
+    code, out = run_json(capsys, "finish", *flags, *g3_args((base, head, bundle)), "--config", str(config))
+    assert code == 2 and "must be a list of strings" in out["message"]
+
+
+def test_cli_checklist_clears_g2_through_resolve_and_verify(mission, contrast, tmp_path, capsys):
+    store, flags = mission
+    code, out = run_json(capsys, "plan", *flags, "--checklist", "repro=c1", "--checklist", "Write docs")
+    assert code == 0
+    complete(capsys, tmp_path, flags, claim())
+    code, out = run_json(capsys, *verify_args(flags, contrast, check_add()))
+    assert code == 0 and out["replay"]["verdict"] == "VERIFIED"
+
+    resolved = {row["id"]: row["resolved"] for row in mission_state(store.events("m1")).checklist}
+    assert resolved == {"repro": True, "write-docs": False}  # the verified claim resolved its linked row
+    code, out = run_json(capsys, "finish", *flags)
+    assert code == 1 and not out["gate_results"]["G2"]["passed"]
+    assert [row["id"] for row in out["gate_results"]["G2"]["unfilled_checklist"]] == ["write-docs"]
+
+    code, out = run_json(capsys, "checklist", *flags, "--resolve", "write-docs", "--role", "coder")
+    assert code == 0 and out["event"]["payload"] == {"item_id": "write-docs", "resolved_by": "coder"}
+    code, out = run_json(capsys, "finish", *flags)
+    assert code == 0 and out["gate_results"]["G2"]["passed"] and status_of(store) == "FINISHED"
+
+
+def test_cli_a_failed_replay_does_not_resolve_a_linked_row(mission, contrast, tmp_path, capsys):
+    store, flags = mission
+    run_json(capsys, "plan", *flags, "--checklist", "repro=c1")
+    complete(capsys, tmp_path, flags, claim())
+    assert run_json(capsys, *verify_args(flags, contrast, "echo PASS"))[0] == 1  # tautology
+    assert [row["resolved"] for row in mission_state(store.events("m1")).checklist] == [False]
+    assert run_json(capsys, "finish", *flags)[0] == 1

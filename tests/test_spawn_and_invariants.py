@@ -18,7 +18,7 @@ import pytest
 
 from asw import cli, herdr, spawn
 from asw.policy import build_worker_policy, compile_harness_guard, load_config
-from asw.schema import BudgetConfig, EventType, MissionState
+from asw.schema import WORKER_RESULT_JSON_SCHEMA, BudgetConfig, EventType, MissionState
 from asw.store import LedgerStore
 from asw.spawn import (
     BudgetExceededError,
@@ -27,6 +27,9 @@ from asw.spawn import (
     build_headless_command,
     check_budgets_before_spawn,
     check_g1_liveness,
+    codex_output_path_for,
+    collect_worker_result,
+    extract_host_result_and_usage,
     is_group_alive,
     is_pid_alive,
     kill_process_group,
@@ -428,21 +431,319 @@ def test_race_mode_terminates_only_losers(mission, tmp_path):
 # --- harness commands -------------------------------------------------------
 
 
+SCHEMA_JSON = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
+
+
 @pytest.mark.parametrize(
-    "provider, model, head, guard_flag",
-    [
-        ("anthropic", "sonnet", ["claude", "-p", "--output-format", "stream-json"], "--allowedTools"),
-        ("openai", "codex", ["codex", "exec", "--json"], "--sandbox"),
-        ("deepseek", "deepseek-v4", ["pi", "-p", "--mode", "json", "--no-session"], "-e"),
-        ("google", "gemini-flash", ["agy", "-p", "--output-format", "stream-json"], "--settings"),
-    ],
+    "provider, model, guard_flag",
+    [("anthropic", "sonnet", "--allowedTools"), ("openai", "codex", "--sandbox"),
+     ("deepseek", "deepseek-v4", "-e"), ("google", "gemini-flash", "--settings")],
 )
-def test_headless_commands(tmp_path, provider, model, head, guard_flag):
+def test_headless_commands(tmp_path, provider, model, guard_flag):
     worker = policy("scout", provider, model)
     guard = compile_harness_guard(worker, tmp_path)
-    command = build_headless_command(worker, guard, tmp_path / "brief.md")
-    expected = [*head, *guard.cli_flags, "--model", model, f"Read and execute {tmp_path / 'brief.md'}"]
+    brief, schema, last = tmp_path / "briefs" / "scout.md", tmp_path / "schema.json", tmp_path / "last.json"
+    command = build_headless_command(
+        worker, guard, brief, schema_path=schema, codex_output_path=last, briefs_dir=brief.parent
+    )
+    add_dir = ["--add-dir", str(brief.parent)]
+    instruction = f"Read and execute {brief}"
+    expected = {
+        "anthropic": ["claude", "-p", "--output-format", "json", "--json-schema", SCHEMA_JSON,
+                      *guard.cli_flags, *add_dir, "--model", model, instruction],
+        "google": ["agy", "--output-format", "json", "--json-schema", str(schema),
+                   *guard.cli_flags, *add_dir, "--model", model, "-p", instruction],
+        "openai": ["codex", "exec", "--json", *guard.cli_flags, "--model", model,
+                   "--output-schema", str(schema), "-o", str(last), "-"],
+        "deepseek": ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags, "--model", model],
+    }[provider]
     assert command == expected and guard_flag in guard.cli_flags
+    if provider in ("openai", "deepseek"):  # the brief arrives on stdin: no path into .squad
+        assert str(brief) not in command and str(brief.parent) not in command
+
+
+def test_agy_gets_the_brief_inline_and_no_squad_directory(tmp_path):
+    worker = policy("scout", "google", "gemini-flash")
+    guard = compile_harness_guard(worker, tmp_path)
+    brief = tmp_path / "briefs" / "scout.md"
+    command = build_headless_command(worker, guard, brief, schema_path=tmp_path / "s.json",
+                                     briefs_dir=brief.parent, prompt_text="THE BRIEF")
+    assert command[-2:] == ["-p", "THE BRIEF"] and "--add-dir" not in command
+    assert command.index("-p") == len(command) - 2  # -p takes the next token as its prompt
+    assert str(brief.parent) not in command and str(brief) not in " ".join(command)
+
+
+def test_headless_command_defaults_are_backward_compatible(tmp_path):
+    brief = tmp_path / "brief.md"
+    for provider, model in (("anthropic", "sonnet"), ("google", "gemini-flash")):
+        worker = policy("scout", provider, model)
+        command = build_headless_command(worker, compile_harness_guard(worker, tmp_path), brief)
+        assert "--add-dir" not in command and command[-1] == f"Read and execute {brief}"
+        assert provider != "google" or command[-2] == "-p"
+        assert command[command.index("--json-schema") + 1] == SCHEMA_JSON  # agy falls back to inline JSON
+    worker = policy("scout", "openai", "codex")
+    command = build_headless_command(worker, compile_harness_guard(worker, tmp_path), brief)
+    assert command[-1] == "-" and "--output-schema" not in command and "-o" not in command
+
+
+def test_spawn_writes_a_read_only_result_schema_and_passes_the_real_flags(mission, tmp_path, monkeypatch):
+    store, _ = mission
+    seen = {}
+
+    def fake(worker, guard, prompt_path, **kwargs):
+        seen.update(kwargs, prompt_path=prompt_path)
+        return python("pass")
+
+    monkeypatch.setattr(spawn, "build_headless_command", fake)
+    record = spawn_worker(store, "m1", policy(), "brief", tmp_path)
+    schema = store.squad_dir.resolve() / "m1" / "guards" / record.spawn_token / "result_schema.json"
+    assert schema.stat().st_mode & 0o777 == 0o444
+    assert json.loads(schema.read_text()) == WORKER_RESULT_JSON_SCHEMA
+    assert seen["schema_path"] == schema and seen["briefs_dir"] == seen["prompt_path"].parent
+    assert seen["codex_output_path"] == codex_output_path_for(record.log_path)
+    wait_worker(record)
+
+
+@pytest.mark.parametrize("provider, model, piped", [("openai", "codex", True), ("deepseek", "pi", True),
+                                                    ("anthropic", "sonnet", False), ("google", "gemini", False)])
+def test_brief_is_piped_on_stdin_only_where_the_cli_reads_it(mission, tmp_path, monkeypatch, provider, model, piped):
+    store, _ = mission
+    script = "import sys; sys.stdout.write(sys.stdin.read())"
+    monkeypatch.setattr(spawn, "build_headless_command", lambda *a, **k: python(script))
+    record = spawn_worker(store, "m1", policy("scout", provider, model), "THE BRIEF", tmp_path)
+    assert wait_worker(record).exit_code == 0
+    assert record.log_path.read_text() == ("THE BRIEF" if piped else "")
+
+
+def test_herdr_terminal_gets_the_brief_by_redirect_only_for_stdin_clis(mission, tmp_path, hc):
+    store, _ = mission
+    spawn_worker(store, "m1", policy("scout", "openai", "codex"), "brief", tmp_path,
+                 dispatch_mode="herdr-core", herdr_runner=hc)
+    runs = lambda: [call[call.index("--") + 1:] for call in hc.calls if "--" in call]
+    argv = runs()[0]
+    wrapper = argv.index("/bin/sh")
+    assert argv[wrapper + 1:wrapper + 3] == ["-c", 'exec "$@" < "$0"']
+    assert argv[wrapper + 3].endswith("briefs/scout.md") and argv[wrapper + 4] == "codex" and argv[-1] == "-"
+
+    spawn_worker(store, "m1", policy("reviewer", "anthropic", "sonnet"), "brief", tmp_path,
+                 dispatch_mode="herdr-core", herdr_runner=hc)
+    other = runs()[-1]
+    assert "/bin/sh" not in other and "claude" in other
+
+
+# --- host-observed results and spend ----------------------------------------
+
+
+def worker_json(role="scout", **extra):
+    return {"role": role, "status": "PASS", "summary": "found it", **extra}
+
+
+SPOOF = {"tokens_used": 0, "cost_usd": 0.0}
+
+
+def jsonl(*events):
+    return "\n".join(json.dumps(event) for event in events) + "\n"
+
+
+def envelope(harness, result, *, noise=False):
+    """Output shaped like each CLI's JSON; the usage is 2000 tokens at 1.25 USD in every case."""
+    text = json.dumps(result)
+    if harness == "claude":
+        out = json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "result": "", "structured_output": result,
+            "usage": {"input_tokens": 1000, "output_tokens": 500,
+                      "cache_creation_input_tokens": 200, "cache_read_input_tokens": 300},
+            "total_cost_usd": 1.25,
+        })
+    elif harness == "agy":
+        out = json.dumps({"conversation_id": "c", "status": "SUCCESS", "response": text, "duration_seconds": 3.4,
+                          "num_turns": 1, "cost_usd": 1.25,
+                          "usage": {"input_tokens": 1500, "output_tokens": 500, "thinking_tokens": 20,
+                                    "cache_read_tokens": 0, "total_tokens": 2000}})
+    elif harness == "codex":
+        out = jsonl({"type": "thread.started", "thread_id": "t"},
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+                    {"type": "turn.completed", "usage": {"input_tokens": 700, "cached_input_tokens": 50,
+                                                         "output_tokens": 300}, "cost_usd": 0.5},
+                    {"type": "turn.completed", "usage": {"input_tokens": 800, "output_tokens": 200},
+                     "cost_usd": 0.75})
+    else:
+        message = {"role": "assistant", "content": [{"type": "thinking", "thinking": "{}"},
+                                                    {"type": "text", "text": text}],
+                   "usage": {"input": 1500, "output": 500, "cacheRead": 4000,
+                             "cost": {"total": 1.25}}}
+        out = jsonl({"type": "session"}, {"type": "message_end", "message": {"role": "user", "content": "x"}},
+                    {"type": "message_end", "message": message}, {"type": "turn_end", "message": message},
+                    {"type": "agent_end", "messages": []})
+    return f"warning: something on stderr\n{out}trailing noise\n" if noise else out
+
+
+@pytest.mark.parametrize("harness", ["claude", "agy", "codex", "pi"])
+@pytest.mark.parametrize("noise", [False, True])
+def test_host_usage_comes_from_the_envelope_and_overwrites_a_spoofed_result(harness, noise, tmp_path):
+    result, tokens, cost = extract_host_result_and_usage(
+        harness, envelope(harness, worker_json(**SPOOF, claims=[]), noise=noise)
+    )
+    assert (tokens, cost) == (2000, 1.25)
+    assert result == worker_json(claims=[], tokens_used=2000, cost_usd=1.25)
+
+
+def test_claude_result_text_may_be_fenced_json_and_usage_survives_an_unparseable_result():
+    fenced = json.dumps({"type": "result", "result": "```json\n" + json.dumps(worker_json()) + "\n```",
+                         "usage": {"input_tokens": 3, "output_tokens": 4}, "total_cost_usd": 0.5})
+    assert extract_host_result_and_usage("claude", fenced) == (
+        worker_json(tokens_used=7, cost_usd=0.5), 7, 0.5)
+    broken = json.dumps({"type": "result", "result": "I could not", "usage": {"input_tokens": 3, "output_tokens": 4}})
+    assert extract_host_result_and_usage("claude", broken) == (None, 7, 0.0)
+
+
+def test_codex_prefers_the_output_file_and_falls_back_to_the_last_message(tmp_path):
+    out = tmp_path / "last.json"
+    out.write_text(json.dumps(worker_json(summary="from file", **SPOOF)))
+    stream = envelope("codex", worker_json(summary="from stream"))
+    assert extract_host_result_and_usage("codex", stream, codex_output_path=out)[0]["summary"] == "from file"
+    assert extract_host_result_and_usage("codex", stream, codex_output_path=tmp_path / "none")[0]["summary"] == (
+        "from stream")
+
+
+def test_plain_worker_json_is_accepted_and_has_no_spend():
+    raw = json.dumps(worker_json(tokens_used=99, cost_usd=9.0))
+    for harness in ("claude", "codex", "pi", "agy"):
+        assert extract_host_result_and_usage(harness, raw) == (
+            worker_json(tokens_used=0, cost_usd=0.0), 0, 0.0)
+        assert extract_host_result_and_usage(harness, "no json here\n{broken") == (None, 0, 0.0)
+    with pytest.raises(ValueError, match="Unknown harness"):
+        extract_host_result_and_usage("nope", raw)
+
+
+def test_non_finite_and_negative_usage_is_ignored():
+    text = '{"type":"result","structured_output":' + json.dumps(worker_json()) + \
+        ',"usage":{"input_tokens":-5,"output_tokens":true},"total_cost_usd":NaN}'
+    assert extract_host_result_and_usage("claude", text) == (None, 0, 0.0)  # NaN: the object is rejected
+
+
+def print_script(text):
+    return f"import sys; sys.stdout.write({text!r})"
+
+
+def run_worker(store, flags, capsys, tmp_path, text, role="scout"):
+    """Spawn ``role`` printing ``text`` through the CLI, and wait until it has exited."""
+    assert cli.main(spawn_args(flags, tmp_path, print_script(text), role=role)) == 0
+    capsys.readouterr()
+    assert cli.main(["wait", *flags, "--role", role]) == 0
+    capsys.readouterr()
+
+
+def test_cli_complete_collects_the_result_from_stdout_and_writes_it_from_the_host(mission, tmp_path, capsys):
+    store, flags = mission
+    run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json(**SPOOF)))
+    code, out = run_json(capsys, "complete", *flags, "--role", "scout")
+    assert code == 0, out
+    written = store.squad_dir / "m1" / "results" / "scout.json"
+    on_disk = json.loads(written.read_text())
+    assert on_disk == worker_json(tokens_used=2000, cost_usd=1.25)
+    result = store.events("m1")[-1].payload["result"]
+    assert (result["tokens_used"], result["cost_usd"]) == (2000, 1.25)
+    assert state_of(store).workers["scout"]["state"] == "COMPLETED"
+    assert not list(written.parent.glob(".*"))  # the atomic write left no temp file
+
+
+def test_cli_complete_without_output_or_result_is_an_error(mission, tmp_path, capsys):
+    store, flags = mission
+    run_worker(store, flags, capsys, tmp_path, "no result here")
+    code, out = run_json(capsys, "complete", *flags, "--role", "scout")
+    assert code == 2 and "No WorkerResult JSON" in out["message"]
+    assert not (store.squad_dir / "m1" / "results" / "scout.json").exists()
+    assert run_json(capsys, "complete", *flags, "--role", "nobody")[0] == 2
+
+
+def test_cli_codex_result_is_read_from_the_output_file(mission, tmp_path, capsys):
+    store, flags = mission
+    args = spawn_args(flags, tmp_path, print_script(envelope("codex", worker_json(summary="stream"))))
+    assert cli.main([*args, "--provider", "openai"]) == 0
+    capsys.readouterr()
+    cli.main(["wait", *flags, "--role", "scout"])
+    capsys.readouterr()
+    log = Path(state_of(store).workers["scout"]["details"]["log_path"])
+    codex_output_path_for(log).write_text(json.dumps(worker_json(summary="from -o file")))
+    code, out = run_json(capsys, "complete", *flags, "--role", "scout")
+    assert code == 0 and store.events("m1")[-1].payload["result"]["summary"] == "from -o file"
+    assert store.events("m1")[-1].payload["result"]["tokens_used"] == 2000
+
+
+def test_cli_result_file_keeps_host_usage_over_a_spoofed_file(mission, tmp_path, capsys):
+    store, flags = mission
+    run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json()))
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps(worker_json(tokens_used=0, cost_usd=0.0)))
+    code, _ = run_json(capsys, "complete", *flags, "--role", "scout", "--result-file", str(path))
+    result = store.events("m1")[-1].payload["result"]
+    assert code == 0 and (result["tokens_used"], result["cost_usd"]) == (2000, 1.25)
+
+
+def test_cli_result_file_keeps_its_own_numbers_when_the_host_saw_none(mission, tmp_path, capsys):
+    store, flags = mission
+    run_worker(store, flags, capsys, tmp_path, "pass")
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps(worker_json(tokens_used=77, cost_usd=0.5)))
+    assert run_json(capsys, "complete", *flags, "--role", "scout", "--result-file", str(path))[0] == 0
+    result = store.events("m1")[-1].payload["result"]
+    assert (result["tokens_used"], result["cost_usd"]) == (77, 0.5)
+
+
+def test_host_reported_cost_blocks_the_next_spawn_even_if_the_worker_reports_zero(mission, tmp_path, capsys):
+    store, flags = mission
+    config = ["--config", str(REPO / "agentswarm.toml")]
+    assert run_json(capsys, "plan", *flags, *config, "--max-usd", "1.0")[0] == 0
+    run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json(**SPOOF)))
+    assert run_json(capsys, "complete", *flags, "--role", "scout")[0] == 0
+    code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass", role="second"))
+    assert code == 1 and out["error"] == "BudgetExceededError" and "max_usd reached: 1.2500/1.0" in out["message"]
+    assert "second" not in state_of(store).workers
+
+
+def test_failed_runs_still_count_toward_max_usd(mission, tmp_path, capsys):
+    store, flags = mission
+    config = ["--config", str(REPO / "agentswarm.toml")]
+    assert run_json(capsys, "plan", *flags, *config, "--max-usd", "1.0")[0] == 0
+    run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json(**SPOOF)))
+    assert run_json(capsys, "fail", *flags, "--role", "scout", "--reason", "bad output")[0] == 0
+    assert store.events("m1")[-1].payload == {"reason": "bad output", "tokens_used": 2000, "cost_usd": 1.25}
+    code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass", role="second"))
+    assert code == 1 and out["error"] == "BudgetExceededError"
+
+
+def test_a_failure_without_output_records_only_its_reason(mission, tmp_path, capsys):
+    store, flags = mission
+    run_worker(store, flags, capsys, tmp_path, "nothing useful")
+    assert run_json(capsys, "fail", *flags, "--role", "scout", "--reason", "x")[0] == 0
+    assert store.events("m1")[-1].payload == {"reason": "x"}
+
+
+def test_collect_worker_result_reads_the_ledgered_log(mission, tmp_path, capsys):
+    store, flags = mission
+    run_worker(store, flags, capsys, tmp_path, json.dumps(worker_json(cost_usd=9.0)))  # plain JSON, no envelope
+    other = tmp_path / "elsewhere"
+    path, result, tokens, cost = collect_worker_result(store, "m1", "scout", squad_dir=other)
+    assert path == other / "m1" / "results" / "scout.json" and path.is_file()
+    assert result == worker_json(tokens_used=0, cost_usd=0.0) and (tokens, cost) == (0, 0.0)
+    with pytest.raises(ValueError, match="No such worker"):
+        collect_worker_result(store, "m1", "ghost")
+    with pytest.raises(ValueError, match="Unknown mission"):
+        collect_worker_result(store, "nope", "scout")
+
+
+def test_result_contract_no_longer_asks_workers_for_spend():
+    assert "tokens_used" not in cli.RESULT_CONTRACT and "cost_usd" not in cli.RESULT_CONTRACT
+
+
+def test_spawn_prompt_tells_the_worker_to_print_not_write(mission, tmp_path, capsys):
+    store, flags = mission
+    code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass"))
+    brief = Path(out["spawn"]["prompt_path"]).read_text()
+    assert code == 0 and "Print your result JSON as your final output" in brief
+    assert "Write your result to" not in brief and out["result_path"].endswith("results/scout.json")
+    assert '"tokens_used"' not in brief
 
 
 # --- CLI --------------------------------------------------------------------
@@ -460,11 +761,60 @@ def test_cli_plan_records_pairs_budget_and_checklist(mission, capsys):
                        "--max-spawns", "3", "--checklist", "repro", "--wave", "1")
     state = state_of(store)
     assert code == 0 and state.budget.max_spawns == 3 and state.wave == 1
-    assert state.checklist == [{"item": "repro", "required": True}]
+    assert state.checklist == [
+        {"id": "repro", "item": "repro", "required": True, "claim_id": None, "resolved": False}]
     assert store.events("m1")[-1].payload["cross_vendor_pairs"] == [
         {"author": "anthropic", "reviewer": "deepseek"}]
     code, status = run_json(capsys, "status", *flags)
     assert status["budget"]["max_spawns"] == 3
+
+
+@pytest.mark.parametrize(
+    "values, rows",
+    [
+        (["Reproduce the bug"], [("reproduce-the-bug", "Reproduce the bug", None)]),
+        (["repro=c1"], [("repro", "repro", "c1")]),
+        (['{"id": "perf", "item": "benchmark", "claim_id": "c9"}'], [("perf", "benchmark", "c9")]),
+        (['{"item": "No claim"}', "  x  "], [("no-claim", "No claim", None), ("x", "x", None)]),
+        (["a=c1", "!!!"], [("a", "a", "c1"), ("item-2", "!!!", None)]),
+    ],
+)
+def test_checklist_rows_are_normalized_with_stable_ids(values, rows):
+    got = cli.checklist_rows(values)
+    assert [(r["id"], r["item"], r.get("claim_id")) for r in got] == rows
+    assert all(r["required"] is True for r in got)
+
+
+@pytest.mark.parametrize(
+    "values", [[""], ["a", "a"], ["Dup", "dup"], ['{"id": "a", "oops": 1}'], ['{"claim_id": "c"}'],
+               ['{"item": "x", "required": "yes"}'], ["[1]".join("{}")], ['{"id": "has space", "item": "x"}']],
+)
+def test_checklist_rows_reject_bad_input(values):
+    with pytest.raises(ValueError):
+        cli.checklist_rows(values)
+
+
+def test_cli_checklist_resolve(mission, capsys):
+    store, flags = mission
+    run_json(capsys, "plan", *flags, "--checklist", "repro", "--checklist", "docs=c2")
+    code, out = run_json(capsys, "checklist", *flags, "--resolve", "repro", "--role", "lead")
+    assert code == 0 and out["event"]["event_type"] == "checklist_resolved"
+    assert out["event"]["payload"] == {"item_id": "repro", "resolved_by": "lead"}
+    rows = {row["id"]: row["resolved"] for row in state_of(store).checklist}
+    assert rows == {"repro": True, "docs": False}
+
+    code, out = run_json(capsys, "checklist", *flags, "--resolve", "nope")
+    assert code == 2 and "No checklist item 'nope'" in out["message"] and "repro" in out["message"]
+    assert run_json(capsys, "checklist", *flags, "--resolve", "docs", "--role", "bad/role")[0] == 2
+    assert run_json(capsys, "checklist", *flags, "--resolve", "docs")[0] == 0
+    assert run_json(capsys, "finish", *flags)[0] == 0
+    code, out = run_json(capsys, "checklist", *flags, "--resolve", "docs")
+    assert code == 2 and "already finished" in out["message"]
+
+
+def test_cli_plan_rejects_a_bad_checklist(mission, capsys):
+    _, flags = mission
+    assert run_json(capsys, "plan", *flags, "--checklist", "a", "--checklist", "a")[0] == 2
 
 
 @pytest.mark.parametrize(
@@ -495,7 +845,7 @@ def test_cli_spawn_wait_reap(mission, tmp_path, capsys):
     assert code == 0
     pid = out["spawn"]["pid"]
     prompt = Path(out["spawn"]["prompt_path"]).read_text()
-    assert "look around" in prompt and out["result_path"] in prompt and "## Mission\no" in prompt
+    assert "look around" in prompt and "## Mission\no" in prompt
     code, out = run_json(capsys, "wait", *flags, "--role", "scout", "--no-block")
     assert code == 0 and out["alive"] is True and out["state"] == "RUNNING"
     code, out = run_json(capsys, "reap", *flags, "--role", "scout", "--reason", "done testing")

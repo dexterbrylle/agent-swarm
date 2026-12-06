@@ -52,7 +52,7 @@ def test_resolve_role_model_overrides_take_precedence():
         "openai", "custom", "",
     )
     assert resolve_role_model("worker", "openai", effort_override="max") == ("openai", "gpt-6.2-sol", "max")
-    assert resolve_role_model("worker", "openai", model_override="custom") == ("openai", "custom", "medium")
+    assert resolve_role_model("worker", "openai", model_override="custom") == ("openai", "custom", "low")
 
 
 def test_resolve_role_model_supports_legacy_role_defaults():
@@ -77,16 +77,18 @@ def test_resolve_role_model_validates_the_native_harness():
 def test_build_worker_policy_resolves_configured_model_and_effort():
     policy = build_worker_policy("worker", "codebase_write", "openai", model=None)
     assert (policy.provider_family, policy.harness, policy.model, policy.effort) == (
-        "openai", "codex", "gpt-6.2-sol", "medium",
+        "openai", "codex", "gpt-6.2-sol", "low",
     )
     policy = build_worker_policy("coder", "codebase_write", "google", role_profile="worker", effort="max")
-    assert (policy.role, policy.model, policy.effort) == ("coder", "gemini-4-neon-medium", "max")
+    assert (policy.role, policy.model, policy.effort) == ("coder", "gemini-4-hydrogen-high", "max")
 
 
 def test_strip_vendor_labels_redacts_configured_models():
     config = load_config(ROOT / "agentswarm.toml")
     for role in config["roles"].values():
         for settings in role["models"].values():
+            if settings["model"] == "default":  # Pi's built-in default is not a vendor label
+                continue
             assert strip_vendor_labels(settings["model"]) == "[REDACTED_VENDOR]"
 
 

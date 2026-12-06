@@ -10,10 +10,13 @@ waiting: there is no background supervisor.
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
 import os
+import re
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -28,6 +31,7 @@ from asw.schema import (
     EventType,
     LedgerEvent,
     MissionState,
+    WORKER_RESULT_JSON_SCHEMA,
     WorkerRunState,
 )
 from asw.store import (
@@ -133,8 +137,16 @@ def uses_herdr(events: Iterable[LedgerEvent], role: str | None = None) -> bool:
 
 
 def _spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
-    """Total reported cost and tokens over every completion, retries included."""
-    results = [e.payload["result"] for e in events if e.event_type is EventType.WORKER_COMPLETE]
+    """Total host-observed cost and tokens over every completion and failure, retries included.
+
+    A failed worker (timeout, stall, no parseable result) can have spent too: ``asw fail``
+    and ``asw wait`` record what its CLI output showed on the ``WORKER_FAIL`` event.
+    """
+    results = [
+        e.payload["result"] if e.event_type is EventType.WORKER_COMPLETE else e.payload
+        for e in events
+        if e.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL)
+    ]
     return (
         sum(max(0.0, float(r.get("cost_usd", 0.0))) for r in results),
         sum(max(0, int(r.get("tokens_used", 0))) for r in results),
@@ -284,16 +296,275 @@ def check_budgets_before_spawn(
 # --- spawn ------------------------------------------------------------------
 
 
-def build_headless_command(policy: WorkerPolicy, guard: HarnessGuardArtifact, prompt_path: Path) -> list[str]:
-    base = {
-        "claude": ["claude", "-p", "--output-format", "stream-json"],
-        "codex": ["codex", "exec", "--json"],
-        "pi": ["pi", "-p", "--mode", "json", "--no-session"],
-        "agy": ["agy", "-p", "--output-format", "stream-json"],
-    }.get(policy.harness)
-    if base is None:
-        raise ValueError(f"Unknown harness: {policy.harness}")
-    return [*base, *guard.cli_flags, "--model", policy.model, f"Read and execute {prompt_path}"]
+STDIN_PROMPT_HARNESSES = ("codex", "pi")  # read the brief from stdin: zero .squad access for the worker
+SCHEMA_FILE = "result_schema.json"
+
+
+def codex_output_path_for(log_path: Path) -> Path:
+    """Where ``codex exec -o`` leaves the final message for the worker that logs to ``log_path``."""
+    return log_path.with_name(f"{log_path.stem}.last-message.json")
+
+
+def _write_file_atomic(path: Path, text: str, mode: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return path
+
+
+def write_result_schema(directory: Path) -> Path:
+    """Write the strict worker-result JSON schema, read-only, under a spawn's guard directory."""
+    text = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
+    return _write_file_atomic(Path(directory) / SCHEMA_FILE, text, 0o444)
+
+
+def build_headless_command(
+    policy: WorkerPolicy,
+    guard: HarnessGuardArtifact,
+    prompt_path: Path,
+    *,
+    schema_path: Path | None = None,
+    codex_output_path: Path | None = None,
+    briefs_dir: Path | None = None,
+    prompt_text: str | None = None,
+) -> list[str]:
+    """The headless command for ``policy.harness``.
+
+    The worker prints its ``WorkerResult`` as structured output and the host collects it:
+    nothing is written under ``.squad``. ``codex`` and ``pi`` read the brief from stdin, so
+    ``spawn_worker`` pipes ``prompt_path`` into them. ``claude`` reads it from ``briefs_dir``,
+    given with ``--add-dir`` before ``--model`` so the variadic flag cannot swallow the prompt.
+    ``agy`` has no stdin prompt and ``-p`` takes the prompt as its value (so ``-p`` goes last,
+    never before another flag); with ``prompt_text`` the brief is inlined and nothing under
+    ``.squad`` is added to its workspace.
+    """
+    harness, model = policy.harness, policy.model
+    instruction = f"Read and execute {prompt_path}"
+    inline_schema = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
+    add_dir = ["--add-dir", str(briefs_dir)] if briefs_dir is not None else []
+    if harness == "claude":
+        return ["claude", "-p", "--output-format", "json", "--json-schema", inline_schema,
+                *guard.cli_flags, *add_dir, "--model", model, instruction]
+    if harness == "agy":
+        return ["agy", "--output-format", "json",
+                "--json-schema", str(schema_path) if schema_path else inline_schema,
+                *guard.cli_flags, *([] if prompt_text is not None else add_dir), "--model", model,
+                "-p", prompt_text if prompt_text is not None else instruction]
+    if harness == "codex":
+        extra = ["--output-schema", str(schema_path)] if schema_path else []
+        extra += ["-o", str(codex_output_path)] if codex_output_path else []
+        return ["codex", "exec", "--json", *guard.cli_flags, "--model", model, *extra, "-"]
+    if harness == "pi":
+        return ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags, "--model", model]
+    raise ValueError(f"Unknown harness: {harness}")
+
+
+# --- host-observed results and spend ----------------------------------------
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"Non-finite number in worker output: {name}")
+
+
+_OBJECT_START = re.compile(r"^[ \t]*\{", re.MULTILINE)
+_FENCE = re.compile(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n```\s*$", re.DOTALL)
+_RESULT_KEYS = ("role", "status", "summary")
+
+
+def _json_objects(text: str) -> list[dict[str, Any]]:
+    """Every JSON object that starts a line: JSONL, one pretty-printed object, or both with noise."""
+    decoder, found, end = json.JSONDecoder(parse_constant=_reject_constant), [], 0
+    for match in _OBJECT_START.finditer(text):
+        start = match.end() - 1
+        if start < end:
+            continue
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            found.append(value)
+    return found
+
+
+def _result_dict(value: Any) -> dict[str, Any] | None:
+    """A ``WorkerResult``-shaped dict from a dict, or from JSON text (fenced, or inside prose)."""
+    if isinstance(value, dict):
+        return value if all(key in value for key in _RESULT_KEYS) else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if fenced := _FENCE.match(text):
+        text = fenced.group(1).strip()
+    decoder, found, start = json.JSONDecoder(parse_constant=_reject_constant), None, text.find("{")
+    while start != -1:
+        try:
+            parsed, end = decoder.raw_decode(text, start)
+        except ValueError:
+            start = text.find("{", start + 1)
+            continue
+        if isinstance(parsed, dict) and all(key in parsed for key in _RESULT_KEYS):
+            found = parsed
+        start = text.find("{", end)
+    return found
+
+
+def _number(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 0.0
+    return max(0.0, float(value))
+
+
+def _tokens(*values: Any) -> int:
+    return int(sum(_number(v) for v in values))
+
+
+def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
+    """``claude`` and ``agy`` envelopes, single or stream-json: the last result and the last usage win."""
+    result, tokens, cost = None, 0, 0.0
+    for envelope in envelopes:
+        if _result_dict(envelope) is not None:  # a bare WorkerResult: its own numbers are not the host's
+            continue
+        found = next(
+            (r for key in ("structured_output", "result", "response") if (r := _result_dict(envelope.get(key)))),
+            None,
+        )
+        result = found or result
+        usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
+        tokens = _tokens(
+            usage.get("input_tokens", usage.get("inputTokens")),
+            usage.get("output_tokens", usage.get("outputTokens")),
+            usage.get("cache_creation_input_tokens"),
+            usage.get("cache_read_input_tokens"),
+        ) or tokens
+        cost = _number(envelope.get("total_cost_usd", envelope.get("cost_usd"))) or cost
+    return result, tokens, cost
+
+
+def _codex_result(
+    events: list[dict[str, Any]], codex_output_path: Path | None
+) -> tuple[dict[str, Any] | None, int, float]:
+    tokens, cost, message = 0, 0.0, None
+    for event in events:
+        kind = event.get("type")
+        if kind == "turn.completed" and isinstance(event.get("usage"), dict):
+            usage = event["usage"]
+            tokens += _tokens(usage.get("input_tokens"), usage.get("output_tokens"))
+            cost += _number(event.get("cost_usd", usage.get("cost_usd")))
+        elif kind == "item.completed" and isinstance(event.get("item"), dict):
+            item = event["item"]
+            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                message = item["text"]
+    result = None
+    if codex_output_path is not None:
+        try:
+            result = _result_dict(Path(codex_output_path).read_text(encoding="utf-8"))
+        except OSError:
+            result = None
+    return result or _result_dict(message), tokens, cost
+
+
+def _pi_result(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
+    """Usage is on the assistant message of ``message_end``; ``turn_end`` repeats it, so use it only as a fallback."""
+
+    def assistant(kind: str) -> list[dict[str, Any]]:
+        return [
+            e["message"] for e in events
+            if e.get("type") == kind and isinstance(e.get("message"), dict)
+            and e["message"].get("role", "assistant") == "assistant"
+        ]
+
+    messages = assistant("message_end") or assistant("turn_end")
+    tokens, cost, result = 0, 0.0, None
+    for message in messages:
+        usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+        tokens += _tokens(usage.get("input"), usage.get("output"))
+        cost += _number(usage["cost"].get("total")) if isinstance(usage.get("cost"), dict) else 0.0
+        content = message.get("content")
+        text = content if isinstance(content, str) else "".join(
+            part.get("text", "") for part in content or []
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+        result = _result_dict(text) or result
+    return result, tokens, cost
+
+
+def extract_host_result_and_usage(
+    harness: str, raw_stdout: str, *, codex_output_path: Path | None = None
+) -> tuple[dict[str, Any] | None, int, float]:
+    """``(result, tokens_used, cost_usd)`` from a worker's own CLI output.
+
+    Spend is what the host observed in the CLI envelope, never what the worker wrote:
+    ``tokens_used`` and ``cost_usd`` are stripped from the worker's result and replaced.
+    Plain ``WorkerResult`` JSON on stdout (a ``--command-json`` test command) has no spend.
+    """
+    objects = _json_objects(raw_stdout)
+    if harness == "codex":
+        result, tokens, cost = _codex_result(objects, codex_output_path)
+    elif harness == "pi":
+        result, tokens, cost = _pi_result(objects)
+    elif harness in ("claude", "agy"):
+        result, tokens, cost = _envelope_result(objects)
+    else:
+        raise ValueError(f"Unknown harness: {harness}")
+    if result is None:  # raw WorkerResult JSON
+        result = next((o for o in reversed(objects) if _result_dict(o) is not None), None)
+    if result is None:
+        return None, tokens, cost
+    result = {k: v for k, v in result.items() if k not in ("tokens_used", "cost_usd")}
+    return {**result, "tokens_used": tokens, "cost_usd": cost}, tokens, cost
+
+
+def collect_worker_result(
+    store: LedgerStore, mission_id: str, role: str, *, squad_dir: Path | None = None
+) -> tuple[Path, dict[str, Any], int, float]:
+    """Read ``role``'s recorded output, and write ``<mission>/results/<role>.json`` from this process."""
+    validate_role(role)
+    validate_mission_id(mission_id)
+    events = store.events(mission_id)
+    if not any(e.event_type is EventType.MISSION_INIT for e in events):
+        raise ValueError(f"Unknown mission: {mission_id}")
+    worker = mission_state(events).workers.get(role)
+    if worker is None:
+        raise ValueError(f"No such worker: {role}")
+    details = worker.get("details", {})
+    log = details.get("log_path")
+    if not log:
+        raise ValueError(f"{role} has no recorded output; pass --result-file")
+    log_path = Path(log)
+    try:
+        raw = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise ValueError(f"Cannot read output of {role}: {exc}; pass --result-file") from exc
+    result, tokens, cost = extract_host_result_and_usage(
+        details.get("harness", ""), raw, codex_output_path=codex_output_path_for(log_path)
+    )
+    if result is None:
+        raise ValueError(f"No WorkerResult JSON found in the output of {role}; pass --result-file")
+    path = Path(squad_dir or store.squad_dir) / mission_id / "results" / f"{role}.json"
+    _write_file_atomic(path, json.dumps(result, sort_keys=True, indent=1), 0o644)
+    return path, result, tokens, cost
+
+
+def host_usage(store: LedgerStore, mission_id: str, role: str) -> tuple[int, float]:
+    """Spend observed in ``role``'s CLI output; ``(0, 0.0)`` when there is none to read."""
+    try:
+        details = mission_state(store.events(mission_id)).workers[role].get("details", {})
+        log_path = Path(details["log_path"])
+        _, tokens, cost = extract_host_result_and_usage(
+            details["harness"], log_path.read_text(encoding="utf-8", errors="replace"),
+            codex_output_path=codex_output_path_for(log_path),
+        )
+    except (KeyError, OSError, ValueError):
+        return 0, 0.0
+    return tokens, cost
 
 
 def _check_spawnable(tx: Transaction, mission_id: str, role: str) -> MissionState:
@@ -363,9 +634,19 @@ def spawn_worker(
     token = uuid.uuid4().hex
     base = (Path(squad_dir or store.squad_dir) / mission_id).resolve()
     guard = compile_harness_guard(policy, base / "guards" / token)
+    schema_path = write_result_schema(base / "guards" / token)
     prompt_path = base / "briefs" / f"{role}.md"
     log_path = base / "logs" / f"{role}-{token}.log"
-    command = list(command_override or build_headless_command(policy, guard, prompt_path))
+    command = list(
+        command_override
+        or build_headless_command(
+            policy, guard, prompt_path,
+            schema_path=schema_path, codex_output_path=codex_output_path_for(log_path),
+            briefs_dir=prompt_path.parent, prompt_text=prompt_text,
+        )
+    )
+    # The brief goes to the process on stdin only where the CLI reads it there.
+    stdin_prompt = command_override is None and policy.harness in STDIN_PROMPT_HARNESSES
     grade = EnforcementGrade.ADVISORY if command_override else guard.enforcement_grade
 
     with store.transaction() as tx:
@@ -395,6 +676,7 @@ def spawn_worker(
         pid, terminal_id = _launch_in_terminal(
             store, mission_id, role, token, command, work_dir,
             slot_index=slot_index, base=base, log_path=log_path, runner=herdr_runner,
+            stdin_path=prompt_path if stdin_prompt else None,
         )
         return SpawnRecord(
             mission_id=mission_id,
@@ -414,16 +696,21 @@ def spawn_worker(
     try:
         env = {**os.environ, **build_isolated_env(mission_id, role, token, slot_index, base / "tmp")}
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "wb") as log:  # the child keeps its own descriptor
-            proc = subprocess.Popen(
-                command,
-                cwd=work_dir,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+        stdin = open(prompt_path, "rb") if stdin_prompt else None
+        try:
+            with open(log_path, "wb") as log:  # the child keeps its own descriptor
+                proc = subprocess.Popen(
+                    command,
+                    cwd=work_dir,
+                    env=env,
+                    stdin=stdin or subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        finally:
+            if stdin:
+                stdin.close()
     except Exception as exc:
         _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
         raise
@@ -495,10 +782,13 @@ def _launch_in_terminal(
     base: Path,
     log_path: Path,
     runner: herdr.Runner | None,
+    stdin_path: Path | None = None,
 ) -> tuple[int | None, str]:
     """Start the worker terminal and commit ``WORKER_RUNNING``; leave nothing unrecorded."""
     try:
         env = build_isolated_env(mission_id, role, token, slot_index, base / "tmp")
+        if stdin_path is not None:  # a terminal has no stdin to give: redirect the brief in
+            command = ["/bin/sh", "-c", 'exec "$@" < "$0"', str(stdin_path), *command]
         # The terminal does not inherit our environment, so pass the isolation on the command.
         argv = ["/usr/bin/env", *(f"{key}={value}" for key, value in env.items()), *command]
         started = herdr.run_worker_terminal(

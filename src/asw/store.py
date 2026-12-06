@@ -310,6 +310,38 @@ def _worker(state: MissionState, role: str) -> dict[str, Any]:
     )
 
 
+def _planned_checklist(items: list[Any]) -> list[dict[str, Any]]:
+    """Give every planned row a stable ``id``, its optional ``claim_id``, and ``resolved``."""
+    rows = []
+    for index, item in enumerate(items):
+        row = dict(item) if isinstance(item, dict) else {"item": item}
+        label = row.get("item")
+        stable = row.get("id")
+        if not (isinstance(stable, str) and stable):
+            stable = label if isinstance(label, str) and label else f"item-{index + 1}"
+        row["id"] = stable
+        row["claim_id"] = row.get("claim_id")
+        row["resolved"] = bool(row.get("resolved", False))
+        rows.append(row)
+    return rows
+
+
+def _resolve_checklist(
+    checklist: list[dict[str, Any]],
+    *,
+    item_id: str | None = None,
+    claim_id: str | None = None,
+    role: str | None = None,
+) -> None:
+    """Mark rows matched by ``item_id`` or a verified ``claim_id`` as resolved."""
+    for row in checklist:
+        linked = claim_id is not None and row.get("claim_id") == claim_id
+        if linked and row.get("role") and row["role"] != role:
+            continue
+        if linked or (item_id is not None and item_id in (row.get("id"), row.get("item"))):
+            row["resolved"] = True
+
+
 def fold_events(events: list[LedgerEvent]) -> MissionState:
     """Fold one mission's events into its state. Pure: no I/O, clock, or randomness.
 
@@ -341,9 +373,13 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
         elif kind is EventType.MISSION_PLAN:
             state.wave = payload.get("wave", state.wave)
             if "checklist" in payload:
-                state.checklist = [
-                    item if isinstance(item, dict) else {"item": item} for item in payload["checklist"]
-                ]
+                state.checklist = _planned_checklist(payload["checklist"])
+        elif kind is EventType.CHECKLIST_RESOLVED:
+            _resolve_checklist(
+                state.checklist,
+                item_id=payload.get("item_id", payload.get("id")),
+                claim_id=payload.get("claim_id"),
+            )
         elif kind is EventType.DECISION:
             state.decisions.append(
                 DecisionRow(
@@ -380,6 +416,8 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 verdict=ClaimVerdict(payload["verdict"]),
                 evidence=evidence,
             )
+            if state.claims[key].verdict is ClaimVerdict.VERIFIED:
+                _resolve_checklist(state.checklist, claim_id=claim_id, role=role)
         elif kind is EventType.MISSION_FINISH:
             state.status = payload.get("status", "FINISHED")
             state.gate_results = payload.get("gate_results", {})
@@ -430,11 +468,17 @@ def active_workers(state: MissionState) -> list[str]:
     return sorted(role for role, worker in state.workers.items() if worker["state"] in live)
 
 
+def _checklist_resolved(item: dict[str, Any]) -> bool:
+    return item.get("resolved") is True or bool(
+        item.get("filled") or item.get("result") or item.get("status") or item.get("verdict")
+    )
+
+
 def unfilled_checklist(state: MissionState) -> list[dict[str, Any]]:
     return [
         item
         for item in state.checklist
-        if item.get("required", True) and not (item.get("filled") or item.get("result"))
+        if item.get("required", True) and not _checklist_resolved(item)
     ]
 
 

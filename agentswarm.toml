@@ -21,7 +21,7 @@ effort = "medium"
 
 [roles.lead.models.openai]
 model = "gpt-6.2-sol"
-effort = "high"
+effort = "low"
 
 [roles.lead.models.google]
 model = "gemini-4-neon-medium"
@@ -63,7 +63,7 @@ effort = "high"
 
 [roles.worker.models.openai]
 model = "gpt-6.2-sol"
-effort = "medium"
+effort = "low"
 
 [roles.worker.models.google]
 model = "gemini-4-hydrogen-high"
@@ -84,7 +84,7 @@ effort = "high"
 
 [roles.challenger.models.openai]
 model = "gpt-6.2-sol"
-effort = "high"
+effort = "low"
 
 [roles.challenger.models.google]
 model = "gemini-4-neon-high"
@@ -97,7 +97,7 @@ effort = "max"
 [roles.judge]
 provider_family = "openai"
 model = "gpt-6.2-sol"
-effort = "high"
+effort = "low"
 
 [roles.judge.models.anthropic]
 model = "claude-opus-5-5"
@@ -105,7 +105,7 @@ effort = "high"
 
 [roles.judge.models.openai]
 model = "gpt-6.2-sol"
-effort = "high"
+effort = "low"
 
 [roles.judge.models.google]
 model = "gemini-4-neon-high"
@@ -140,3 +140,6 @@ capabilities = ["read", "search", "write_owned_docs"]
 [domains.review]
 read_only = true
 capabilities = ["read", "search", "run_sandboxed_repro"]
+
+[verify]
+allowed_diff_prefixes = ["src/"]
