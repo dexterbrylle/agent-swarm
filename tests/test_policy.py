@@ -67,10 +67,12 @@ def test_resolve_role_model_supports_legacy_role_defaults():
         resolve_role_model("worker", "openai", config=config)
 
 
-def test_resolve_role_model_validates_the_native_harness():
+def test_resolve_role_model_allows_a_decoupled_harness_but_rejects_unknown_ones():
     config = load_config(ROOT / "agentswarm.toml")
     config["harnesses"]["openai"] = "pi"
-    with pytest.raises(ValueError, match="openai requires its native harness codex"):
+    assert resolve_role_model("worker", "openai", config=config) == ("openai", "gpt-6.2-sol", "low")
+    config["harnesses"]["openai"] = "bogus"
+    with pytest.raises(ValueError, match="Unknown harness: bogus"):
         resolve_role_model("worker", "openai", config=config)
 
 
@@ -99,11 +101,17 @@ def test_native_harness_resolution(family, harness):
     assert resolve_harness(f" {family.upper()} ", load_config()) == harness
 
 
-def test_harness_resolution_rejects_unknown_family_and_non_native_mapping():
+def test_harness_resolution_routes_any_family_through_any_supported_cli():
+    assert resolve_harness("openai", {"harnesses": {"openai": "pi"}}) == "pi"
+    assert resolve_harness("anthropic", {"harnesses": {"anthropic": "codex"}}) == "codex"
+    assert resolve_harness("anthropic", None, harness_override=" Pi ") == "pi"
     with pytest.raises(ValueError, match="Unknown provider"):
         resolve_harness("unknown")
-    with pytest.raises(ValueError, match="native harness"):
-        resolve_harness("anthropic", {"harnesses": {"anthropic": "pi"}})
+    for bad in ("bogus", " "):
+        with pytest.raises(ValueError, match="Unknown harness"):
+            resolve_harness("anthropic", {"harnesses": {"anthropic": bad}})
+    with pytest.raises(ValueError, match=r"\[harnesses\] must be a table"):
+        resolve_harness("anthropic", {"harnesses": ["pi"]})
 
 
 @pytest.mark.parametrize("tool", ["Bash", " bash ", "Bash(ls:*)"])
@@ -121,7 +129,7 @@ def test_read_only_policy_rejects_tools_outside_positive_allowlist(tool):
 def test_claude_hook_blocks_disallowed_tools_and_commands(tmp_path):
     policy = build_worker_policy("coder", "codebase_write", "anthropic", "sonnet")
     artifact = compile_harness_guard(policy, tmp_path / "guard files")
-    assert policy.enforcement_grade is artifact.enforcement_grade is EnforcementGrade.HOOK
+    assert policy.enforcement_grade is artifact.enforcement_grade is EnforcementGrade.ADVISORY
     assert artifact.cli_flags == (
         "--allowedTools", ",".join(policy.allowed_tools), "--settings", str(artifact.config_path)
     )
@@ -166,17 +174,34 @@ def test_claude_hook_blocks_bash_for_read_only_workers(tmp_path):
 @pytest.mark.parametrize(("domain", "mode"), [
     ("codebase_readonly", "read-only"), ("codebase_write", "workspace-write"),
 ])
-def test_codex_and_agy_sandbox_flags(tmp_path, domain, mode):
+def test_codex_sandbox_flags(tmp_path, domain, mode):
     codex = compile_harness_guard(build_worker_policy("coder", domain, "openai", "codex"), tmp_path)
     assert codex.cli_flags == ("--sandbox", mode)
     assert codex.enforcement_grade is EnforcementGrade.OS_SANDBOX
-    agy = compile_harness_guard(build_worker_policy("scout", domain, "google", "gemini"), tmp_path)
-    assert agy.cli_flags == ("--sandbox", "--settings", str(agy.config_path))
-    assert agy.enforcement_grade is EnforcementGrade.OS_SANDBOX
+
+
+def test_agy_read_only_uses_plan_mode_and_sandbox_without_invented_settings(tmp_path):
+    agy = compile_harness_guard(build_worker_policy("scout", "codebase_readonly", "google", "gemini"), tmp_path)
+    assert agy.cli_flags == ("--mode", "plan", "--sandbox", "--settings", str(agy.config_path))
+    assert agy.enforcement_grade is EnforcementGrade.HOOK
+    assert json.loads(agy.config_path.read_text()) == {}
     assert stat.S_IMODE(agy.config_path.stat().st_mode) == 0o444
-    settings = json.loads(agy.config_path.read_text())
-    assert settings["sandbox"] == mode
-    assert settings["policy"]["read_only"] is (mode == "read-only")
+
+
+def test_agy_write_is_sandboxed_but_not_os_isolated(tmp_path):
+    agy = compile_harness_guard(build_worker_policy("coder", "codebase_write", "google", "gemini"), tmp_path)
+    assert agy.cli_flags == ("--sandbox", "--settings", str(agy.config_path))
+    assert agy.enforcement_grade is EnforcementGrade.ADVISORY
+    assert json.loads(agy.config_path.read_text()) == {}
+
+
+@pytest.mark.parametrize(("domain", "expected"), [
+    ("codebase_readonly", EnforcementGrade.HOOK),
+    ("codebase_write", EnforcementGrade.ADVISORY),
+])
+def test_containment_grades_match_real_enforcement(domain, expected):
+    for family, model in (("anthropic", "haiku"), ("deepseek", "deepseek-v4"), ("google", "gemini")):
+        assert build_worker_policy("reviewer", domain, family, model).enforcement_grade is expected
 
 
 def test_pi_emits_tool_call_extension(tmp_path):
@@ -187,6 +212,32 @@ def test_pi_emits_tool_call_extension(tmp_path):
     assert artifact.enforcement_grade is EnforcementGrade.HOOK
     assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o444
     assert 'pi.on("tool_call", ' in artifact.hook_path.read_text()
+
+
+def test_role_harness_and_override_route_the_cli():
+    config = load_config(ROOT / "agentswarm.toml")
+    config["roles"]["worker"]["harness"] = "pi"
+    policy = build_worker_policy("worker", "codebase_write", "openai", config=config)
+    assert (policy.provider_family, policy.harness) == ("openai", "pi")
+    override = build_worker_policy("worker", "codebase_write", "openai", config=config, harness_override="claude")
+    assert override.harness == "claude"
+    config["harnesses"]["openai"] = "agy"
+    routed = build_worker_policy(
+        "coder", "codebase_write", "openai", "gpt", config=config, role_profile="worker",
+    )
+    assert routed.harness == "pi"
+
+
+def test_cross_vendor_stays_strict_when_harnesses_are_routed():
+    config = load_config(ROOT / "agentswarm.toml")
+    config["harnesses"]["openai"] = "pi"
+    author = build_worker_policy("author", "codebase_write", "openai", "gpt", config=config)
+    reviewer = build_worker_policy(
+        "reviewer", "review", "openai", "gpt", config=config, harness_override="codex",
+    )
+    assert (author.harness, reviewer.harness) == ("pi", "codex")
+    with pytest.raises(ValueError, match="different provider families"):
+        assert_cross_vendor(author.provider_family, reviewer.provider_family)
 
 
 def test_cross_vendor_check_compares_provider_families_not_harnesses():

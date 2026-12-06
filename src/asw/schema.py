@@ -133,6 +133,7 @@ class MissionState:
     claims: dict[str, ClaimRecord] = field(default_factory=dict)
     decisions: list[DecisionRow] = field(default_factory=list)
     checklist: list[dict[str, Any]] = field(default_factory=list)
+    cross_vendor_pairs: list[tuple[str, str]] = field(default_factory=list)
     gate_results: dict[str, Any] = field(default_factory=dict)
     event_count: int = 0
 

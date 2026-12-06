@@ -342,6 +342,28 @@ def _resolve_checklist(
             row["resolved"] = True
 
 
+def _cross_vendor_pairs(value: Any) -> list[tuple[str, str]]:
+    """Validate planned pairs and normalize them, keeping first-seen order."""
+    if not isinstance(value, list):
+        raise ValueError("cross_vendor_pairs must be a list")
+    pairs: list[tuple[str, str]] = []
+    for entry in value:
+        if isinstance(entry, dict):
+            pair = (entry.get("author"), entry.get("reviewer"))
+        elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+            pair = tuple(entry)
+        else:
+            raise ValueError(f"Invalid cross_vendor_pairs entry: {entry!r}")
+        if not all(isinstance(part, str) for part in pair):
+            raise ValueError(f"Invalid cross_vendor_pairs entry: {entry!r}")
+        normalized = (pair[0].strip().casefold(), pair[1].strip().casefold())
+        if not all(normalized):
+            raise ValueError(f"Invalid cross_vendor_pairs entry: {entry!r}")
+        if normalized not in pairs:
+            pairs.append(normalized)
+    return pairs
+
+
 def fold_events(events: list[LedgerEvent]) -> MissionState:
     """Fold one mission's events into its state. Pure: no I/O, clock, or randomness.
 
@@ -374,6 +396,8 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
             state.wave = payload.get("wave", state.wave)
             if "checklist" in payload:
                 state.checklist = _planned_checklist(payload["checklist"])
+            if "cross_vendor_pairs" in payload:
+                state.cross_vendor_pairs = _cross_vendor_pairs(payload["cross_vendor_pairs"])
         elif kind is EventType.CHECKLIST_RESOLVED:
             _resolve_checklist(
                 state.checklist,

@@ -455,7 +455,8 @@ def test_headless_commands(tmp_path, provider, model, guard_flag):
                    *guard.cli_flags, *add_dir, "--model", model, "-p", instruction],
         "openai": ["codex", "exec", "--json", *guard.cli_flags, "--model", model,
                    "--output-schema", str(schema), "-o", str(last), "-"],
-        "deepseek": ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags, "--model", model],
+        "deepseek": ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags,
+                     "--tools", "read,find,grep", "--no-mcp", "--model", model],
     }[provider]
     assert command == expected and guard_flag in guard.cli_flags
     if provider in ("openai", "deepseek"):  # the brief arrives on stdin: no path into .squad
@@ -918,6 +919,8 @@ class FakeHerdr:
         self.terminals: dict[str, dict] = {}
         self.errors: dict[str, tuple[int, str]] = {}  # command -> (exit code, kind), every time
         self.waits: list[dict] = []  # replies for "wait", in order; then "timeout"
+        self.screens: list[str] = []  # replies for "read", in order; then the last one repeats
+        self.screen = "screen"
         self.on_run = None
         self.started = 0
 
@@ -968,7 +971,9 @@ class FakeHerdr:
             del self.terminals[rest[0]]
             return self.ok({"removed": rest[0]})
         if verb == "read":
-            return self.ok({"text": "screen", "complete": True, "how": "screen"})
+            if self.screens:
+                self.screen = self.screens.pop(0)
+            return self.ok({"text": self.screen, "complete": True, "how": "screen"})
         if verb == "label":
             terminal["labels"].update(pair.split("=", 1) for pair in rest[1:-1])
             return self.ok(terminal)
@@ -1258,7 +1263,9 @@ def test_herdr_wait_ignores_checkins_and_reports_exit(mission, tmp_path, hc):
     outcome = wait_worker(record, wall_timeout_s=30, poll_interval_s=0.01, herdr_runner=hc)
     assert time.monotonic() - began >= 1.0  # a pending message must not spin the loop
     assert (outcome.exit_code, outcome.timed_out, outcome.stalled) == (4, False, False)
-    assert hc.verbs() == ["run", "get", "wait", "wait", "wait", "kill", "rm"] and hc.terminals == {}
+    assert [v for v in hc.verbs() if v != "read"] == ["run", "get", "wait", "wait", "wait", "kill", "rm"]
+    assert hc.verbs().count("read") == 3 and hc.terminals == {}  # the screen is read after every wait
+    assert record.log_path.read_text() == "screen"
     outcome = wait_worker(record, wall_timeout_s=30, herdr_runner=hc)  # already removed by --rm
     assert outcome.exit_code is None and not outcome.timed_out
 
@@ -1512,3 +1519,126 @@ def test_cli_spawn_with_the_repo_config_stays_headless(mission, tmp_path, capsys
     code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass"))
     assert code == 0 and out["spawn"]["dispatch_mode"] == "headless" and out["spawn"]["terminal_id"] is None
     assert run_json(capsys, "wait", *flags, "--role", "scout")[0] == 0
+
+
+# --- effort, pi tools, terminal stall polling (Wave 2) ----------------------
+
+
+def worker_policy(provider, domain="codebase_readonly", effort=None, model="m"):
+    return build_worker_policy("scout", domain, provider, model, config=CONFIG, effort=effort)
+
+
+@pytest.mark.parametrize(
+    "provider, expected",
+    [("anthropic", ["--effort", "high"]), ("google", ["--effort", "high"]),
+     ("deepseek", ["--thinking", "high"]), ("openai", ["-c", "model_reasoning_effort=high"])],
+)
+def test_effort_is_forwarded_to_each_cli(tmp_path, provider, expected):
+    worker, plain = worker_policy(provider, effort="high"), worker_policy(provider)
+    command = build_headless_command(worker, compile_harness_guard(worker, tmp_path), tmp_path / "b.md")
+    at = command.index(expected[0])
+    assert command[at:at + len(expected)] == expected and command.count(expected[0]) == 1
+    without = build_headless_command(plain, compile_harness_guard(plain, tmp_path), tmp_path / "b.md")
+    assert not {"--effort", "--thinking"} & set(without) and "model_reasoning_effort=high" not in without
+
+
+@pytest.mark.parametrize("effort", ["", "--model", "-x", "a b", "high;ls"])
+def test_invalid_effort_is_refused(tmp_path, effort):
+    worker = worker_policy("anthropic", effort=effort)
+    with pytest.raises(ValueError, match="Invalid effort"):
+        build_headless_command(worker, compile_harness_guard(worker, tmp_path), tmp_path / "b.md")
+
+
+def test_pi_read_only_workers_get_pi_tool_names_and_no_mcp(tmp_path):
+    worker = worker_policy("deepseek")
+    command = build_headless_command(worker, compile_harness_guard(worker, tmp_path), tmp_path / "b.md")
+    assert command[command.index("--tools") + 1] == "read,find,grep" and "--no-mcp" in command
+    assert "Bash" not in " ".join(command)
+    writer = worker_policy("deepseek", "codebase_write")
+    command = build_headless_command(writer, compile_harness_guard(writer, tmp_path), tmp_path / "b.md")
+    assert "--tools" not in command and "--no-mcp" not in command
+    assert "--tools" not in build_headless_command(
+        worker_policy("anthropic"), compile_harness_guard(worker_policy("anthropic"), tmp_path), tmp_path / "b.md")
+    empty = build_worker_policy("scout", "codebase_readonly", "deepseek", "m", config=CONFIG, allowed_tools=[])
+    command = build_headless_command(empty, compile_harness_guard(empty, tmp_path), tmp_path / "b.md")
+    assert "--no-tools" in command and "--tools" not in command
+
+
+def test_cli_spawn_passes_the_configured_effort_through(mission, tmp_path, capsys, monkeypatch):
+    store, flags = mission
+    seen = {}
+    monkeypatch.setattr(spawn, "build_headless_command", lambda w, g, p, **k: seen.update(effort=w.effort)
+                        or python("pass"))
+    args = ["spawn", *flags, "--role", "scout", "--slice", "x", "--work-dir", str(tmp_path),
+            "--config", str(REPO / "agentswarm.toml"), "--effort", "max"]
+    assert cli.main(args) == 0 and seen["effort"] == "max"
+
+
+def wrapped(text, width=23):
+    return "\n".join(text[i:i + width] for i in range(0, len(text), width))
+
+
+def test_terminal_screen_text_with_wrapped_lines_still_yields_the_result():
+    result = json.dumps(worker_json(summary="a long enough summary to wrap across several screen rows"))
+    out = extract_host_result_and_usage("claude", wrapped(result))
+    assert out[0]["summary"].startswith("a long enough") and out[1:] == (0, 0.0)
+    assert extract_host_result_and_usage("claude", wrapped("noise " + "x" * 80))[0] is None
+
+
+def test_herdr_wait_persists_screen_text_and_the_result_is_collected(mission, tmp_path, capsys, hc):
+    store, flags = mission
+    run_json(capsys, *herdr_spawn_args(flags, tmp_path))
+    record = spawn_record_from(store)
+    result = json.dumps(worker_json(summary="from the screen"))
+    hc.screens = ["working", wrapped(result)]
+    hc.waits = [{"reason": "timeout"}, {"reason": "exit", "exit_code": 0}]
+    outcome = wait_worker(record, wall_timeout_s=30, poll_interval_s=0.01, herdr_runner=hc)
+    assert (outcome.exit_code, outcome.stalled) == (0, False) and record.log_path.read_text() == wrapped(result)
+    assert "scout.json" in str(collect_worker_result(store, "m1", "scout")[0])
+    code, out = run_json(capsys, "complete", *flags, "--role", "scout")
+    assert code == 0 and store.events("m1")[-1].payload["result"]["summary"] == "from the screen"
+
+
+def spawn_record_from(store, role="scout"):
+    return cli._spawn_record("m1", role, state_of(store).workers[role])
+
+
+def test_herdr_silent_screen_is_a_stall_and_the_terminal_is_discarded(mission, tmp_path, hc):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    began = time.monotonic()
+    outcome = wait_worker(record, wall_timeout_s=30, no_output_stall_s=1.5, poll_interval_s=0.01, herdr_runner=hc)
+    assert outcome.stalled and not outcome.timed_out and time.monotonic() - began < 10
+    assert hc.verbs()[-2:] == ["kill", "rm"] and hc.terminals == {}
+
+
+def test_herdr_changing_screen_keeps_the_stall_timer_from_firing(mission, tmp_path, hc):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    hc.screens = [f"line {i}" for i in range(40)]
+    hc.waits = [{"reason": "timeout"}] * 3 + [{"reason": "exit", "exit_code": 0}]
+    outcome = wait_worker(record, wall_timeout_s=30, no_output_stall_s=1.5, poll_interval_s=0.2, herdr_runner=hc)
+    assert not outcome.stalled and outcome.exit_code == 0
+    assert record.log_path.read_text() == "line 3"
+
+
+def test_herdr_unreadable_screen_never_gets_a_worker_stalled(mission, tmp_path, hc):
+    store, _ = mission
+    record = in_terminal(store, tmp_path, hc)
+    hc.errors = {"read": (1, "internal")}
+    outcome = wait_worker(record, wall_timeout_s=3.2, no_output_stall_s=1, poll_interval_s=0.01, herdr_runner=hc)
+    assert outcome.timed_out and not outcome.stalled
+    assert not record.log_path.exists()
+
+
+def test_codex_result_is_collected_from_the_output_file_when_there_is_no_log(mission, tmp_path, capsys, hc):
+    store, flags = mission
+    run_json(capsys, *[*herdr_spawn_args(flags, tmp_path), "--provider", "openai"])
+    log = Path(state_of(store).workers["scout"]["details"]["log_path"])
+    assert state_of(store).workers["scout"]["details"]["harness"] == "codex" and not log.exists()
+    with pytest.raises(ValueError, match="Cannot read output"):
+        collect_worker_result(store, "m1", "scout")
+    codex_output_path_for(log).parent.mkdir(parents=True, exist_ok=True)
+    codex_output_path_for(log).write_text(json.dumps(worker_json(summary="from -o")))
+    path, result, tokens, cost = collect_worker_result(store, "m1", "scout")
+    assert result["summary"] == "from -o" and (tokens, cost) == (0, 0.0) and path.is_file()

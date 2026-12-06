@@ -27,12 +27,16 @@ _NATIVE_HARNESSES = {
     "google": "agy",
     "deepseek": "pi",
 }
-_GRADES = {
-    "claude": EnforcementGrade.HOOK,
-    "codex": EnforcementGrade.OS_SANDBOX,
-    "pi": EnforcementGrade.HOOK,
-    "agy": EnforcementGrade.OS_SANDBOX,
-}
+SUPPORTED_HARNESSES = frozenset({"claude", "codex", "agy", "pi"})
+
+
+def _grade_for(harness: str, read_only: bool) -> EnforcementGrade:
+    """Only Codex isolates with an OS sandbox; hooks and plan mode stop at the CLI."""
+    if harness == "codex":
+        return EnforcementGrade.OS_SANDBOX
+    return EnforcementGrade.HOOK if read_only else EnforcementGrade.ADVISORY
+
+
 _VENDOR_LABEL = re.compile(
     r"(?<![^\W_])(?:claude|anthropic|opus|sonnet|haiku|openai|gpt(?:[ \t]*\d+\w*|(?=[-_]))|"
     r"codex|google|gemini\w*|antigravity|agy|deepseek\w*|pi|o[13]|chatgpt|llama|"
@@ -115,11 +119,23 @@ def _canonical_provider(provider_family: str) -> str:
     return family
 
 
-def resolve_harness(provider_family: str, config: dict[str, Any] | None = None) -> str:
+def resolve_harness(
+    provider_family: str,
+    config: dict[str, Any] | None = None,
+    *,
+    harness_override: str | None = None,
+) -> str:
+    """Resolve a provider family's CLI, letting config route any supported harness."""
     family = _canonical_provider(provider_family)
-    harness = _NATIVE_HARNESSES[family]
-    if config is not None and config.get("harnesses", {}).get(family, harness) != harness:
-        raise ValueError(f"{family} requires its native harness {harness}")
+    configured = (config or {}).get("harnesses", {})
+    if not isinstance(configured, dict):
+        raise ValueError("[harnesses] must be a table")
+    harness = harness_override or configured.get(family) or _NATIVE_HARNESSES[family]
+    if not isinstance(harness, str) or not harness.strip():
+        raise ValueError(f"Unknown harness: {harness!r}")
+    harness = harness.strip().casefold()
+    if harness not in SUPPORTED_HARNESSES:
+        raise ValueError(f"Unknown harness: {harness}")
     return harness
 
 
@@ -197,6 +213,7 @@ def build_worker_policy(
     config: dict[str, Any] | None = None,
     effort: str | None = None,
     worktree_path: Path | None = None,
+    harness_override: str | None = None,
     allowed_tools: list[str] | tuple[str, ...] | None = None,
 ) -> WorkerPolicy:
     config = load_config() if config is None else config
@@ -204,7 +221,12 @@ def build_worker_policy(
         provider_family, model, effort = resolve_role_model(
             role_profile or role, provider_family, config=config, effort_override=effort,
         )
-    harness = resolve_harness(provider_family, config)
+    profiles = config.get("roles", {})
+    role_config = profiles.get(role_profile or role) if isinstance(profiles, dict) else None
+    configured_harness = role_config.get("harness") if isinstance(role_config, dict) else None
+    harness = resolve_harness(
+        provider_family, config, harness_override=harness_override or configured_harness,
+    )
     try:
         profile = config["domains"][domain]
     except KeyError as exc:
@@ -232,7 +254,7 @@ def build_worker_policy(
         read_only=read_only,
         allowed_tools=tools,
         denied_tools=("Bash", "Edit", "Write") if read_only else (),
-        enforcement_grade=_GRADES[harness],
+        enforcement_grade=_grade_for(harness, read_only),
         effort=effort,
         worktree_path=worktree_path,
     )
@@ -365,7 +387,7 @@ def _write_text_atomic(path: Path, contents: str, mode: int) -> Path:
 
 def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardArtifact:
     harness = policy.harness
-    if harness not in _GRADES:
+    if harness not in SUPPORTED_HARNESSES:
         raise ValueError(f"Unknown harness: {harness}")
     if policy.read_only:
         _check_read_only_tools(policy.allowed_tools)
@@ -373,11 +395,15 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
     if directory.is_symlink():
         raise ValueError(f"Guard directory is a symlink: {directory}")
     directory.mkdir(parents=True, exist_ok=True)
-    grade = _GRADES[harness]
+    grade = _grade_for(harness, policy.read_only)
     mode = "read-only" if policy.read_only else "workspace-write"
-    sandbox_flags = ("--sandbox", mode)
     if harness == "codex":
-        return HarnessGuardArtifact(harness, grade, sandbox_flags)
+        return HarnessGuardArtifact(harness, grade, ("--sandbox", mode))
+    if harness == "agy":
+        mode_flags = ("--mode", "plan") if policy.read_only else ()
+        config_path = _write_text_atomic(directory / "settings.json", "{}", 0o444)
+        flags = (*mode_flags, "--sandbox", "--settings", str(config_path))
+        return HarnessGuardArtifact(harness, grade, flags, config_path)
 
     metadata = {
         "allowed_tools": policy.allowed_tools,
@@ -385,28 +411,24 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
         "read_only": policy.read_only,
         "destructive_patterns": DESTRUCTIVE_COMMAND_PATTERNS,
     }
-    if harness in ("claude", "pi"):
-        if harness == "pi":
-            for key in ("allowed_tools", "denied_tools"):
-                metadata[key] = tuple(name.casefold() for name in metadata[key])
-        policy_path = _write_text_atomic(directory / "policy.json", to_canonical_json(metadata), 0o444)
-        hook_path = _write_text_atomic(directory / "pre_tool_use.py", _TOOL_HOOK, 0o555)
-        if harness == "pi":
-            extension = f"const python = {to_canonical_json(sys.executable)};\n\n{_PI_GUARD}"
-            extension_path = _write_text_atomic(directory / "guard.mjs", extension, 0o444)
-            return HarnessGuardArtifact(
-                harness, grade, ("-e", str(extension_path)), hook_path=extension_path, policy_path=policy_path,
-            )
-        command = shlex.join((sys.executable, str(hook_path)))
-        settings = {"hooks": {"PreToolUse": [{"matcher": "", "hooks": [
-            {"type": "command", "command": command},
-        ]}]}}
-        config_path = _write_text_atomic(directory / "settings.json", to_canonical_json(settings), 0o444)
-        flags = ("--allowedTools", ",".join(policy.allowed_tools), "--settings", str(config_path))
-        return HarnessGuardArtifact(harness, grade, flags, config_path, hook_path, policy_path)
-    settings = {"sandbox": mode, "policy": metadata}
+    if harness == "pi":
+        for key in ("allowed_tools", "denied_tools"):
+            metadata[key] = tuple(name.casefold() for name in metadata[key])
+    policy_path = _write_text_atomic(directory / "policy.json", to_canonical_json(metadata), 0o444)
+    hook_path = _write_text_atomic(directory / "pre_tool_use.py", _TOOL_HOOK, 0o555)
+    if harness == "pi":
+        extension = f"const python = {to_canonical_json(sys.executable)};\n\n{_PI_GUARD}"
+        extension_path = _write_text_atomic(directory / "guard.mjs", extension, 0o444)
+        return HarnessGuardArtifact(
+            harness, grade, ("-e", str(extension_path)), hook_path=extension_path, policy_path=policy_path,
+        )
+    command = shlex.join((sys.executable, str(hook_path)))
+    settings = {"hooks": {"PreToolUse": [{"matcher": "", "hooks": [
+        {"type": "command", "command": command},
+    ]}]}}
     config_path = _write_text_atomic(directory / "settings.json", to_canonical_json(settings), 0o444)
-    return HarnessGuardArtifact(harness, grade, ("--sandbox", "--settings", str(config_path)), config_path)
+    flags = ("--allowedTools", ",".join(policy.allowed_tools), "--settings", str(config_path))
+    return HarnessGuardArtifact(harness, grade, flags, config_path, hook_path, policy_path)
 
 
 def build_shared_prefix(

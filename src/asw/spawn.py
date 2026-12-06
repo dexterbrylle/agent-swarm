@@ -296,6 +296,11 @@ def check_budgets_before_spawn(
 # --- spawn ------------------------------------------------------------------
 
 
+PI_READ_ONLY_TOOLS = {  # policy tool name (casefolded) -> pi's own tool name
+    "read": "read", "view_file": "read", "glob": "find", "find": "find",
+    "grep": "grep", "ls": "ls", "list_dir": "ls",
+}
+_EFFORT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 STDIN_PROMPT_HARNESSES = ("codex", "pi")  # read the brief from stdin: zero .squad access for the worker
 SCHEMA_FILE = "result_schema.json"
 
@@ -325,6 +330,39 @@ def write_result_schema(directory: Path) -> Path:
     return _write_file_atomic(Path(directory) / SCHEMA_FILE, text, 0o444)
 
 
+def _effort_flags(policy: WorkerPolicy) -> list[str]:
+    """The reasoning-effort flag of ``policy.harness``, checked against each installed CLI's --help.
+
+    ``claude --effort``, ``agy --effort``, ``pi --thinking`` and ``codex -c model_reasoning_effort=``.
+    The CLI itself rejects a level it does not know.
+    """
+    effort = policy.effort
+    if effort is None:
+        return []
+    if not isinstance(effort, str) or not _EFFORT.match(effort):
+        raise ValueError(f"Invalid effort for {policy.role}: {effort!r}")
+    return {
+        "claude": ["--effort", effort],
+        "agy": ["--effort", effort],
+        "pi": ["--thinking", effort],
+        "codex": ["-c", f"model_reasoning_effort={effort}"],
+    }[policy.harness]
+
+
+def _pi_tool_flags(policy: WorkerPolicy) -> list[str]:
+    """Pi's own allowlist for a read-only worker, mapped from the policy's tool names, and no MCP."""
+    if policy.harness != "pi" or not policy.read_only:
+        return []
+    tools = []
+    for name in policy.allowed_tools:
+        mapped = PI_READ_ONLY_TOOLS.get(name.casefold())
+        if mapped is None:
+            raise ValueError(f"No read-only pi tool for {name!r}")
+        if mapped not in tools:
+            tools.append(mapped)
+    return [*(["--tools", ",".join(tools)] if tools else ["--no-tools"]), "--no-mcp"]
+
+
 def build_headless_command(
     policy: WorkerPolicy,
     guard: HarnessGuardArtifact,
@@ -346,23 +384,25 @@ def build_headless_command(
     ``.squad`` is added to its workspace.
     """
     harness, model = policy.harness, policy.model
+    effort, pi_tools = _effort_flags(policy), _pi_tool_flags(policy)
     instruction = f"Read and execute {prompt_path}"
     inline_schema = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
     add_dir = ["--add-dir", str(briefs_dir)] if briefs_dir is not None else []
     if harness == "claude":
         return ["claude", "-p", "--output-format", "json", "--json-schema", inline_schema,
-                *guard.cli_flags, *add_dir, "--model", model, instruction]
+                *effort, *guard.cli_flags, *add_dir, "--model", model, instruction]
     if harness == "agy":
         return ["agy", "--output-format", "json",
                 "--json-schema", str(schema_path) if schema_path else inline_schema,
-                *guard.cli_flags, *([] if prompt_text is not None else add_dir), "--model", model,
+                *effort, *guard.cli_flags, *([] if prompt_text is not None else add_dir), "--model", model,
                 "-p", prompt_text if prompt_text is not None else instruction]
     if harness == "codex":
         extra = ["--output-schema", str(schema_path)] if schema_path else []
         extra += ["-o", str(codex_output_path)] if codex_output_path else []
-        return ["codex", "exec", "--json", *guard.cli_flags, "--model", model, *extra, "-"]
+        return ["codex", "exec", "--json", *effort, *guard.cli_flags, "--model", model, *extra, "-"]
     if harness == "pi":
-        return ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags, "--model", model]
+        return ["pi", "-p", "--mode", "json", "--no-session", *effort, *guard.cli_flags, *pi_tools,
+                "--model", model]
     raise ValueError(f"Unknown harness: {harness}")
 
 
@@ -378,11 +418,16 @@ _FENCE = re.compile(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n```\s*$", re.DOTALL)
 _RESULT_KEYS = ("role", "status", "summary")
 
 
-def _json_objects(text: str) -> list[dict[str, Any]]:
-    """Every JSON object that starts a line: JSONL, one pretty-printed object, or both with noise."""
+def _json_objects(text: str, *, anywhere: bool = False) -> list[dict[str, Any]]:
+    """Every JSON object that starts a line: JSONL, one pretty-printed object, or both with noise.
+
+    ``anywhere`` also accepts objects that follow other text on the same line (screen text
+    whose line breaks were removed).
+    """
     decoder, found, end = json.JSONDecoder(parse_constant=_reject_constant), [], 0
-    for match in _OBJECT_START.finditer(text):
-        start = match.end() - 1
+    starts = (m.start() for m in re.finditer(r"\{", text)) if anywhere else (
+        m.end() - 1 for m in _OBJECT_START.finditer(text))
+    for start in starts:
         if start < end:
             continue
         try:
@@ -505,17 +550,27 @@ def extract_host_result_and_usage(
     ``tokens_used`` and ``cost_usd`` are stripped from the worker's result and replaced.
     Plain ``WorkerResult`` JSON on stdout (a ``--command-json`` test command) has no spend.
     """
-    objects = _json_objects(raw_stdout)
-    if harness == "codex":
-        result, tokens, cost = _codex_result(objects, codex_output_path)
-    elif harness == "pi":
-        result, tokens, cost = _pi_result(objects)
-    elif harness in ("claude", "agy"):
-        result, tokens, cost = _envelope_result(objects)
-    else:
+    if harness not in ("claude", "agy", "codex", "pi"):
         raise ValueError(f"Unknown harness: {harness}")
-    if result is None:  # raw WorkerResult JSON
-        result = next((o for o in reversed(objects) if _result_dict(o) is not None), None)
+
+    def parse(objects: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
+        if harness == "codex":
+            result, tokens, cost = _codex_result(objects, codex_output_path)
+        elif harness == "pi":
+            result, tokens, cost = _pi_result(objects)
+        else:
+            result, tokens, cost = _envelope_result(objects)
+        if result is None:  # raw WorkerResult JSON
+            result = next((o for o in reversed(objects) if _result_dict(o) is not None), None)
+        return result, tokens, cost
+
+    result, tokens, cost = parse(_json_objects(raw_stdout))
+    if result is None and "\n" in raw_stdout:
+        # Terminal screens wrap long lines, which splits JSON strings: try again with the breaks gone.
+        joined = raw_stdout.replace("\r", "").replace("\n", "")
+        retry, retry_tokens, retry_cost = parse(_json_objects(joined, anywhere=True))
+        if retry is not None:
+            result, tokens, cost = retry, retry_tokens, retry_cost
     if result is None:
         return None, tokens, cost
     result = {k: v for k, v in result.items() if k not in ("tokens_used", "cost_usd")}
@@ -538,14 +593,16 @@ def collect_worker_result(
     log = details.get("log_path")
     if not log:
         raise ValueError(f"{role} has no recorded output; pass --result-file")
-    log_path = Path(log)
+    log_path, harness = Path(log), details.get("harness", "")
+    codex_file = codex_output_path_for(log_path)
     try:
         raw = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        raise ValueError(f"Cannot read output of {role}: {exc}; pass --result-file") from exc
-    result, tokens, cost = extract_host_result_and_usage(
-        details.get("harness", ""), raw, codex_output_path=codex_output_path_for(log_path)
-    )
+        # codex leaves its final message in the -o file even when the log is missing or empty.
+        if harness != "codex" or not codex_file.is_file():
+            raise ValueError(f"Cannot read output of {role}: {exc}; pass --result-file") from exc
+        raw = ""
+    result, tokens, cost = extract_host_result_and_usage(harness, raw, codex_output_path=codex_file)
     if result is None:
         raise ValueError(f"No WorkerResult JSON found in the output of {role}; pass --result-file")
     path = Path(squad_dir or store.squad_dir) / mission_id / "results" / f"{role}.json"
@@ -845,34 +902,71 @@ def _log_signature(path: Path) -> tuple[int, int] | None:
     return stat.st_size, stat.st_mtime_ns
 
 
+SCREEN_LINES = 200  # history lines read with the screen
+SCREEN_POLL_S = 2.0  # longest single herdr wait, so the screen is read often enough to see output change
+
+
 def _wait_terminal_worker(
     record: SpawnRecord,
     *,
     wall_timeout_s: float,
+    no_output_stall_s: float,
     poll_interval_s: float,
     runner: herdr.Runner | None,
 ) -> WaitOutcome:
-    """Wait for the terminal's program to exit. There is no log, so no stall detection.
+    """Wait for the terminal's program to exit, reading its screen to detect silence.
+
+    The screen text is written to ``record.log_path`` whenever it changes, so
+    ``collect_worker_result`` works for terminal workers too; if the text does not change
+    for ``no_output_stall_s`` the worker is stalled and its terminal discarded. A terminal
+    that is removed on exit cannot be read afterwards, so output printed between the last
+    read and the exit is not captured. A read that fails counts as activity: an
+    unreadable screen must never get a healthy worker killed.
 
     herdr-core owns the processes: no pid is signalled here, because the record carries
     no start time to tell the worker from a process that reused its number. G1 and
     ``reap_worker`` check recorded identities and catch survivors.
     """
     start = time.monotonic()
-    exit_code, timed_out = None, False
+    exit_code, timed_out, stalled = None, False, False
+    last_text: str | None = None
+    last_change = start
+
+    def capture() -> None:
+        nonlocal last_text, last_change
+        try:
+            text = herdr.read_terminal(record.terminal_id, lines=SCREEN_LINES, runner=runner)
+        except herdr.HerdrError:
+            last_change = time.monotonic()
+            return
+        if text != last_text:
+            last_text, last_change = text, time.monotonic()
+            record.log_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_file_atomic(record.log_path, text, 0o644)
+
     while True:
-        remaining = wall_timeout_s - (time.monotonic() - start)
+        now = time.monotonic()
+        remaining = wall_timeout_s - (now - start)
         if remaining <= 0:
             timed_out = True
             break
+        silent_for = now - last_change
+        if silent_for >= no_output_stall_s:
+            stalled = True
+            break
         try:
-            result = herdr.wait_terminal(record.terminal_id, timeout_s=min(60.0, remaining), runner=runner)
+            result = herdr.wait_terminal(
+                record.terminal_id,
+                timeout_s=min(SCREEN_POLL_S, remaining, max(1.0, no_output_stall_s - silent_for)),
+                runner=runner,
+            )
         except herdr.HerdrError as exc:
             hung = isinstance(exc.__cause__, subprocess.TimeoutExpired)
             if not hung and time.monotonic() - start < wall_timeout_s:
                 raise  # still within budget; the ledger keeps the worker active
             timed_out = True
             break
+        capture()
         if result["reason"] in ("exit", "not_found"):
             exit_code = result.get("exit_code")
             break
@@ -886,7 +980,7 @@ def _wait_terminal_worker(
         role=record.role,
         exit_code=exit_code,
         timed_out=timed_out,
-        stalled=False,
+        stalled=stalled,
         elapsed_s=time.monotonic() - start,
         log_path=record.log_path,
     )
@@ -904,11 +998,12 @@ def wait_worker(
     """Block until the worker exits, stalls, or runs out of time; leave no group members.
 
     ``exit_code`` is None when this process did not launch the worker. A herdr-core
-    worker gets the wall timeout only.
+    worker is judged on its screen text instead of its log file.
     """
     if record.dispatch_mode == "herdr-core" and record.terminal_id:
         return _wait_terminal_worker(
-            record, wall_timeout_s=wall_timeout_s, poll_interval_s=poll_interval_s, runner=herdr_runner
+            record, wall_timeout_s=wall_timeout_s, no_output_stall_s=no_output_stall_s,
+            poll_interval_s=poll_interval_s, runner=herdr_runner,
         )
     proc = proc or _CHILDREN.get(record.pid)
     start = time.monotonic()

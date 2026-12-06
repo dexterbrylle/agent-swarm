@@ -224,7 +224,9 @@ def mission_script(reverse: bool = False):
         (EventType.MISSION_INIT, None, {"objective": "fix race", "done_predicate": "test passes",
                                         "playbook": "investigate"}),
         (EventType.MISSION_PLAN, None, {"wave": 1, "checklist": [{"item": "repro", "required": True,
-                                                                  "filled": True}]}),
+                                                                  "filled": True}],
+                                        "cross_vendor_pairs": [{"author": "anthropic",
+                                                                 "reviewer": "deepseek"}]}),
         (EventType.WORKER_SPAWNING, "scout", {"harness": "agy", "provider_family": "google"}),
         (EventType.WORKER_RUNNING, "scout", {"pid": 42, "pane": "p1"}),
         (EventType.WORKER_FAIL, "scout", {"reason": "timeout"}),
@@ -283,6 +285,7 @@ def test_i11_fold_is_pure_and_tracks_retries():
     assert state.claims[claim_key("scout", "c1")].verdict.value == "VERIFIED"
     assert state.claims[claim_key("scout", "c1")].summary == "race reproduced"
     assert state.status == "FINISHED" and state.wave == 1
+    assert state.cross_vendor_pairs == [("anthropic", "deepseek")]
     tsv = render_decisions_tsv(state).splitlines()
     assert len(tsv) == 2 and tsv[1].split("\t")[3:5] == ["use lock", "line1 line2"]
 
@@ -344,6 +347,46 @@ def test_i11_verified_claim_auto_resolves_linked_checklist_rows():
         claimed(role="challenger"), plan=[{"item": "fix", "claim_id": "c2", "role": "scout"}]
     ))
     assert len(unfilled_checklist(gated)) == 1
+
+
+def test_i11_cross_vendor_pairs_are_normalized_deduplicated_and_sticky():
+    def events(pairs="missing", extra=()):
+        payload = {"wave": 1}
+        if pairs != "missing":
+            payload["cross_vendor_pairs"] = pairs
+        script = [
+            (EventType.MISSION_INIT, None, {"objective": "o", "done_predicate": "d", "playbook": "p"}),
+            (EventType.MISSION_PLAN, None, payload),
+            *extra,
+        ]
+        return [
+            LedgerEvent(seq=i, mission_id="m1", event_type=kind, timestamp="t", payload=body, role=role)
+            for i, (kind, role, body) in enumerate(script, 1)
+        ]
+
+    planned = events([
+        {"author": " Anthropic ", "reviewer": "DeepSeek"},
+        ("anthropic", "deepseek"),
+        {"author": "openai", "reviewer": "google"},
+    ])
+    state = fold_events(planned)
+    assert state.cross_vendor_pairs == [("anthropic", "deepseek"), ("openai", "google")]
+    assert fold_events(list(reversed(planned))).cross_vendor_pairs == state.cross_vendor_pairs
+
+    def replan(pairs="missing"):
+        body = {"wave": 2}
+        if pairs != "missing":
+            body["cross_vendor_pairs"] = pairs
+        return LedgerEvent(seq=9, mission_id="m1", event_type=EventType.MISSION_PLAN, timestamp="t", payload=body)
+
+    # A plan without the key keeps the pairs; a later plan with it replaces them.
+    assert fold_events(planned + [replan()]).cross_vendor_pairs == state.cross_vendor_pairs
+    narrowed = fold_events(planned + [replan([("google", "anthropic")])])
+    assert narrowed.cross_vendor_pairs == [("google", "anthropic")]
+    with pytest.raises(ValueError, match="must be a list"):
+        fold_events(events({"author": "a"}))
+    with pytest.raises(ValueError, match="Invalid cross_vendor_pairs entry"):
+        fold_events(events([{"author": "a"}]))
 
 
 def test_unfilled_checklist_honors_resolved_and_legacy_markers():
