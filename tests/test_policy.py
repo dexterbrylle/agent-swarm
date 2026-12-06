@@ -47,6 +47,27 @@ def test_resolve_role_model_uses_provider_settings(role, provider):
     )
 
 
+def test_load_config_uses_bundled_defaults_outside_the_repo(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert not (tmp_path / "agentswarm.toml").exists()
+    config = load_config()
+    assert config["runtime"]["worktree_root"] == "~/.local/share/agent-swarm/worktrees"
+    assert config["roles"]["worker"]["models"]["deepseek"]["effort"] == "high"
+
+
+def test_two_vendor_panels_parse_with_the_python_310_fallback(tmp_path, monkeypatch):
+    (tmp_path / "agentswarm.toml").write_text(
+        '[panels]\narena = ["anthropic", "openai"]\ninterrogate = ["openai", "google"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(policy_module, "tomllib", None)
+    assert load_config()["panels"] == {
+        "arena": ["anthropic", "openai"],
+        "interrogate": ["openai", "google"],
+    }
+
+
 def test_resolve_role_model_overrides_take_precedence():
     assert resolve_role_model("worker", "openai", model_override="custom", effort_override="") == (
         "openai", "custom", "",

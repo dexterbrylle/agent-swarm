@@ -5,6 +5,12 @@ from pathlib import Path
 import pytest
 
 from asw.policy import load_config
+from asw.resources import (
+    default_config_path,
+    default_config_text,
+    default_doctrine_text,
+    default_skill_dir,
+)
 from asw.schema import (
     DECISIONS_TSV_HEADER,
     WORKER_RESULT_JSON_SCHEMA,
@@ -180,7 +186,7 @@ def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
     tomllib = pytest.importorskip("tomllib")
     config = tomllib.loads((ROOT / "agentswarm.toml").read_text(encoding="utf-8"))
     assert config["runtime"]["herdr_session"] == "agent-swarm"
-    assert config["runtime"]["worktree_root"] == "/Volumes/Codex/worktrees"
+    assert config["runtime"]["worktree_root"] == "~/.local/share/agent-swarm/worktrees"
     assert config["harnesses"] == {
         "anthropic": "claude",
         "openai": "codex",
@@ -219,6 +225,46 @@ def test_agentswarm_verify_defaults_to_src_prefix():
     tomllib = pytest.importorskip("tomllib")
     config = tomllib.loads((ROOT / "agentswarm.toml").read_text(encoding="utf-8"))
     assert config["verify"] == {"allowed_diff_prefixes": ["src/"]}
+
+
+def test_bundled_defaults_come_from_the_checkout():
+    assert default_config_text() == (ROOT / "agentswarm.toml").read_text(encoding="utf-8")
+    path = default_config_path()
+    assert path is not None and path.is_file()
+    assert load_config(path)["runtime"]["worktree_root"] == "~/.local/share/agent-swarm/worktrees"
+    assert default_doctrine_text("worker.md") == (
+        ROOT / "doctrine" / "worker.md"
+    ).read_text(encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        default_doctrine_text("no-such-doctrine.md")
+
+
+def test_skill_playbook_links_resolve_inside_the_skill_directory():
+    skill = default_skill_dir()
+    assert skill.name == "agent-swarm-skill"
+    text = (skill / "SKILL.md").read_text(encoding="utf-8")
+    assert "../playbooks" not in text
+    links = re.findall(r"\]\((?:[^)#]*/)?([^)#/]+\.md)\)", text)
+    assert len(links) == 4
+    assert all((skill / "playbooks" / name).is_file() for name in links)
+    assert sorted(p.name for p in (skill / "playbooks").glob("*.md")) == [
+        "arena.md", "implement.md", "interrogate.md", "investigate.md",
+    ]
+
+
+def test_pyproject_bundles_defaults_and_limits_the_sdist():
+    tomllib = pytest.importorskip("tomllib")
+    targets = tomllib.loads(
+        (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )["tool"]["hatch"]["build"]["targets"]
+    assert targets["wheel"]["force-include"] == {
+        "agentswarm.toml": "asw/data/agentswarm.toml",
+        "doctrine": "asw/data/doctrine",
+        "skills/agent-swarm-skill": "asw/data/skills/agent-swarm-skill",
+    }
+    only = set(targets["sdist"]["only-include"])
+    assert {"pyproject.toml", "agentswarm.toml", "doctrine", "skills", "src", "tests"} <= only
+    assert not only & {"venv", ".venv", ".squad", "dist"}
 
 
 def test_pyproject_has_zero_runtime_dependencies():

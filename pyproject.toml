@@ -18,5 +18,21 @@ dev = ["pytest>=8.0"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/asw"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"agentswarm.toml" = "asw/data/agentswarm.toml"
+"doctrine" = "asw/data/doctrine"
+"skills/agent-swarm-skill" = "asw/data/skills/agent-swarm-skill"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "pyproject.toml",
+    "README.md",
+    "agentswarm.toml",
+    "doctrine",
+    "skills",
+    "src",
+    "tests",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,6 +1,6 @@
 [runtime]
 herdr_session = "agent-swarm"
-worktree_root = "/Volumes/Codex/worktrees"
+worktree_root = "~/.local/share/agent-swarm/worktrees"
 default_lead = "claude"
 dispatch_mode = "headless" # Valid modes: "headless", "herdr-core", and "interactive".
 

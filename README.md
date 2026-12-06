@@ -7,7 +7,7 @@ metrics: Modules=8, Runtime Dependencies=0, Invariants=11, Tests=379
 
 # agent-swarm
 
-`agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs. Those CLIs are Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, and it runs no background daemons.
+`agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs. Those CLIs are Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, and it runs no background daemons. **Herdr is optional.** Headless `asw` runs need only Python and at least one agent CLI. You need Herdr only for the two-pane `agent-swarm` workspace or for `--dispatch herdr-core`.
 
 ## What `asw` is
 
@@ -15,8 +15,8 @@ metrics: Modules=8, Runtime Dependencies=0, Invariants=11, Tests=379
 
 The two installed commands have different jobs:
 
-- Run `agent-swarm` when you want to start a new mission workspace in Herdr.
-- Run `asw` when you want to inspect a mission, watch live progress, or drive the control plane directly.
+- Run `agent-swarm` when you want to start a new mission workspace in Herdr (Herdr required).
+- Run `asw` when you want to inspect a mission, watch live progress, or drive the control plane directly (no Herdr needed).
 
 ## How to use this tool
 
@@ -55,6 +55,24 @@ If you want to inspect the launch commands without changing your terminal layout
 agent-swarm --dry-run
 ```
 
+### Check this machine and install the skill
+
+Run `asw doctor` once after you install the tool. It does not change anything. It reports which of `claude`, `codex`, `agy`, `pi`, `herdr`, and `herdr-core` are on `PATH`. It checks that the `.squad` directory is on a local filesystem that supports SQLite WAL. It also checks that `agentswarm.toml` loads and that `worktree_root` expands. Last, it checks the skill links.
+
+```bash
+asw doctor
+```
+
+`asw doctor` exits `0` when the filesystem and config checks pass and at least one agent CLI is installed. It exits `1` otherwise. `two_cli_ready` is `true` when two agent CLIs are installed, which a cross-vendor review needs. Use `--home <dir>` to check the skill links under another home directory.
+
+Run `asw install-skills` to link the bundled `agent-swarm-skill` into Claude Code, Codex, Antigravity, and Pi. The command replaces an old symlink and never replaces a real directory.
+
+```bash
+asw install-skills --dry-run          # show what would be linked
+asw install-skills                    # link into all four CLIs
+asw install-skills --targets claude,codex --home /tmp/home
+```
+
 ### Option 2. Start from an existing chat
 
 Open Claude Code, Codex, Antigravity, or Pi and ask for a multi-agent investigation, implementation, arena, or adversarial review. Because `skills/agent-swarm-skill` is symlinked into all four CLIs, your active chat becomes the lead. The lead selects one playbook and runs `asw` commands for you.
@@ -63,7 +81,7 @@ Open Claude Code, Codex, Antigravity, or Pi and ask for a multi-agent investigat
 
 From the `agent-swarm` checkout, run `uv tool install --editable .` once to install `agent-swarm` and `asw` globally. Symlink `skills/agent-swarm-skill` into each agent CLI's skill directory using the paths listed below.
 
-Start the mission from your project directory. If your project has no `agentswarm.toml`, the commands use the default `agentswarm.toml` from the checkout. Worker briefs use the checkout's `doctrine/worker.md`. The commands store mission state in `<project>/.squad/`.
+Start the mission from your project directory. If your project has no `agentswarm.toml`, the commands use the default `agentswarm.toml` bundled with `asw`. Worker briefs use the bundled `doctrine/worker.md`. The commands store mission state in `<project>/.squad/`.
 
 ## How `asw` is used
 
@@ -176,14 +194,14 @@ Measurement has two active layers today and one open gap.
 
 ### `agent-swarm-skill` and playbooks (`skills/`)
 
-`skills/agent-swarm-skill/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/agent-swarm-skill`), Codex (`~/.codex/skills/agent-swarm-skill`), Antigravity (`~/.gemini/config/skills/agent-swarm-skill`), and Pi (`~/.pi/agent/skills/agent-swarm-skill`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), pins any held-out bundle with `asw plan --held-out-bundle`, and picks one of four playbooks under `skills/playbooks/`:
+`skills/agent-swarm-skill/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/agent-swarm-skill`), Codex (`~/.codex/skills/agent-swarm-skill`), Antigravity (`~/.gemini/config/skills/agent-swarm-skill`), and Pi (`~/.pi/agent/skills/agent-swarm-skill`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), pins any held-out bundle with `asw plan --held-out-bundle`, and picks one of four playbooks under `skills/agent-swarm-skill/playbooks/`:
 
 | Playbook | File | Workflow |
 | --- | --- | --- |
-| Investigate | `skills/playbooks/investigate.md` | A read-only cartographer maps domains into a Wave 0 checklist. Read-only workers test independent slices with disconfirming checks. `asw verify` replays evidence, and a cross-vendor challenger tests the strongest claim. |
-| Implement | `skills/playbooks/implement.md` | Pin the base and outside-worktree held-out bundle before spawning. Dispatch one coding wave with disjoint file ownership and isolated worktrees. Merge changes onto a clean base and run G3. |
-| Arena | `skills/playbooks/arena.md` | Assign the same task to multiple vendors in separate worktrees. Strip vendor labels and send the anonymized candidates to an independent judge with a private rubric. Assemble the winning base and grafts, then run G3. |
-| Interrogate | `skills/playbooks/interrogate.md` | Assign independent read-only adversaries whose provider family differs from the author. Require a runnable failing reproduction for every finding. Rerun each reproduction independently and drop unproven items. |
+| Investigate | `skills/agent-swarm-skill/playbooks/investigate.md` | A read-only cartographer maps domains into a Wave 0 checklist. Read-only workers test independent slices with disconfirming checks. `asw verify` replays evidence, and a cross-vendor challenger tests the strongest claim. |
+| Implement | `skills/agent-swarm-skill/playbooks/implement.md` | Pin the base and outside-worktree held-out bundle before spawning. Dispatch one coding wave with disjoint file ownership and isolated worktrees. Merge changes onto a clean base and run G3. |
+| Arena | `skills/agent-swarm-skill/playbooks/arena.md` | Assign the same task to multiple vendors in separate worktrees. Strip vendor labels and send the anonymized candidates to an independent judge with a private rubric. Assemble the winning base and grafts, then run G3. |
+| Interrogate | `skills/agent-swarm-skill/playbooks/interrogate.md` | Assign independent read-only adversaries whose provider family differs from the author. Require a runnable failing reproduction for every finding. Rerun each reproduction independently and drop unproven items. |
 
 ## Architecture
 
@@ -275,8 +293,9 @@ agent-swarm/
 │   ├── karpathy.md      # Coding discipline gates and surgical change rules
 │   └── principles.md    # Ten one-line engineering rules
 ├── skills/
-│   ├── agent-swarm-skill/SKILL.md  # Skill router for Claude, Codex, Antigravity, and Pi
-│   └── playbooks/       # investigate, implement, arena, and interrogate
+│   └── agent-swarm-skill/
+│       ├── SKILL.md     # Skill router for Claude, Codex, Antigravity, and Pi
+│       └── playbooks/   # investigate, implement, arena, and interrogate
 ├── src/asw/             # Eight standard-library control-plane modules
 ├── tests/               # 379 tests covering invariants I1 through I11
 ├── docs/                # Architecture spec and Herdr guide

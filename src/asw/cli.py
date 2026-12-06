@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from asw import herdr
+from asw import herdr, resources
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.policy import (
     assert_cross_vendor,
@@ -57,6 +58,7 @@ from asw.spawn import (
 from asw.store import (
     DB_NAME,
     LedgerStore,
+    assert_local_filesystem,
     active_workers,
     claim_key,
     one_line,
@@ -736,11 +738,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _config(path: str | None) -> dict[str, Any]:
-    """``--config``, else agentswarm.toml in the cwd, else the one in the repo root."""
-    if path:
-        return load_config(Path(path))
-    local = Path("agentswarm.toml")
-    return load_config(local if local.is_file() else Path(__file__).resolve().parents[2] / local)
+    """``--config``, else agentswarm.toml in the cwd, else the defaults bundled with asw."""
+    return load_config(Path(path) if path else None)
 
 
 _CHECKLIST_LINK = re.compile(r"^([A-Za-z0-9_.-]+)=([A-Za-z0-9_.:-]+)$")
@@ -975,9 +974,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         role_profile=args.role_profile or (args.role if args.role in config.get("roles", {}) else None),
         reviewing=args.reviewing,
     )
-    doctrine = Path(__file__).resolve().parents[2] / "doctrine" / "worker.md"
     prefix = build_shared_prefix(
-        doctrine.read_text(encoding="utf-8"),
+        resources.default_doctrine_text("worker.md"),
         state.objective,
         state.done_predicate,
         RESULT_CONTRACT,
@@ -1111,6 +1109,128 @@ def _reap_race_losers(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+AGENT_CLIS = ("claude", "codex", "agy", "pi")
+HERDR_CLIS = ("herdr", "herdr-core")
+SKILL_NAME = "agent-swarm-skill"
+SKILL_DIRS = {  # target -> skills directory under the home directory
+    "claude": ".claude/skills",
+    "codex": ".codex/skills",
+    "agy": ".gemini/config/skills",
+    "pi": ".pi/agent/skills",
+}
+SKILL_FILES = ("SKILL.md", "playbooks/implement.md")
+
+
+def _check_local_fs(squad_dir: Path) -> dict[str, Any]:
+    probe = Path(squad_dir).resolve()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent  # the ledger directory need not exist yet
+    try:
+        assert_local_filesystem(probe)
+    except ValueError as exc:
+        return {"ok": False, "path": probe, "error": str(exc)}
+    return {"ok": True, "path": probe}
+
+
+def _check_config(config_arg: str | None) -> dict[str, Any]:
+    local = Path("agentswarm.toml")
+    source = Path(config_arg) if config_arg else local if local.is_file() else "bundled"
+    try:
+        config = load_config(Path(config_arg) if config_arg else None)
+        root = config.get("runtime", {}).get("worktree_root")
+        expanded = None
+        if root is not None:
+            if not isinstance(root, str) or not root.strip():
+                raise ValueError("[runtime].worktree_root must be a non-empty string")
+            expanded = Path(os.path.expanduser(root))
+            if not expanded.is_absolute():
+                raise ValueError(f"[runtime].worktree_root does not expand to an absolute path: {root!r}")
+        for name in ("roles", "domains"):
+            if not isinstance(config.get(name, {}), dict):
+                raise ValueError(f"[{name}] must be a table")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"ok": False, "source": source, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": True, "source": source, "worktree_root": expanded,
+            "dispatch_mode": config.get("runtime", {}).get("dispatch_mode")}
+
+
+def _skill_status(link: Path) -> dict[str, Any]:
+    """Whether ``link`` is a symlink through which ``SKILL.md`` and the playbooks can be read."""
+    if link.is_symlink():
+        reachable = link.exists()
+        missing = [name for name in SKILL_FILES if not (link / name).is_file()] if reachable else list(SKILL_FILES)
+        state = "ok" if not missing else "dangling" if not reachable else "incomplete"
+        return {"ok": not missing, "state": state, "path": link, "points_to": os.readlink(link),
+                **({"missing": missing} if missing else {})}
+    if link.exists():
+        return {"ok": False, "state": "not_a_symlink", "path": link}
+    return {"ok": False, "state": "missing", "path": link}
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Check that this machine can run a mission. Exit 0 when the ledger, config and one agent CLI work."""
+    home = Path(args.home) if args.home else Path.home()
+    found = {name: shutil.which(name) for name in (*AGENT_CLIS, *HERDR_CLIS)}
+    available = [name for name in AGENT_CLIS if found[name]]
+    local_fs, config = _check_local_fs(Path(args.squad_dir)), _check_config(args.config)
+    skills = {target: _skill_status(home / relative / SKILL_NAME) for target, relative in SKILL_DIRS.items()}
+    ok = local_fs["ok"] and config["ok"] and len(available) >= 1
+    notes = []
+    if not available:
+        notes.append("No agent CLI (claude, codex, agy or pi) is on PATH.")
+    elif len(available) < 2:
+        notes.append("Only one agent CLI is on PATH: a cross-vendor review needs two.")
+    if not any(found[name] for name in HERDR_CLIS):
+        notes.append("Herdr is not installed: headless asw runs do not need it.")
+    if not all(status["ok"] for status in skills.values()):
+        notes.append("Run `asw install-skills` to link the skill into each CLI.")
+    _emit({
+        "ok": ok,
+        "clis": found,
+        "available_agent_clis": available,
+        "two_cli_ready": len(available) >= 2,
+        "herdr_available": any(found[name] for name in HERDR_CLIS),
+        "local_fs": local_fs,
+        "config": config,
+        "skills": skills,
+        "notes": notes,
+    })
+    return EXIT_OK if ok else EXIT_GATE_BLOCKED
+
+
+def cmd_install_skills(args: argparse.Namespace) -> int:
+    """Symlink the bundled skill into each CLI's skills directory. Real directories are never replaced."""
+    names = list(SKILL_DIRS) if args.targets is None else [n.strip() for n in args.targets.split(",") if n.strip()]
+    unknown = [name for name in names if name not in SKILL_DIRS]
+    if unknown or not names:
+        raise ValueError(f"--targets must be from {', '.join(SKILL_DIRS)}; got {args.targets!r}")
+    source = resources.default_skill_dir()
+    absent = [name for name in SKILL_FILES if not (source / name).is_file()]
+    if absent:
+        raise ValueError(f"Skill source {source} lacks {', '.join(absent)}")
+    home = Path(args.home) if args.home else Path.home()
+    plan = []
+    for name in dict.fromkeys(names):
+        link = home / SKILL_DIRS[name] / SKILL_NAME
+        if link.exists() and not link.is_symlink():
+            raise ValueError(f"{link} exists and is not a symlink; remove it yourself to install the skill")
+        action = "relink" if link.is_symlink() else "link"
+        plan.append((name, link, action))
+    if not args.dry_run:
+        for _, link, _ in plan:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(source, target_is_directory=True)
+    _emit({
+        "ok": True,
+        "source": source,
+        "installed": [{"target": name, "path": link, "action": action} for name, link, action in plan],
+        "dry_run": bool(args.dry_run),
+    })
+    return EXIT_OK
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="asw", description="agent-swarm control plane")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1220,6 +1340,15 @@ def _build_parser() -> argparse.ArgumentParser:
     wait.add_argument("--poll-interval", type=float, default=0.2)
     wait.add_argument("--no-block", action="store_true")
 
+    doctor = add("doctor", cmd_doctor, None)
+    doctor.add_argument("--config")
+    doctor.add_argument("--home", help="home directory to look for skill links in (default: yours)")
+
+    install = add("install-skills", cmd_install_skills, None)
+    install.add_argument("--home", help="home directory to install into (default: yours)")
+    install.add_argument("--targets", help=f"comma-separated subset of {','.join(SKILL_DIRS)}")
+    install.add_argument("--dry-run", action="store_true", help="show what would be linked; change nothing")
+
     reap = add("reap", cmd_reap)
     reap.add_argument("--role")
     reap.add_argument("--winner", help="race mode: end every other active worker as a race_loser")
@@ -1247,17 +1376,17 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _runtime_config(cwd: Path) -> dict[str, str]:
-    """``[runtime]`` from agentswarm.toml in ``cwd`` or the repo root, over defaults."""
+    """``[runtime]`` from agentswarm.toml in ``cwd`` (else the bundled defaults), over defaults.
+
+    Read with ``load_config``, so it also works on Python 3.10, which has no TOML module.
+    """
     config = {"herdr_session": DEFAULT_SESSION, "default_lead": "claude"}
+    local = Path(cwd) / "agentswarm.toml"
     try:
-        import tomllib  # Python 3.11+
-    except ImportError:
-        return config
-    for path in (cwd / "agentswarm.toml", Path(__file__).resolve().parents[2] / "agentswarm.toml"):
-        if path.is_file():
-            runtime = tomllib.loads(path.read_text(encoding="utf-8")).get("runtime", {})
-            config.update({key: runtime[key] for key in config if key in runtime})
-            break
+        runtime = load_config(local if local.is_file() else None).get("runtime", {})
+    except (OSError, ValueError):
+        return config  # the launcher must still start the lead if the file is broken
+    config.update({key: runtime[key] for key in config if isinstance(runtime.get(key), str)})
     return config
 
 
@@ -1284,10 +1413,8 @@ def build_launch_plan(
     mode = detect_mode(env)
     session = config["herdr_session"]
     squad_path = str((cwd / squad_dir).resolve())
-    # The new pane may not inherit this environment, so name the interpreter and source root.
+    # The new pane may not inherit this environment, so name the interpreter that has asw installed.
     watch_argv = [
-        "env",
-        f"PYTHONPATH={Path(__file__).resolve().parents[1]}",
         sys.executable,
         "-m",
         "asw.cli",

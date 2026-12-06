@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+from .resources import default_config_text
 from .schema import EnforcementGrade, to_canonical_json
 
 try:
@@ -107,8 +108,12 @@ def _load_basic_toml(text: str) -> dict[str, Any]:
 
 
 def load_config(config_path: Path | None = None) -> dict[str, Any]:
-    path = Path("agentswarm.toml") if config_path is None else config_path
-    source = path.read_text(encoding="utf-8")
+    """Read a config path, else ``./agentswarm.toml``, else the bundled defaults."""
+    if config_path is None:
+        local = Path("agentswarm.toml")
+        source = local.read_text(encoding="utf-8") if local.is_file() else default_config_text()
+    else:
+        source = Path(config_path).read_text(encoding="utf-8")
     return tomllib.loads(source) if tomllib is not None else _load_basic_toml(source)
 
 
