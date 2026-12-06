@@ -99,14 +99,14 @@ asw init --mission-id m-auth --objective "Fix token race" --done "Held-out G3 pa
 asw plan --mission-id m-auth \
 	--pair anthropic:deepseek \
 	--pair openai:google \
-	--held-out-bundle /Volumes/Codex/worktrees/m-auth-heldout
+	--held-out-bundle ~/.local/share/agent-swarm/worktrees/m-auth-heldout
 ```
 
 3. Spawn a worker. `asw spawn` writes a `WORKER_SPAWNING` event to the ledger before it starts the worker process. Omit `--model` to resolve the model and effort from `[roles.<role>.models.<provider>]` in `agentswarm.toml`. Pass `--dispatch herdr-core` to launch the worker in a managed `herdr-core` terminal that cleans up when finished.
 
 ```bash
 asw spawn --mission-id m-auth --role coder --role-profile worker --domain codebase_write \
-	--provider openai --dispatch herdr-core --work-dir /Volumes/Codex/worktrees/m-auth-coder \
+	--provider openai --dispatch herdr-core --work-dir ~/.local/share/agent-swarm/worktrees/m-auth-coder \
 	--slice "Fix race in src/auth.py"
 ```
 
@@ -140,7 +140,7 @@ asw watch --mission-id m-auth
 ```bash
 asw finish --mission-id m-auth \
 	--base-repo /path/to/base --head-repo /path/to/merged \
-	--held-out-bundle /Volumes/Codex/worktrees/m-auth-heldout \
+	--held-out-bundle ~/.local/share/agent-swarm/worktrees/m-auth-heldout \
 	--g3-cmd-json '["pytest", "-q"]'
 ```
 
