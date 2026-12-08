@@ -214,6 +214,8 @@
   .copy[data-state="done"]{background:var(--yellow);border-color:var(--yellow);color:var(--ink)}
   .install :focus-visible{outline-color:var(--yellow)}
   .term-note{margin-top:12px;color:#a99ef0!important;font-size:.9rem;max-width:52ch}
+  .copy-error{margin-top:10px;color:var(--yellow);font-size:.9rem;max-width:52ch}
+  .copy-error[hidden]{display:none}
 
   /* footer */
   .site-foot{border-top:1px solid var(--line);margin-top:clamp(40px,6vw,64px);padding:22px 0 40px;font-size:.9rem;color:var(--muted)}
@@ -268,7 +270,7 @@
         <li class="stage">
           <p class="stage-no">03 / Verify</p>
           <p class="stage-title">Replays the proof</p>
-          <p class="stage-note">Each claim rerun on base and head, with no model calls.</p>
+          <p class="stage-note">Code claims rerun on base and head, artifact claims checked against their hash. No model calls.</p>
         </li>
         <li class="stage stage-finish">
           <p class="stage-no">04 / Finish</p>
@@ -285,7 +287,7 @@
     <div class="cols">
       <article>
         <h3>Coordinates locally</h3>
-        <p><code>asw</code> is not a model and runs no server. Each command performs one deterministic step, prints JSON, and appends to <code>.squad/ledger.db</code>. Parallel writers get separate worktrees, temp directories, and port offsets.</p>
+        <p><code>asw</code> is not a model and runs no server. Each command performs one deterministic step and prints JSON; commands that change state append the change to <code>.squad/ledger.db</code>. Parallel writers get separate worktrees, temp directories, and port offsets.</p>
       </article>
       <article>
         <h3>Reviews across vendors</h3>
@@ -293,7 +295,7 @@
       </article>
       <article>
         <h3>Verifies in isolation</h3>
-        <p>Held-out tests are locked outside every worktree before the first spawn. A claim is VERIFIED only when its command fails on the base tree and passes on the head tree.</p>
+        <p>Held-out tests are locked outside every worktree before the first spawn. A code claim is VERIFIED only when its command fails on the base tree and passes on the head tree; an artifact claim needs a pinned time window and a matching SHA-256.</p>
       </article>
     </div>
   </section>
@@ -312,11 +314,11 @@
       </div>
       <div class="gate">
         <dt><span class="g">G3</span>Integrity</dt>
-        <dd>A clean base gets only permitted <code>src/</code> changes, then the pinned held-out tests run. Runner files, <code>.pth</code> files, and symlinks must be untouched.</dd>
+        <dd>When configured, a clean base gets only changes under the allowed prefixes — <code>--allowed-prefix</code> or <code>[verify].allowed_diff_prefixes</code>, falling back to <code>src/</code> — then the pinned held-out tests run. A mission with no G3 run records NOT_CONFIGURED and passes. Runner files, <code>.pth</code> files, and symlinks must be untouched.</dd>
       </div>
       <div class="gate">
         <dt><span class="g">G4</span>Evidence</dt>
-        <dd>Every VERIFIED claim has a replay event, or a SHA-256 artifact hash with a pinned time window.</dd>
+        <dd>Every VERIFIED claim comes from an <code>asw verify</code> event: either a base-and-head replay with exit 0, or a SHA-256 artifact hash with a pinned time window.</dd>
       </div>
     </dl>
   </section>
@@ -325,13 +327,13 @@
     <div class="wrap install-grid">
       <div>
         <h2 id="install-title">Install from a checkout</h2>
-        <p>Prerequisites: Python 3.10+, <code>uv</code>, <code>git</code>, and at least one agent CLI on <code>PATH</code> — <code>claude</code>, <code>codex</code>, <code>agy</code>, or <code>pi</code>. Herdr is optional; it only powers the two-pane <code>agent-swarm</code> workspace.</p>
+        <p>Prerequisites: Python 3.10+, <code>uv</code>, and <code>git</code>. The offline <code>--fast</code> demo needs nothing more: its workers are scripts, so no agent CLI, network, token, or money is used. Live missions add at least one agent CLI on <code>PATH</code> — <code>claude</code>, <code>codex</code>, <code>agy</code>, or <code>pi</code>. Herdr is optional: it powers the two-pane <code>agent-swarm</code> workspace and <code>--dispatch herdr-core</code>. <code>asw doctor</code> is a live-readiness check and exits 1 on a demo-only setup with no agent CLI.</p>
         <h3>Mission lifecycle</h3>
         <ol class="steps">
           <li><code>asw init</code> opens a mission in the ledger.</li>
           <li><code>asw bundle lock</code>, then <code>asw plan</code>, pins held-out tests before any spawn.</li>
           <li><code>asw spawn</code>, <code>wait</code>, and <code>complete</code> run one worker per role.</li>
-          <li><code>asw verify</code> replays each claim on base and head.</li>
+          <li><code>asw verify</code> replays a code claim on base and head, or checks an artifact against its pinned hash.</li>
           <li><code>asw finish</code> checks G1–G4, then writes the mission result.</li>
         </ol>
       </div>
@@ -350,7 +352,8 @@ asw doctor
 <span class="comment"># offline demo: scripted workers, no tokens</span>
 uv run bash examples/two-minute-demo/run_demo.sh --fast</code></pre>
         </div>
-        <p class="term-note">The demo fixes a seeded rate limiter and walks init, spawn, verify, and finish on your machine.</p>
+        <p class="term-note">The demo fixes a seeded rate limiter and walks init, spawn, verify, and finish on your machine. To run agent-swarm on your own project, follow <a href="https://github.com/dexterbrylle/agent-swarm#use-in-other-projects">use in other projects</a>.</p>
+        <p class="copy-error" id="copy-error" hidden>Clipboard access is blocked here. Select the commands above and copy them manually.</p>
         <p class="sr-only" role="status" aria-live="polite" id="copy-status"></p>
       </div>
     </div>
@@ -362,7 +365,7 @@ uv run bash examples/two-minute-demo/run_demo.sh --fast</code></pre>
     <p>MIT licensed. © 2026 Dexter Brylle.</p>
     <p class="foot-links">
       <a href="https://github.com/dexterbrylle/agent-swarm">GitHub</a>
-      <a href="https://agent-swarm.dexterbrylle.com/">agent-swarm.dexterbrylle.com</a>
+      <a href="https://github.com/dexterbrylle/agent-swarm#use-in-other-projects">Use in other projects</a>
     </p>
   </div>
 </footer>
@@ -371,7 +374,8 @@ uv run bash examples/two-minute-demo/run_demo.sh --fast</code></pre>
 (function () {
   var btn = document.querySelector('[data-copy]');
   var status = document.getElementById('copy-status');
-  if (!btn || !status) return;
+  var error = document.getElementById('copy-error');
+  if (!btn || !status || !error) return;
   if (!(navigator.clipboard && window.isSecureContext)) return;
   btn.hidden = false;
   var label = btn.textContent;
@@ -388,6 +392,7 @@ uv run bash examples/two-minute-demo/run_demo.sh --fast</code></pre>
         status.textContent = '';
       }, 1800);
     }).catch(function () {
+      error.hidden = false;
       status.textContent = 'Copy failed. Select the commands and copy manually.';
     });
   });
