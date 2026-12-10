@@ -390,6 +390,7 @@ def run_clean_base_g3(
     prefixes = tuple(prefix.rstrip("/") + "/" for prefix in allowed_diff_prefixes)
     if any(prefix in ("/", "./", "../") for prefix in prefixes):
         raise ValueError(f"Unsafe allowed_diff_prefixes: {allowed_diff_prefixes}")
+    exact = frozenset(prefix[:-1] for prefix in prefixes)  # "README.md" allows exactly README.md
     problems, held_out, digest = _load_bundle(bundle)
     if expected_manifest_sha256 is not None and digest != expected_manifest_sha256:
         return {**refused(PIN_MISMATCH, manifest_ok=False), "manifest_sha256": digest}
@@ -417,7 +418,7 @@ def run_clean_base_g3(
             if before == after:
                 continue
             if (
-                not name.startswith(prefixes)
+                not (name.startswith(prefixes) or name in exact)
                 # casefold: the default macOS filesystem ignores case, and so does the import of these
                 or PurePosixPath(name).name.casefold() in RUNNER_FILES
                 or name.casefold().endswith(".pth")

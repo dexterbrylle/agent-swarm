@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from asw import cli, herdr, spawn
+from asw import cli, herdr, spawn, verify
 from asw.schema import EventType
 from asw.spawn import mission_state
 from asw.store import LedgerStore
@@ -342,3 +342,76 @@ def test_d12_readme_matches_amend_and_mission_id_behaviour(plain_mission, capsys
                  ["collect", "r"], ["spawn", "r", "s"], ["verify"], ["start", "o"],
                  ["decide", "--role", "r", "--what", "w", "--why", "y", "--evidence", "e", "--result", "r"]):
         assert parser.parse_args([*argv, "--squad-dir", "s", "--mission-id", "m1"]).mission_id == "m1"
+
+
+# --- G3: exact file paths in allowed prefixes -------------------------------
+
+PYTEST = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+HELD_OUT_README = (
+    "from pathlib import Path\n\n"
+    "def test_readme():\n"
+    "    assert Path('README.md').read_text() == 'new\\n'\n"
+    "    assert not Path('README.md.bak').exists()\n"
+)
+
+
+def write_files(root: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return root
+
+
+@pytest.fixture
+def g3_repos(tmp_path):
+    files = {
+        "src/calc.py": "VALUE = 1\n",
+        "README.md": "old\n",
+        "tests/test_readme.py": HELD_OUT_README,
+        "conftest.py": "# runner config\n",
+        "pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+    }
+    base = write_files(tmp_path / "base", files)
+    head = write_files(tmp_path / "head", {**files, "README.md": "new\n"})
+    bundle = tmp_path / "bundle"
+    verify.lock_held_out_bundle([Path("tests/test_readme.py"), Path("conftest.py"), Path("pyproject.toml")],
+                                bundle, repo_root=base)
+    yield base, head, bundle
+    for directory, _, names in os.walk(tmp_path):  # the locked bundle is read-only
+        os.chmod(directory, 0o755)
+        for name in names:
+            if not (Path(directory) / name).is_symlink():
+                (Path(directory) / name).chmod(0o644)
+
+
+@pytest.mark.parametrize("allowed", [("src/", "README.md"), ("src", "README.md/")])
+def test_g3_exact_file_prefix_applies_the_named_file(g3_repos, allowed):
+    outcome = verify.run_clean_base_g3(*g3_repos, PYTEST, allowed_diff_prefixes=allowed)
+    assert outcome["tamper_detected"] == [], outcome
+    assert outcome["passed"] and outcome["exit_code"] == 0, outcome
+
+
+def test_g3_exact_file_prefix_from_the_cli_normalizer_applies_the_named_file(g3_repos):
+    allowed = cli._allowed_prefixes(["src", "README.md"], None)
+    outcome = verify.run_clean_base_g3(*g3_repos, PYTEST, allowed_diff_prefixes=allowed)
+    assert outcome["passed"] and outcome["tamper_detected"] == [], outcome
+
+
+def test_g3_exact_file_prefix_does_not_allow_names_that_only_share_its_prefix(g3_repos):
+    base, head, bundle = g3_repos
+    write_files(head, {"README.md.bak": "stale\n", "README.mdx": "other\n", "README.md.d/x.txt": "x\n"})
+    outcome = verify.run_clean_base_g3(base, head, bundle, PYTEST, allowed_diff_prefixes=("src/", "README.md"))
+    assert outcome["tamper_detected"] == ["README.md.bak", "README.md.d/x.txt", "README.mdx"], outcome
+    assert outcome["passed"] is False
+    assert outcome["exit_code"] == 0  # README.md was applied; README.md.bak was not copied
+
+
+@pytest.mark.parametrize("runner", ["conftest.py", "pyproject.toml"])
+def test_g3_exact_file_prefix_never_allows_a_runner_file(g3_repos, runner):
+    base, head, bundle = g3_repos
+    write_files(head, {runner: (head / runner).read_text() + "# tampered\n"})
+    outcome = verify.run_clean_base_g3(base, head, bundle, PYTEST,
+                                       allowed_diff_prefixes=("src/", "README.md", runner))
+    assert outcome["tamper_detected"] == [runner], outcome
+    assert outcome["passed"] is False

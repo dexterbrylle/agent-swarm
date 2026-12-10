@@ -591,7 +591,11 @@ def cmd_decide(args: argparse.Namespace) -> int:
 
 
 def _allowed_prefixes(given: list[str], config_path: str | None) -> tuple[str, ...]:
-    """``--allowed-prefix`` flags, else ``[verify].allowed_diff_prefixes``, else ``src/``."""
+    """``--allowed-prefix`` flags, else ``[verify].allowed_diff_prefixes``, else ``src/``.
+
+    Each entry is a directory prefix or an exact file path: G3 takes ``src/`` and everything under it,
+    and ``README.md`` (stored as ``README.md/``) as exactly that file.
+    """
     prefixes = given
     if not prefixes:
         try:
@@ -1720,7 +1724,8 @@ def _build_parser() -> argparse.ArgumentParser:
     start.add_argument("--test", metavar="CMD", help="the held-out test command G3 runs")
     start.add_argument("--test-timeout", type=float, default=120.0, metavar="S")
     start.add_argument("--allowed-prefix", action="append", default=[],
-                       help="source prefix G3 takes from the head (repeatable; default: [verify] or src/)")
+                       help="directory prefix or exact file path G3 takes from the head "
+                            "(repeatable; default: [verify] or src/)")
 
     spawn = add("spawn", cmd_spawn, "launch a worker")
     spawn.add_argument("role", metavar="ROLE")
@@ -1776,7 +1781,8 @@ def _build_parser() -> argparse.ArgumentParser:
     finish.add_argument("--g3-cmd-json")
     finish.add_argument("--g3-timeout", type=float)
     finish.add_argument("--allowed-prefix", action="append", default=[],
-                        help="source prefix G3 takes from the head (repeatable; default: as recorded)")
+                        help="directory prefix or exact file path G3 takes from the head "
+                             "(repeatable; default: as recorded)")
     finish.add_argument("--config")
     finish.add_argument("--check-herdr", action="store_true", help="also require no live herdr-core terminal")
 
