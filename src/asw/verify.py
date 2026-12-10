@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from asw.schema import ClaimVerdict, EventType, EvidenceMode, EvidenceRecord, LedgerEvent, MissionState
 from asw.spawn import check_g1_liveness, is_group_alive
@@ -356,6 +356,36 @@ def _clear_for(tree: Path, relative: str) -> Path:
     return target
 
 
+def _allowed_paths(
+    prefixes: tuple[str, ...], *trees: dict[str, tuple[str, str]]
+) -> Callable[[str], bool]:
+    """Classify each allowed entry from the trees and return whether a changed path is admitted.
+
+    A regular file in either tree that is a directory in neither admits exactly that path. Any
+    other entry is a directory and admits only paths under it, never the bare path. An entry that
+    is a file in one tree and a directory in the other admits nothing, not even through another
+    entry, so turning a file into a directory or back is always tampering.
+    """
+    files, directories, blocked = set(), [], []
+    for entry in {prefix.rstrip("/") for prefix in prefixes}:
+        under = entry + "/"
+        is_file = any(tree.get(entry, ("",))[0] == "file" for tree in trees)
+        is_directory = any(name.startswith(under) for tree in trees for name in tree)
+        if is_file and is_directory:
+            blocked.append(entry)
+        elif is_file:
+            files.add(entry)
+        else:
+            directories.append(under)
+
+    def admitted(name: str) -> bool:
+        if any(name == entry or name.startswith(entry + "/") for entry in blocked):
+            return False
+        return name in files or name.startswith(tuple(directories))
+
+    return admitted
+
+
 def run_clean_base_g3(
     base_repo: Path,
     head_repo: Path,
@@ -390,7 +420,6 @@ def run_clean_base_g3(
     prefixes = tuple(prefix.rstrip("/") + "/" for prefix in allowed_diff_prefixes)
     if any(prefix in ("/", "./", "../") for prefix in prefixes):
         raise ValueError(f"Unsafe allowed_diff_prefixes: {allowed_diff_prefixes}")
-    exact = frozenset(prefix[:-1] for prefix in prefixes)  # "README.md" allows exactly README.md
     problems, held_out, digest = _load_bundle(bundle)
     if expected_manifest_sha256 is not None and digest != expected_manifest_sha256:
         return {**refused(PIN_MISMATCH, manifest_ok=False), "manifest_sha256": digest}
@@ -412,13 +441,14 @@ def run_clean_base_g3(
                 shutil.copyfile(base / name, target)
                 target.chmod(0o755 if fingerprint.startswith("x") else 0o644)
 
+        admitted = _allowed_paths(prefixes, base_files, head_files)
         tampered, apply, delete = [], [], []
         for name in sorted(set(base_files) | set(head_files)):
             before, after = base_files.get(name), head_files.get(name)
             if before == after:
                 continue
             if (
-                not (name.startswith(prefixes) or name in exact)
+                not admitted(name)
                 # casefold: the default macOS filesystem ignores case, and so does the import of these
                 or PurePosixPath(name).name.casefold() in RUNNER_FILES
                 or name.casefold().endswith(".pth")

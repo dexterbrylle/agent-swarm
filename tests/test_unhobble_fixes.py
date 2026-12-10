@@ -407,6 +407,38 @@ def test_g3_exact_file_prefix_does_not_allow_names_that_only_share_its_prefix(g3
     assert outcome["exit_code"] == 0  # README.md was applied; README.md.bak was not copied
 
 
+@pytest.mark.parametrize("allowed", [("src/", "README.md"), ("src", "README.md/")])
+def test_g3_exact_file_prefix_s1_a_file_replacing_the_directory_is_tampering(g3_repos, allowed):
+    base, head, bundle = g3_repos
+    shutil.rmtree(head / "src")
+    write_files(head, {"src": "VALUE = 2\n"})
+    outcome = verify.run_clean_base_g3(base, head, bundle, PYTEST, allowed_diff_prefixes=allowed)
+    assert outcome["tamper_detected"] == ["src", "src/calc.py"], outcome
+    assert outcome["passed"] is False
+
+
+@pytest.mark.parametrize("allowed", [("src/", "README.md"), ("src", "README.md/")])
+def test_g3_exact_file_prefix_s1_a_directory_replacing_the_file_is_tampering(g3_repos, allowed):
+    base, head, bundle = g3_repos
+    shutil.rmtree(base / "src")
+    write_files(base, {"src": "VALUE = 1\n"})
+    outcome = verify.run_clean_base_g3(base, head, bundle, PYTEST, allowed_diff_prefixes=allowed)
+    assert outcome["tamper_detected"] == ["src", "src/calc.py"], outcome
+    assert outcome["passed"] is False
+
+
+@pytest.mark.parametrize("allowed", [
+    ("src/", "README.md"), ("src", "README.md/"), ("src/", "README.md", "README.md/evil.py"),
+])
+def test_g3_exact_file_prefix_s2_a_directory_replacing_the_file_is_tampering(g3_repos, allowed):
+    base, head, bundle = g3_repos
+    (head / "README.md").unlink()
+    write_files(head, {"README.md/evil.py": "EVIL = True\n"})
+    outcome = verify.run_clean_base_g3(base, head, bundle, PYTEST, allowed_diff_prefixes=allowed)
+    assert outcome["tamper_detected"] == ["README.md", "README.md/evil.py"], outcome
+    assert outcome["passed"] is False
+
+
 @pytest.mark.parametrize("runner", ["conftest.py", "pyproject.toml"])
 def test_g3_exact_file_prefix_never_allows_a_runner_file(g3_repos, runner):
     base, head, bundle = g3_repos
