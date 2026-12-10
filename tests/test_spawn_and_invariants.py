@@ -449,9 +449,9 @@ def test_headless_commands(tmp_path, provider, model, guard_flag):
     add_dir = ["--add-dir", str(brief.parent)]
     instruction = f"Read and execute {brief}"
     expected = {
-        "anthropic": ["claude", "-p", "--output-format", "json", "--json-schema", SCHEMA_JSON,
+        "anthropic": ["claude", "-p", "--output-format", "stream-json", "--verbose", "--json-schema", SCHEMA_JSON,
                       *guard.cli_flags, *add_dir, "--model", model, instruction],
-        "google": ["agy", "--output-format", "json", "--json-schema", str(schema),
+        "google": ["agy", "--output-format", "stream-json", "--json-schema", str(schema),
                    *guard.cli_flags, *add_dir, "--model", model, "-p", instruction],
         "openai": ["codex", "exec", "--json", "--skip-git-repo-check", *guard.cli_flags, "--model", model,
                    "--output-schema", str(schema), "-o", str(last), "-"],

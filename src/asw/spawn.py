@@ -24,7 +24,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from asw import herdr
-from asw.policy import HarnessGuardArtifact, WorkerPolicy, build_isolated_env, compile_harness_guard
+from asw.policy import (
+    HarnessGuardArtifact,
+    WorkerPolicy,
+    build_isolated_env,
+    compile_harness_guard,
+    streams_output,
+)
 from asw.schema import (
     BudgetConfig,
     EnforcementGrade,
@@ -73,6 +79,7 @@ class SpawnRecord:
     prompt_path: Path
     terminal_id: str | None = None
     dispatch_mode: str = "headless"  # in herdr-core mode pid and pgid are 0 when unknown
+    streams_output: bool = True  # False: the harness is silent until it ends, so no stall check
 
 
 @dataclass
@@ -391,11 +398,12 @@ def build_headless_command(
     instruction = f"Read and execute {prompt_path}"
     inline_schema = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
     add_dir = ["--add-dir", str(briefs_dir)] if briefs_dir is not None else []
+    # claude and agy stream NDJSON while they work, so a long healthy run is never silent.
     if harness == "claude":
-        return ["claude", "-p", "--output-format", "json", "--json-schema", inline_schema,
+        return ["claude", "-p", "--output-format", "stream-json", "--verbose", "--json-schema", inline_schema,
                 *effort, *guard.cli_flags, *add_dir, *model_flag, instruction]
     if harness == "agy":
-        return ["agy", "--output-format", "json",
+        return ["agy", "--output-format", "stream-json",
                 "--json-schema", str(schema_path) if schema_path else inline_schema,
                 *effort, *guard.cli_flags, *([] if prompt_text is not None else add_dir), *model_flag,
                 "-p", prompt_text if prompt_text is not None else instruction]
@@ -480,11 +488,16 @@ def _tokens(*values: Any) -> int:
 
 
 def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
-    """``claude`` and ``agy`` envelopes, single or stream-json: the last result and the last usage win."""
+    """``claude`` and ``agy`` envelopes, single or stream-json: the last result and the last usage win.
+
+    agy's stream-json wraps its final envelope as ``{"event": "result", "result": {...}}``.
+    """
     result, tokens, cost = None, 0, 0.0
     for envelope in envelopes:
         if _result_dict(envelope) is not None:  # a bare WorkerResult: its own numbers are not the host's
             continue
+        if envelope.get("event") == "result" and isinstance(envelope.get("result"), dict):
+            envelope = envelope["result"]
         found = next(
             (r for key in ("structured_output", "result", "response") if (r := _result_dict(envelope.get(key)))),
             None,
@@ -677,11 +690,13 @@ def spawn_worker(
     inject_crash_before_exec: bool = False,
     dispatch_mode: str = "headless",
     herdr_runner: herdr.Runner | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> SpawnRecord:
     """Commit the intent to spawn, launch in a new process group, then record the pid.
 
     Per-spawn files live under ``<squad_dir>/<mission_id>/``. With ``command_override``
     the compiled guard is not on the command line, so the grade is recorded ADVISORY.
+    ``limits`` (the brief's deadline and budget numbers) is recorded with the spawn.
     """
     role = validate_role(policy.role)
     validate_mission_id(mission_id)
@@ -713,6 +728,7 @@ def spawn_worker(
     # The brief goes to the process on stdin only where the CLI reads it there.
     stdin_prompt = command_override is None and policy.harness in STDIN_PROMPT_HARNESSES
     grade = EnforcementGrade.ADVISORY if command_override else guard.enforcement_grade
+    streams = streams_output(policy.harness)
 
     with store.transaction() as tx:
         _check_spawnable(tx, mission_id, role)
@@ -730,6 +746,8 @@ def spawn_worker(
                 "prompt_path": str(prompt_path),
                 "command_override": command_override is not None,
                 "dispatch_mode": dispatch_mode,
+                "streams_output": streams,
+                **({"limits": limits} if limits is not None else {}),
             },
             role,
         )
@@ -756,6 +774,7 @@ def spawn_worker(
             prompt_path=prompt_path,
             terminal_id=terminal_id,
             dispatch_mode=dispatch_mode,
+            streams_output=streams,
         )
 
     try:
@@ -815,6 +834,7 @@ def spawn_worker(
         command=tuple(command),
         log_path=log_path,
         prompt_path=prompt_path,
+        streams_output=streams,
     )
 
 
@@ -935,6 +955,8 @@ def _wait_terminal_worker(
     no start time to tell the worker from a process that reused its number. G1 and
     ``reap_worker`` check recorded identities and catch survivors.
     """
+    if not record.streams_output:  # silent until the end by design: only the wall timeout applies
+        no_output_stall_s = math.inf
     start = time.monotonic()
     exit_code, timed_out, stalled = None, False, False
     last_text: str | None = None
@@ -999,15 +1021,18 @@ def wait_worker(
     proc: subprocess.Popen[Any] | None = None,
     *,
     wall_timeout_s: float = 1800.0,
-    no_output_stall_s: float = 300.0,
+    no_output_stall_s: float = 600.0,
     poll_interval_s: float = 0.05,
     herdr_runner: herdr.Runner | None = None,
 ) -> WaitOutcome:
     """Block until the worker exits, stalls, or runs out of time; leave no group members.
 
     ``exit_code`` is None when this process did not launch the worker. A herdr-core
-    worker is judged on its screen text instead of its log file.
+    worker is judged on its screen text instead of its log file. A worker whose harness does
+    not stream (``record.streams_output`` False) gets no silence check, only the wall timeout.
     """
+    if not record.streams_output:
+        no_output_stall_s = math.inf
     if record.dispatch_mode == "herdr-core" and record.terminal_id:
         return _wait_terminal_worker(
             record, wall_timeout_s=wall_timeout_s, no_output_stall_s=no_output_stall_s,

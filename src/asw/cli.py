@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -42,6 +42,7 @@ from asw.spawn import (
     BudgetExceededError,
     PremiseStopError,
     SpawnRecord,
+    _spend,
     check_g1_liveness,
     collect_worker_result,
     host_usage,
@@ -946,6 +947,35 @@ def check_cross_vendor_spawn(
                              f"{', '.join(sorted(reviewer_families))}")
 
 
+def _launch_limits(store: LedgerStore, mission_id: str, wall_timeout: int | None, pace: str) -> dict[str, Any]:
+    """The deadline and remaining mission budget a worker is told at launch (and the ledger records).
+
+    ``wall_timeout`` may only tighten the mission's ``wall_timeout_s``. Spend is counted as
+    ``check_budgets_before_spawn`` counts it.
+    """
+    with store.transaction() as tx:
+        events = tx.events(mission_id)
+    state = mission_state(events)
+    budget = state.budget
+    wall = budget.wall_timeout_s
+    if wall_timeout is not None:
+        if wall_timeout <= 0:
+            raise ValueError(f"--wall-timeout must be positive, got {wall_timeout}")
+        if wall_timeout > wall:
+            raise ValueError(f"--wall-timeout may only tighten the mission's wall_timeout_s ({wall}), "
+                             f"got {wall_timeout}")
+        wall = wall_timeout
+    spent_usd, spent_tokens = _spend(events)
+    deadline = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=wall)
+    return {
+        "deadline": deadline.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "wall_timeout_s": int(wall),
+        "remaining_usd": round(max(0.0, budget.max_usd - spent_usd), 2),
+        "remaining_tokens": int(max(0, budget.max_tokens - spent_tokens)),
+        "pace": pace,
+    }
+
+
 def cmd_spawn(args: argparse.Namespace) -> int:
     validate_role(args.role)
     config = _config(args.config)
@@ -983,15 +1013,17 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     )
     result_path = (_mission_dir(store, args.mission_id) / "results" / f"{args.role}.json").resolve()
     result_path.parent.mkdir(parents=True, exist_ok=True)
+    limits = _launch_limits(store, args.mission_id, args.wall_timeout, args.pace)
     prompt = build_worker_prompt(
         prefix, policy,
         f"{slice_text}\n\nPrint your result JSON as your final output. Do not write result files: "
         f"the host records it as {result_path.name}.",
+        limits,
     )
     record = spawn_worker(
         store, args.mission_id, policy, prompt, work_dir,
         slot_index=args.slot_index if args.slot_index is not None else state.spawns_used,
-        command_override=command, dispatch_mode=dispatch,
+        command_override=command, dispatch_mode=dispatch, limits=limits,
     )
     _emit({"ok": True, "spawn": record, "result_path": result_path})
     return EXIT_OK
@@ -1034,12 +1066,15 @@ def cmd_wait(args: argparse.Namespace) -> int:
         pid=details.get("pid") or 0, pgid=details.get("pgid") or 0, command=(),
         log_path=Path(details["log_path"]), prompt_path=Path(details.get("prompt_path", "")),
         terminal_id=details.get("terminal_id"), dispatch_mode=details.get("dispatch_mode", "headless"),
+        streams_output=details.get("streams_output", True),
     )
     spawned = datetime.fromisoformat(worker["spawned_at"].replace("Z", "+00:00"))
     age = (datetime.fromisoformat(utc_now().replace("Z", "+00:00")) - spawned).total_seconds()
+    # The deadline the worker was told at launch; older spawns recorded none.
+    wall_budget = (details.get("limits") or {}).get("wall_timeout_s", state.budget.wall_timeout_s)
     outcome = wait_worker(
         record,
-        wall_timeout_s=max(0.0, limit(args.wall_timeout, state.budget.wall_timeout_s) - age),
+        wall_timeout_s=max(0.0, limit(args.wall_timeout, wall_budget) - age),
         no_output_stall_s=limit(args.stall, state.budget.no_output_stall_s),
         poll_interval_s=args.poll_interval,
     )
@@ -1080,6 +1115,7 @@ def _spawn_record(mission_id: str, role: str, worker: dict[str, Any]) -> SpawnRe
         pid=details.get("pid") or 0, pgid=details.get("pgid") or 0, command=(),
         log_path=Path(details.get("log_path", "")), prompt_path=Path(details.get("prompt_path", "")),
         terminal_id=details.get("terminal_id"), dispatch_mode=details.get("dispatch_mode", "headless"),
+        streams_output=details.get("streams_output", True),
     )
 
 
@@ -1332,6 +1368,10 @@ def _build_parser() -> argparse.ArgumentParser:
     spawn.add_argument("--dispatch", choices=("headless", "herdr-core"))
     spawn.add_argument("--work-dir", default=".")
     spawn.add_argument("--slot-index", type=int)
+    spawn.add_argument("--pace", choices=("normal", "fast"), default="normal",
+                       help="the pace line of the brief's Limits block")
+    spawn.add_argument("--wall-timeout", type=int, metavar="S",
+                       help="tighten this worker's wall timeout below the mission's wall_timeout_s")
 
     wait = add("wait", cmd_wait)
     wait.add_argument("--role", required=True)

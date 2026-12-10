@@ -116,7 +116,7 @@ class BudgetConfig:
     max_usd: float = 25.0
     max_tokens: int = 2_000_000
     wall_timeout_s: int = 1800
-    no_output_stall_s: int = 300
+    no_output_stall_s: int = 600
 
 
 @dataclass

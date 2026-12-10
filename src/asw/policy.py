@@ -29,6 +29,19 @@ _NATIVE_HARNESSES = {
     "deepseek": "pi",
 }
 SUPPORTED_HARNESSES = frozenset({"claude", "codex", "agy", "pi"})
+# Whether a harness's headless mode writes to its log while it works. Only for those that do
+# can silence mean a stall; a harness that prints once at the end is held to the wall timeout.
+HARNESS_STREAMS_OUTPUT: dict[str, bool] = {
+    "claude": True,  # --output-format stream-json
+    "codex": True,  # exec --json
+    "agy": True,  # --output-format stream-json
+    "pi": True,  # --mode json
+}
+
+
+def streams_output(harness: str) -> bool:
+    """True when ``harness`` streams while it works; read at call time, unknown harnesses stream."""
+    return HARNESS_STREAMS_OUTPUT.get(harness, True)
 
 
 def _grade_for(harness: str, read_only: bool) -> EnforcementGrade:
@@ -461,14 +474,41 @@ def build_shared_prefix(
     )
 
 
-def build_worker_prompt(shared_prefix: str, policy: WorkerPolicy, slice_instructions: str) -> str:
+PACE_LINES = {
+    "normal": "use the time you need, and print your result before the deadline.",
+    "fast": "the lead wants this slice finished quickly; keep the scope tight and print your result early.",
+}
+
+
+def limits_block(limits: dict[str, Any]) -> str:
+    """The brief's ``## Limits`` section, from the ``limits`` dict recorded at spawn."""
+    pace = limits.get("pace", "normal")
+    if pace not in PACE_LINES:
+        raise ValueError(f"Unknown pace: {pace!r}")
     return (
+        "## Limits\n"
+        f"- Deadline: {limits['deadline']} ({int(limits['wall_timeout_s']):,} s from launch). "
+        "asw stops you after this.\n"
+        f"- Mission budget remaining at launch: ${float(limits['remaining_usd']):,.2f} "
+        f"and {int(limits['remaining_tokens']):,} tokens.\n"
+        f"- Pace: {PACE_LINES[pace]}\n"
+    )
+
+
+def build_worker_prompt(
+    shared_prefix: str,
+    policy: WorkerPolicy,
+    slice_instructions: str,
+    limits: dict[str, Any] | None = None,
+) -> str:
+    prompt = (
         f"{shared_prefix}\n## Worker\n"
         f"Role: {policy.role}\n"
         f"Domain: {policy.domain}\n"
         f"Allowed tools: {', '.join(policy.allowed_tools)}\n"
         f"\n## Assigned slice\n{slice_instructions}\n"
     )
+    return prompt if limits is None else f"{prompt}\n{limits_block(limits)}"
 
 
 def enforce_inline_caps(
