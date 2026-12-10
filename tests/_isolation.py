@@ -1,4 +1,5 @@
-"""Suite-wide isolation: nothing under the pytest temp root may reach a repository or .squad above it."""
+"""Suite isolation without a runner file: nothing under the pytest temp root may reach a repository
+or .squad above it. A test module opts in with ``from _isolation import git_ceiling  # noqa: F401``."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ import os
 import pytest
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="module", autouse=True)
 def git_ceiling(tmp_path_factory):
     """The temp root may sit inside a checkout (even inside its live .squad). git and asw stop below it."""
     root = str(tmp_path_factory.getbasetemp().resolve())

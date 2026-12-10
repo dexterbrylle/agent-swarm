@@ -7,6 +7,8 @@ from xml.etree import ElementTree
 
 import pytest
 
+from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
+
 import asw.guard as guard
 from asw.guard import (
     GUARD_ENFORCEMENT_NOTE,

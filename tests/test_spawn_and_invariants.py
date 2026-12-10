@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
+
 from asw import cli, herdr, spawn
 from asw.policy import build_worker_policy, compile_harness_guard, load_config
 from asw.schema import WORKER_RESULT_JSON_SCHEMA, BudgetConfig, EventType, MissionState

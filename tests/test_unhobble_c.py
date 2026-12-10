@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
+
 from asw.cli import RESULT_CONTRACT
 
 ROOT = Path(__file__).resolve().parents[1]

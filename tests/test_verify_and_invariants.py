@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
+
 from asw import cli, verify
 from asw.schema import ClaimRecord, ClaimVerdict, EventType, EvidenceMode, EvidenceRecord, MissionState
 from asw.spawn import mission_state

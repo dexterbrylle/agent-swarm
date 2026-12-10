@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
+
 REPO = Path(__file__).resolve().parents[1]
 DEMO = REPO / "examples" / "two-minute-demo"
 SCRIPT = DEMO / "run_demo.sh"
