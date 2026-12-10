@@ -63,10 +63,10 @@ def config_path(tmp_path):
 
 
 @pytest.fixture
-def squad(tmp_path, capsys):
+def squad(tmp_path, config_path, capsys):
     squad_dir = tmp_path / "squad"
-    assert cli.main(["init", "--mission-id", MISSION, "--squad-dir", str(squad_dir),
-                     "--objective", "Fix the race", "--done", "tests pass"]) == 0
+    assert cli.main(["start", "Fix the race", "--mission-id", MISSION, "--squad-dir", str(squad_dir),
+                     "--done", "tests pass", "--base", str(tmp_path), "--config", str(config_path)]) == 0
     capsys.readouterr()
     return squad_dir
 
@@ -81,23 +81,26 @@ def run(capsys, *argv):
 
 
 def spawn_cli(capsys, squad_dir, config_path, script, *extra, role="scout"):
-    return run(capsys, "spawn", "--mission-id", MISSION, "--squad-dir", squad_dir, "--role", role,
-               "--slice", f"slice for {role}", "--provider", "anthropic", "--config", config_path,
+    return run(capsys, "spawn", "--mission-id", MISSION, "--squad-dir", squad_dir, role, f"slice for {role}",
+               "--provider", "anthropic", "--config", config_path,
                "--work-dir", squad_dir.parent, "--command-json", json.dumps([sys.executable, "-c", script]),
                *extra)
 
 
-def wait_cli(capsys, squad_dir, *extra, role="scout"):
-    return run(capsys, "wait", "--mission-id", MISSION, "--squad-dir", squad_dir, "--role", role,
+def collect_cli(capsys, squad_dir, *extra, role="scout"):
+    """Wait for the worker, then record its result or failure (``asw collect``)."""
+    return run(capsys, "collect", "--mission-id", MISSION, "--squad-dir", squad_dir, role,
                "--poll-interval", "0.05", *extra)
 
 
-def complete_cli(capsys, squad_dir, role="scout"):
-    return run(capsys, "complete", "--mission-id", MISSION, "--squad-dir", squad_dir, "--role", role)
+def exit_of(squad_dir, role="scout"):
+    """Wait for the worker process itself without recording anything."""
+    return spawn._CHILDREN[details(squad_dir, role)["pid"]].wait(timeout=30)
 
 
-def plan_cli(capsys, squad_dir, config_path, *extra):
-    return run(capsys, "plan", "--mission-id", MISSION, "--squad-dir", squad_dir, "--config", config_path, *extra)
+def amend_cli(capsys, squad_dir, config_path, *extra):
+    return run(capsys, "start", "--amend", "--mission-id", MISSION, "--squad-dir", squad_dir,
+               "--config", config_path, *extra)
 
 
 def bundled_worker(provider="anthropic", model="sonnet"):
@@ -209,7 +212,7 @@ class TestU1:
         code, out = spawn_cli(capsys, squad, config_path, "pass")
         assert code == 0 and out["spawn"]["streams_output"] is True
         assert details(squad)["streams_output"] is True
-        assert wait_cli(capsys, squad)[0] == 0
+        assert exit_of(squad) == 0
         monkeypatch.setitem(policy.HARNESS_STREAMS_OUTPUT, "claude", False)
         code, out = spawn_cli(capsys, squad, config_path, "pass", role="other")
         assert code == 0 and out["spawn"]["streams_output"] is False
@@ -218,17 +221,16 @@ class TestU1:
     def test_silent_non_streaming_worker_is_not_stalled_and_succeeds(self, squad, config_path, capsys, monkeypatch):
         monkeypatch.setitem(policy.HARNESS_STREAMS_OUTPUT, "claude", False)
         assert spawn_cli(capsys, squad, config_path, print_after(2, json.dumps(RESULT)))[0] == 0
-        code, out = wait_cli(capsys, squad, "--stall", "1")
+        code, out = collect_cli(capsys, squad, "--stall", "1")
         assert code == 0, out
-        assert not out["outcome"]["stalled"] and not out["outcome"]["timed_out"]
-        assert out["outcome"]["elapsed_s"] >= 1.5
-        code, out = complete_cli(capsys, squad)
-        assert code == 0 and out["ok"]
+        assert not out["wait"]["stalled"] and not out["wait"]["timed_out"]
+        assert out["wait"]["elapsed_s"] >= 1.5
+        assert out["ok"] and out["outcome"] == "complete" and out["state"] == "COMPLETED"
 
     def test_silent_streaming_worker_still_stalls(self, squad, config_path, capsys):
         assert spawn_cli(capsys, squad, config_path, print_after(5, json.dumps(RESULT)))[0] == 0
-        code, out = wait_cli(capsys, squad, "--stall", "1")
-        assert code == 1 and out["outcome"]["stalled"] and out["state"] == "FAILED"
+        code, out = collect_cli(capsys, squad, "--stall", "1")
+        assert code == 1 and out["wait"]["stalled"] and out["state"] == "FAILED"
 
     @pytest.mark.parametrize("streams", [True, False])
     def test_hanging_streaming_worker_hits_the_wall_not_the_stall(
@@ -236,8 +238,8 @@ class TestU1:
     ):
         monkeypatch.setitem(policy.HARNESS_STREAMS_OUTPUT, "claude", streams)
         assert spawn_cli(capsys, squad, config_path, TICKING)[0] == 0
-        code, out = wait_cli(capsys, squad, "--stall", "1", "--wall-timeout", "2")
-        assert code == 1 and out["outcome"]["timed_out"] and not out["outcome"]["stalled"]
+        code, out = collect_cli(capsys, squad, "--stall", "1", "--wall-timeout", "2")
+        assert code == 1 and out["wait"]["timed_out"] and not out["wait"]["stalled"]
 
     @pytest.mark.parametrize("streams", [True, False])
     def test_terminal_wait_skips_the_silence_check_when_not_streaming(self, tmp_path, monkeypatch, streams):
@@ -269,7 +271,7 @@ class TestU1:
 
     def test_agy_ndjson_through_complete(self, squad, config_path, capsys):
         assert spawn_cli(capsys, squad, config_path, print_after(0, agy_stream(RESULT)))[0] == 0
-        assert wait_cli(capsys, squad)[0] == 0
+        assert exit_of(squad) == 0
         log = Path(details(squad)["log_path"])
         assert spawn.extract_host_result_and_usage("agy", log.read_text())[1:] == (19761, 0.0)
 
@@ -318,13 +320,12 @@ class TestU2:
         assert policy.build_worker_prompt("PREFIX\n", worker, "the slice") == fast.split("\n## Limits\n")[0]
 
     def test_spawn_brief_ends_with_limits_matching_the_ledger(self, squad, config_path, capsys):
-        assert plan_cli(capsys, squad, config_path, "--max-usd", "10", "--max-tokens", "100000")[0] == 0
+        assert amend_cli(capsys, squad, config_path, "--max-usd", "10", "--max-tokens", "100000")[0] == 0
         # Spend from an earlier worker: 1.25 USD and 2,000 tokens, as the host observed them.
         envelope = json.dumps({"type": "result", "structured_output": RESULT, "total_cost_usd": 1.25,
                                "usage": {"input_tokens": 1500, "output_tokens": 500}})
         assert spawn_cli(capsys, squad, config_path, print_after(0, envelope))[0] == 0
-        assert wait_cli(capsys, squad)[0] == 0
-        assert complete_cli(capsys, squad)[0] == 0
+        assert collect_cli(capsys, squad)[0] == 0
 
         before = datetime.now(timezone.utc).replace(microsecond=0)
         code, _ = spawn_cli(capsys, squad, config_path, "pass", "--pace", "fast", role="second")
@@ -344,7 +345,7 @@ class TestU2:
         assert brief_of(squad).endswith(expected_block(first))
 
     def test_remaining_budget_never_goes_negative(self, squad, config_path, capsys):
-        assert plan_cli(capsys, squad, config_path, "--max-usd", "1", "--max-tokens", "1000")[0] == 0
+        assert amend_cli(capsys, squad, config_path, "--max-usd", "1", "--max-tokens", "1000")[0] == 0
         store = LedgerStore(squad)
         with store.transaction() as tx:
             tx.append(MISSION, schema.EventType.WORKER_SPAWNING, {"spawn_token": "x"}, "old")
@@ -380,8 +381,8 @@ class TestU2:
     def test_wait_enforces_the_tightened_wall_timeout(self, squad, config_path, capsys):
         assert spawn_cli(capsys, squad, config_path, TICKING, "--wall-timeout", "1")[0] == 0
         started = time.monotonic()
-        code, out = wait_cli(capsys, squad)
-        assert code == 1 and out["outcome"]["timed_out"] and time.monotonic() - started < 10
+        code, out = collect_cli(capsys, squad)
+        assert code == 1 and out["wait"]["timed_out"] and time.monotonic() - started < 10
 
     def test_pace_choices(self, squad, config_path, capsys):
         before = len(LedgerStore(squad).events(MISSION))

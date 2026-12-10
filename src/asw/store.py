@@ -221,7 +221,7 @@ class LedgerStore:
         self.clock = clock or utc_now
         assert_local_filesystem(self.db_path, fs_detector)
         if not self.db_path.is_file():
-            raise FileNotFoundError(f"No ledger at {self.db_path}; run `asw init` first")
+            raise FileNotFoundError(f"No ledger at {self.db_path}; run `asw start` first")
 
     @classmethod
     def init(
@@ -335,7 +335,8 @@ def _resolve_checklist(
 ) -> None:
     """Mark rows matched by ``item_id`` or a verified ``claim_id`` as resolved."""
     for row in checklist:
-        linked = claim_id is not None and row.get("claim_id") == claim_id
+        # A row that names no claim is resolved by a verified claim with the row's own id.
+        linked = claim_id is not None and (row.get("claim_id") or row.get("id")) == claim_id
         if linked and row.get("role") and row["role"] != role:
             continue
         if linked or (item_id is not None and item_id in (row.get("id"), row.get("item"))):
@@ -398,6 +399,8 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 state.checklist = _planned_checklist(payload["checklist"])
             if "cross_vendor_pairs" in payload:
                 state.cross_vendor_pairs = _cross_vendor_pairs(payload["cross_vendor_pairs"])
+            if isinstance(payload.get("defaults"), dict):
+                state.defaults = payload["defaults"]
         elif kind is EventType.CHECKLIST_RESOLVED:
             _resolve_checklist(
                 state.checklist,

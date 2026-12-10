@@ -107,21 +107,21 @@ START="$(now)"
 echo "Mode: $MODE   Author: $AUTHOR_CLI ($AUTHOR)   Reviewer: $REVIEWER_CLI ($REVIEWER)   Work directory: $WORK" >&2
 setup create "$WORK" >/dev/null
 BASE="$WORK/base" HEAD="$WORK/head" HELD="$WORK/held_src" BUNDLE="$WORK/bundle"
-F=(--mission-id demo --squad-dir "$WORK/.squad")
+F=(--squad-dir "$WORK/.squad")
+# The work directory is not part of any repository around it (a --dir inside your checkout included):
+# asw records no base worktree for it, and git looks no higher.
+export GIT_CEILING_DIRECTORIES="${WORK%/*}"
 cd "$WORK"
 
-step "1/9 asw init"
-call init "${F[@]}" --objective "Fix the two bugs in pkg/rate_limiter.py" \
-  --done "The held-out tests pass on the merged tree" --playbook implement
+step "1/7 asw start: mission, cross-vendor pair $AUTHOR:$REVIEWER, checklist, locked and pinned held-out tests"
+G3_CMD="$("$PY" -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "$PY" -m pytest -q -p no:cacheprovider)"
+call start "${F[@]}" "Fix the two bugs in pkg/rate_limiter.py" --mission-id demo --playbook implement \
+  --done "The held-out tests pass on the merged tree" --base "$WORK" \
+  --pair "$AUTHOR:$REVIEWER" --check burst=c1 --check window=c2 --check reviewed --max-usd 5 \
+  --held-out held_out --held-out conftest.py --held-out pyproject.toml --held-out-root "$HELD" \
+  --bundle-dir "$BUNDLE" --test "$G3_CMD" --allowed-prefix pkg/
 
-step "2/9 asw bundle lock: copy the held-out tests out of reach of the workers"
-call bundle lock --repo-root "$HELD" --out "$BUNDLE" held_out conftest.py pyproject.toml
-
-step "3/9 asw plan: cross-vendor pair $AUTHOR:$REVIEWER, checklist, pinned bundle, budget"
-call plan "${F[@]}" --pair "$AUTHOR:$REVIEWER" --checklist burst=c1 --checklist window=c2 \
-  --checklist reviewed --held-out-bundle "$BUNDLE" --max-usd 5
-
-step "4/9 asw spawn + wait + complete: the coder ($AUTHOR)"
+step "2/7 asw spawn + collect: the coder ($AUTHOR)"
 if [ "$MODE" = fast ]; then
   CODER=(--command-json "$(json_list "$PY" "$HERE/setup_demo_repo.py" fast-worker "$HEAD")")
   REVIEW=(--command-json "$(json_list "$PY" "$HERE/setup_demo_repo.py" fast-reviewer)")
@@ -138,24 +138,22 @@ and c2 'A rejected call does not extend the window'."
 follows the docstring, or ISSUES with a summary of the defect. Do not edit files."
   WAIT=(--wall-timeout 900 --stall 300)
 fi
-call spawn "${F[@]}" --role coder --provider "$AUTHOR" --domain codebase_write --work-dir "$HEAD" \
-  --slice "$SLICE" ${CODER[@]+"${CODER[@]}"}
-call wait "${F[@]}" --role coder ${WAIT[@]+"${WAIT[@]}"}
-call complete "${F[@]}" --role coder
+call spawn "${F[@]}" coder "$SLICE" --provider "$AUTHOR" --domain codebase_write --work-dir "$HEAD" \
+  ${CODER[@]+"${CODER[@]}"}
+call collect "${F[@]}" coder ${WAIT[@]+"${WAIT[@]}"}
 
-step "5/9 asw spawn + wait + complete: the reviewer ($REVIEWER, a different vendor)"
-call spawn "${F[@]}" --role challenger --provider "$REVIEWER" --reviewing coder --domain codebase_readonly \
-  --work-dir "$HEAD" --slice "$RSLICE" ${REVIEW[@]+"${REVIEW[@]}"}
-call wait "${F[@]}" --role challenger ${WAIT[@]+"${WAIT[@]}"}
-call complete "${F[@]}" --role challenger
+step "3/7 asw spawn + collect: the reviewer ($REVIEWER, a different vendor)"
+call spawn "${F[@]}" challenger "$RSLICE" --provider "$REVIEWER" --reviewing coder --domain codebase_readonly \
+  --work-dir "$HEAD" ${REVIEW[@]+"${REVIEW[@]}"}
+call collect "${F[@]}" challenger ${WAIT[@]+"${WAIT[@]}"}
 
-step "6/9 asw checklist: the reviewer has read the diff"
-call checklist "${F[@]}" --resolve reviewed --role challenger
+step "4/7 asw resolve: the reviewer has read the diff"
+call resolve "${F[@]}" reviewed --role challenger
 
-step "7/9 asw verify: replay both claims on base and on head (they must fail on base and pass on head)"
+step "5/7 asw verify: replay both claims on base and on the coder's directory (fail on base, pass on head)"
 C1="$(setup replay-command c1 --python "$PY")" C2="$(setup replay-command c2 --python "$PY")"
 VERIFY=0
-run_asw verify "${F[@]}" --base-dir "$BASE" --head-dir "$HEAD" --claim "coder:c1:$C1" --claim "coder:c2:$C2" \
+run_asw verify "${F[@]}" --base-dir "$BASE" --claim "coder:c1:$C1" --claim "coder:c2:$C2" \
   > "$WORK/verify.json" || VERIFY=$?
 [ "$VERBOSE" = 1 ] && cat "$WORK/verify.json" >&2
 "$PY" - "$WORK/verify.json" <<'PYEOF'
@@ -164,15 +162,13 @@ for item in json.load(open(sys.argv[1])).get("results", []):
     print(f"    {item['claim_id']}: {item['replay']['verdict']} ({item['replay']['reason']})", file=sys.stderr)
 PYEOF
 
-step "8/9 asw finish: G1 liveness, G2 checklist, G3 held-out tests on the merged tree, G4 evidence"
-G3_CMD="$(json_list "$PY" -m pytest -q -p no:cacheprovider)"
-FINISH=0
-run_asw finish "${F[@]}" --base-repo "$BASE" --head-repo "$HEAD" --held-out-bundle "$BUNDLE" \
-  --g3-cmd-json "$G3_CMD" --allowed-prefix pkg/ > "$WORK/finish.json" || FINISH=$?
+step "6/7 asw finish: G1 liveness, G2 checklist, G3 held-out tests on the merged tree, G4 evidence"
+FINISH=0  # the bundle, test command and allowed prefix come from the ledger
+run_asw finish "${F[@]}" --base-repo "$BASE" --head "$HEAD" > "$WORK/finish.json" || FINISH=$?
 [ "$VERBOSE" = 1 ] && cat "$WORK/finish.json" >&2
 
-step "9/9 summary"
-run_asw status "${F[@]}" > "$WORK/status.json"
+step "7/7 summary"
+run_asw status "${F[@]}" --mission-id demo > "$WORK/status.json"
 END="$(now)"
 "$PY" - "$WORK/finish.json" "$WORK/status.json" "$START" "$END" "$MODE" "$VERIFY" "$FINISH" <<'PYEOF'
 import json, sys

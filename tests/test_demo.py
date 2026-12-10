@@ -102,7 +102,9 @@ def test_fast_worker_fixes_head_and_prints_a_result_with_both_claims(demo):
 
 
 def demo_env():
-    return {**os.environ, "ASW": f"{sys.executable} -m asw.cli", "PYTHON": sys.executable}
+    # The script changes directory, so a relative PYTHONPATH would import some other installed asw.
+    path = os.pathsep.join(p for p in (str(REPO / "src"), os.environ.get("PYTHONPATH", "")) if p)
+    return {**os.environ, "ASW": f"{sys.executable} -m asw.cli", "PYTHON": sys.executable, "PYTHONPATH": path}
 
 
 def run_script(*args, env=None, timeout=300):

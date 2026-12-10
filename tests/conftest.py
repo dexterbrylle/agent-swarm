@@ -1,0 +1,20 @@
+"""Suite-wide isolation: nothing under the pytest temp root may reach a repository or .squad above it."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+
+@pytest.fixture(scope="session", autouse=True)
+def git_ceiling(tmp_path_factory):
+    """The temp root may sit inside a checkout (even inside its live .squad). git and asw stop below it."""
+    root = str(tmp_path_factory.getbasetemp().resolve())
+    previous = os.environ.get("GIT_CEILING_DIRECTORIES")
+    os.environ["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(p for p in (root, previous) if p)
+    yield
+    if previous is None:
+        os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+    else:
+        os.environ["GIT_CEILING_DIRECTORIES"] = previous

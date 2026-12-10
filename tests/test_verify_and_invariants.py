@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -393,7 +394,7 @@ def test_all_gates_g3_states():
 def mission(tmp_path, capsys):
     squad = tmp_path / "squad"
     flags = ["--mission-id", "m1", "--squad-dir", str(squad)]
-    assert cli.main(["init", *flags, "--objective", "o", "--done", "d"]) == 0
+    assert cli.main(["start", "o", *flags, "--done", "d", "--base", str(tmp_path)]) == 0
     capsys.readouterr()
     return LedgerStore(squad), flags
 
@@ -406,7 +407,7 @@ def run_json(capsys, *argv):
 def complete(capsys, tmp_path, flags, *claims, role="coder", summary="done"):
     path = tmp_path / f"{role}.json"
     path.write_text(json.dumps({"role": role, "status": "PASS", "summary": summary, "claims": list(claims)}))
-    code, out = run_json(capsys, "complete", *flags, "--role", role, "--result-file", str(path))
+    code, out = run_json(capsys, "collect", *flags, role, "--result-file", str(path))
     assert code == 0, out
     return out
 
@@ -415,10 +416,9 @@ def claim(verdict="VERIFIED", evidence=None):
     return {"claim_id": "c1", "summary": "add is fixed", "verdict": verdict, "evidence": evidence}
 
 
-def verify_args(flags, contrast, command):
+def verify_args(flags, contrast, command, role="coder", claim_id="c1", base_dir=None):
     base, head = contrast
-    return ["verify", *flags, "--role", "coder", "--claim-id", "c1", "--command", command,
-            "--base-dir", str(base), "--head-dir", str(head)]
+    return ["verify", *flags, role, claim_id, command, "--base-dir", str(base_dir or base), "--head-dir", str(head)]
 
 
 def status_of(store):
@@ -482,24 +482,20 @@ def test_verify_artifact_claim_through_the_cli(mission, tmp_path, capsys):
     evidence = {"command": "SELECT 1", "mode": "ARTIFACT_VERIFIED", "time_window": list(WINDOW),
                 "artifact_hash": hashlib.sha256(b"rows").hexdigest()}
     complete(capsys, tmp_path, flags, claim(evidence=evidence))
-    code, out = run_json(capsys, "verify", *flags, "--role", "coder", "--claim-id", "c1",
-                         "--command", "SELECT 1", "--artifact", str(artifact))
+    code, out = run_json(capsys, "verify", *flags, "coder", "c1", "SELECT 1", "--artifact", str(artifact))
     assert code == 0 and out["replay"]["mode"] == "ARTIFACT_VERIFIED"
     assert run_json(capsys, "finish", *flags)[0] == 0
 
 
 @pytest.mark.parametrize(
     "change",
-    [{"--claim-id": "nope"}, {"--role": "other"}, {"--base-dir": "/no/such/dir"}, {"--command": " "}],
+    [{"claim_id": "nope"}, {"role": "other"}, {"base_dir": "/no/such/dir"}, {"command": " "}],
 )
 def test_verify_rejects_bad_input_without_appending(mission, contrast, tmp_path, capsys, change):
     store, flags = mission
     complete(capsys, tmp_path, flags, claim())
-    args = verify_args(flags, contrast, "true")
-    for flag, value in change.items():
-        args[args.index(flag) + 1] = value
-    code, out = run_json(capsys, *args)
-    assert code == 2 and not out["ok"] and len(store.events("m1")) == 2
+    code, out = run_json(capsys, *verify_args(flags, contrast, **{"command": "true", **change}))
+    assert code == 2 and not out["ok"] and len(store.events("m1")) == 3
 
 
 def test_verify_refuses_a_claim_that_changed_during_replay(mission, contrast, tmp_path, capsys, monkeypatch):
@@ -537,18 +533,31 @@ def g3_args(repos, command=PYTEST):
             "--g3-cmd-json", json.dumps(command)]
 
 
+def unlock(bundle: Path) -> None:
+    for directory, _, names in os.walk(bundle):
+        os.chmod(directory, 0o755)
+        for name in names:
+            os.chmod(Path(directory) / name, 0o644)
+
+
+def held_out_flags(base: Path, bundle: Path) -> list[str]:
+    return [*(arg for path in HELD_OUT for arg in ("--held-out", path)),
+            "--held-out-root", str(base), "--bundle-dir", str(bundle)]
+
+
 def pin_before_dispatch(capsys, flags, bundle) -> str:
-    code, out = run_json(capsys, "plan", *flags, "--held-out-bundle", str(bundle))
-    assert code == 0 and out["held_out_bundle_sha256"]
+    """Lock ``bundle`` afresh from the ``base`` beside it with ``asw start --amend --held-out``, which pins it."""
+    digest = verify.bundle_digest(bundle)
+    unlock(bundle)
+    shutil.rmtree(bundle)
+    code, out = run_json(capsys, "start", "--amend", *flags, *held_out_flags(bundle.parent / "base", bundle))
+    assert code == 0 and out["held_out_bundle_sha256"] == digest, out
     return out["held_out_bundle_sha256"]
 
 
 def rewrite_and_resign(bundle: Path) -> None:
     """What a same-user worker can do: unlock, weaken the test, re-sign the manifest."""
-    for directory, _, names in os.walk(bundle):
-        os.chmod(directory, 0o755)
-        for name in names:
-            os.chmod(Path(directory) / name, 0o644)
+    unlock(bundle)
     (bundle / "files" / "tests" / "test_held_out.py").write_text("def test_add():\n    pass\n")
     manifest = json.loads((bundle / "manifest.json").read_text())
     manifest["files"] = {
@@ -608,9 +617,11 @@ def test_cli_refuses_a_post_dispatch_pin(mission, repos, capsys, kind):
     store, flags = mission
     store.append("m1", kind, {"reason": "r"}, "coder")
     events = len(store.events("m1"))
-    for argv in (["plan", *flags, "--held-out-bundle", str(repos[2])], ["finish", *flags, *g3_args(repos)]):
-        code, out = run_json(capsys, *argv)
-        assert code == 2 and "No pre-dispatch pin" in out["message"]
+    late = repos[2].parent / "late-bundle"
+    code, out = run_json(capsys, "start", "--amend", *flags, *held_out_flags(repos[0], late))
+    assert code == 2 and "pins never move" in out["message"] and not late.exists()
+    code, out = run_json(capsys, "finish", *flags, *g3_args(repos))
+    assert code == 2 and "No pre-dispatch pin" in out["message"]
     assert len(store.events("m1")) == events and status_of(store) == "ACTIVE"
 
 
@@ -659,7 +670,7 @@ def test_cli_finish_runs_g3_and_keeps_output_out_of_the_ledger(mission, repos, c
 
     # Once a bundle is pinned, leaving the flags off cannot skip G3.
     code, out = run_json(capsys, "finish", *flags)
-    assert code == 1 and out["gate_results"]["G3"]["status"] == "REQUIRED"
+    assert code == 2 and "G3" in out["message"] and status_of(store) == "ACTIVE"
 
     write(repos[1], {"src/calc.py": CALC_OK})
     code, out = run_json(capsys, "finish", *flags, *g3_args(repos))
@@ -679,10 +690,12 @@ def test_cli_pinned_bundle_cannot_be_swapped(mission, repos, tmp_path, capsys):
     assert code == 2 and "differs from the one pinned" in out["message"] and status_of(store) == "ACTIVE"
 
 
-def test_cli_finish_needs_every_g3_flag(mission, repos, capsys):
+def test_cli_finish_needs_every_g3_part(mission, repos, capsys):
     store, flags = mission
     code, out = run_json(capsys, "finish", *flags, "--base-repo", str(repos[0]))
-    assert code == 2 and "needs all of" in out["message"] and status_of(store) == "ACTIVE"
+    assert code == 2 and "need a held-out bundle" in out["message"] and status_of(store) == "ACTIVE"
+    code, out = run_json(capsys, "finish", *flags, "--held-out-bundle", str(repos[2]), "--head", str(repos[1]))
+    assert code == 2 and "--base-repo or --test" in out["message"] and status_of(store) == "ACTIVE"
 
 
 def test_cli_finish_never_runs_g3_while_a_worker_is_live(mission, repos, tmp_path, capsys):
@@ -731,32 +744,41 @@ def pkg_project(root: Path, calc: str) -> Path:
     })
 
 
-def test_cli_bundle_lock_builds_a_read_only_bundle_outside_the_repo(tmp_path, capsys):
+def test_cli_start_held_out_builds_a_read_only_bundle_outside_the_repo(tmp_path, capsys):
     base = project(tmp_path / "base")
     bundle = tmp_path / "bundle"
-    code, out = run_json(capsys, "bundle", "lock", "--repo-root", str(base), "--out", str(bundle), *HELD_OUT)
+    squad = ["--squad-dir", str(tmp_path / "squad")]
+
+    def start(mission_id, *held):
+        return run_json(capsys, "start", "o", "--done", "d", "--mission-id", mission_id, *squad,
+                        "--base", str(tmp_path), *held)
+
+    code, out = start("m1", *held_out_flags(base, bundle))
     assert code == 0
-    assert out == {"ok": True, "bundle_dir": str(bundle.resolve()),
-                   "manifest_sha256": verify.bundle_digest(bundle), "file_count": len(HELD_OUT)}
+    assert out["defaults"]["held_out_bundle"] == str(bundle.resolve())
+    assert out["held_out_bundle_sha256"] == verify.bundle_digest(bundle)
+    assert sorted(json.loads((bundle / "manifest.json").read_text())["files"]) == sorted(HELD_OUT)
     assert verify_held_out_manifest(bundle) == (True, [])
     assert (bundle / "files" / "conftest.py").stat().st_mode & 0o777 == 0o444
     assert bundle.stat().st_mode & 0o777 == 0o555
 
-    # A directory argument is walked, and refusals are usage errors with a message.
-    again = tmp_path / "again"
-    assert run_json(capsys, "bundle", "lock", "--repo-root", str(base), "--out", str(again), "tests")[0] == 0
-    for target, paths in ((base / "inside", HELD_OUT), (bundle, HELD_OUT), (tmp_path / "x", ["missing.py"])):
-        code, out = run_json(capsys, "bundle", "lock", "--repo-root", str(base), "--out", str(target), *paths)
+    # A directory argument is walked, and refusals are usage errors with a message that start nothing.
+    code, out = start("m2", "--held-out", "tests", "--held-out-root", str(base), "--bundle-dir", str(tmp_path / "again"))
+    assert code == 0
+    for number, (target, paths) in enumerate(
+            ((base / "inside", HELD_OUT), (bundle, HELD_OUT), (tmp_path / "x", ["missing.py"])), 3):
+        held = [arg for path in paths for arg in ("--held-out", path)]
+        code, out = start(f"m{number}", *held, "--held-out-root", str(base), "--bundle-dir", str(target))
         assert code == 2 and out["ok"] is False and out["message"]
-    assert cli.main(["bundle", "lock", "--repo-root", str(base), "--out", str(tmp_path / "y")]) == 2  # no paths
+        assert not LedgerStore(tmp_path / "squad").events(f"m{number}")
 
 
-def test_cli_bundle_lock_pins_and_passes_g3_on_a_pkg_layout(mission, tmp_path, capsys):
+def test_cli_start_held_out_pins_and_passes_g3_on_a_pkg_layout(mission, tmp_path, capsys):
     store, flags = mission
     base = pkg_project(tmp_path / "base", CALC_BROKEN)
     head = pkg_project(tmp_path / "head", CALC_OK)
     bundle = tmp_path / "bundle"
-    assert run_json(capsys, "bundle", "lock", "--repo-root", str(base), "--out", str(bundle), *HELD_OUT)[0] == 0
+    lock_held_out_bundle([Path(p) for p in HELD_OUT], bundle, repo_root=base)
     pinned = pin_before_dispatch(capsys, flags, bundle)
     assert pinned == verify.bundle_digest(bundle)
     g3 = g3_args((base, head, bundle))
@@ -800,18 +822,18 @@ def test_cli_allowed_prefixes_default_from_the_config_file(mission, tmp_path, ca
     lock_held_out_bundle([Path(p) for p in HELD_OUT], bundle, repo_root=base)
     pin_before_dispatch(capsys, flags, bundle)
     config = tmp_path / "custom.toml"
+    config.write_text('[verify]\nallowed_diff_prefixes = "pkg/"\n')
+    code, out = run_json(capsys, "finish", *flags, *g3_args((base, head, bundle)), "--config", str(config))
+    assert code == 2 and "must be a list of strings" in out["message"] and status_of(store) == "ACTIVE"
+
     config.write_text('[verify]\nallowed_diff_prefixes = ["pkg/"]\n')
     code, out = run_json(capsys, "finish", *flags, *g3_args((base, head, bundle)), "--config", str(config))
     assert code == 0 and out["gate_results"]["G3"]["status"] == "PASS"
 
-    config.write_text('[verify]\nallowed_diff_prefixes = "pkg/"\n')
-    code, out = run_json(capsys, "finish", *flags, *g3_args((base, head, bundle)), "--config", str(config))
-    assert code == 2 and "must be a list of strings" in out["message"]
-
 
 def test_cli_checklist_clears_g2_through_resolve_and_verify(mission, contrast, tmp_path, capsys):
     store, flags = mission
-    code, out = run_json(capsys, "plan", *flags, "--checklist", "repro=c1", "--checklist", "Write docs")
+    code, out = run_json(capsys, "start", "--amend", *flags, "--check", "repro=c1", "--check", "Write docs")
     assert code == 0
     complete(capsys, tmp_path, flags, claim())
     code, out = run_json(capsys, *verify_args(flags, contrast, check_add()))
@@ -823,7 +845,7 @@ def test_cli_checklist_clears_g2_through_resolve_and_verify(mission, contrast, t
     assert code == 1 and not out["gate_results"]["G2"]["passed"]
     assert [row["id"] for row in out["gate_results"]["G2"]["unfilled_checklist"]] == ["write-docs"]
 
-    code, out = run_json(capsys, "checklist", *flags, "--resolve", "write-docs", "--role", "coder")
+    code, out = run_json(capsys, "resolve", *flags, "write-docs", "--role", "coder")
     assert code == 0 and out["event"]["payload"] == {"item_id": "write-docs", "resolved_by": "coder"}
     code, out = run_json(capsys, "finish", *flags)
     assert code == 0 and out["gate_results"]["G2"]["passed"] and status_of(store) == "FINISHED"
@@ -831,7 +853,7 @@ def test_cli_checklist_clears_g2_through_resolve_and_verify(mission, contrast, t
 
 def test_cli_a_failed_replay_does_not_resolve_a_linked_row(mission, contrast, tmp_path, capsys):
     store, flags = mission
-    run_json(capsys, "plan", *flags, "--checklist", "repro=c1")
+    run_json(capsys, "start", "--amend", *flags, "--check", "repro=c1")
     complete(capsys, tmp_path, flags, claim())
     assert run_json(capsys, *verify_args(flags, contrast, "echo PASS"))[0] == 1  # tautology
     assert [row["resolved"] for row in mission_state(store.events("m1")).checklist] == [False]

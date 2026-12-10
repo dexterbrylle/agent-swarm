@@ -146,8 +146,8 @@ def uses_herdr(events: Iterable[LedgerEvent], role: str | None = None) -> bool:
 def _spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
     """Total host-observed cost and tokens over every completion and failure, retries included.
 
-    A failed worker (timeout, stall, no parseable result) can have spent too: ``asw fail``
-    and ``asw wait`` record what its CLI output showed on the ``WORKER_FAIL`` event.
+    A failed worker (timeout, stall, no parseable result) can have spent too: ``asw collect``
+    and ``asw collect --fail`` record what its CLI output showed on the ``WORKER_FAIL`` event.
     """
     results = [
         e.payload["result"] if e.event_type is EventType.WORKER_COMPLETE else e.payload
@@ -691,12 +691,14 @@ def spawn_worker(
     dispatch_mode: str = "headless",
     herdr_runner: herdr.Runner | None = None,
     limits: dict[str, Any] | None = None,
+    extra_details: dict[str, Any] | None = None,
 ) -> SpawnRecord:
     """Commit the intent to spawn, launch in a new process group, then record the pid.
 
     Per-spawn files live under ``<squad_dir>/<mission_id>/``. With ``command_override``
     the compiled guard is not on the command line, so the grade is recorded ADVISORY.
-    ``limits`` (the brief's deadline and budget numbers) is recorded with the spawn.
+    ``limits`` (the brief's deadline and budget numbers) and ``extra_details`` (the work
+    directory) are recorded with the spawn.
     """
     role = validate_role(policy.role)
     validate_mission_id(mission_id)
@@ -748,6 +750,7 @@ def spawn_worker(
                 "dispatch_mode": dispatch_mode,
                 "streams_output": streams,
                 **({"limits": limits} if limits is not None else {}),
+                **(extra_details or {}),
             },
             role,
         )

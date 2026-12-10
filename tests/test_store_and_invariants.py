@@ -414,7 +414,7 @@ def run_json(capsys, *argv):
 def mission(tmp_path, capsys):
     squad = tmp_path / "squad"
     flags = ["--mission-id", "m1", "--squad-dir", str(squad)]
-    code, out = run_json(capsys, "init", *flags, "--objective", "fix race", "--done", "tests pass")
+    code, out = run_json(capsys, "start", "fix race", *flags, "--done", "tests pass", "--base", str(tmp_path))
     assert code == 0 and out["ok"]
     return squad, flags
 
@@ -425,24 +425,24 @@ def write_result(path: Path, role: str, verdict: str = "VERIFIED") -> str:
     return str(path)
 
 
-def test_cli_init_status_log(mission, capsys):
+def test_cli_start_status_events(mission, capsys):
     squad, flags = mission
     code, state = run_json(capsys, "status", *flags, "--write-resume")
     assert code == 0 and state["mission_id"] == "m1" and state["playbook"] == "investigate"
     assert (squad / "m1" / "resume.md").read_text().startswith("# Resume: m1")
-    code, latest = run_json(capsys, "status", "--squad-dir", str(squad))
+    code, latest = run_json(capsys, "status", "--squad-dir", str(squad))  # the current mission
     assert code == 0 and latest == state
-    code, events = run_json(capsys, "log", *flags)
-    assert code == 0 and [e["event_type"] for e in events] == ["mission_init"]
+    code, events = run_json(capsys, "status", *flags, "--events")
+    assert code == 0 and [e["event_type"] for e in events] == ["mission_init", "mission_plan"]
 
 
-def test_cli_init_rejects_duplicates_and_path_like_ids(mission, capsys):
+def test_cli_start_rejects_duplicates_and_path_like_ids(mission, tmp_path, capsys):
     squad, flags = mission
-    code, out = run_json(capsys, "init", *flags, "--objective", "again", "--done", "x")
+    code, out = run_json(capsys, "start", "again", *flags, "--done", "x", "--base", str(tmp_path))
     assert code == 2 and "already exists" in out["message"]
-    code, out = run_json(capsys, "init", "--mission-id", "../escape", "--squad-dir", str(squad),
-                         "--objective", "o", "--done", "d")
-    assert code == 2 and len(LedgerStore(squad).events()) == 1
+    code, out = run_json(capsys, "start", "o", "--mission-id", "../escape", "--squad-dir", str(squad),
+                         "--done", "d", "--base", str(tmp_path))
+    assert code == 2 and len(LedgerStore(squad).events()) == 2
 
 
 def test_cli_read_command_without_ledger_creates_nothing(tmp_path, capsys):
@@ -461,15 +461,15 @@ def test_cli_decide_writes_tsv(mission, capsys):
     assert not (squad / "decisions.tsv").exists()
 
 
-def test_cli_complete_validates_result(mission, tmp_path, capsys):
+def test_cli_collect_result_file_validates_result(mission, tmp_path, capsys):
     _, flags = mission
     bad = tmp_path / "bad.json"
     bad.write_text('{"role": "scout", "status": "DISPUTED", "summary": "s"}')
-    assert run(capsys, "complete", *flags, "--role", "scout", "--result-file", str(bad))[0] == 2
+    assert run(capsys, "collect", *flags, "scout", "--result-file", str(bad))[0] == 2
     other = write_result(tmp_path / "other.json", "coder")
-    assert run(capsys, "complete", *flags, "--role", "scout", "--result-file", other)[0] == 2
+    assert run(capsys, "collect", *flags, "scout", "--result-file", other)[0] == 2
     good = write_result(tmp_path / "good.json", "scout")
-    code, out = run_json(capsys, "complete", *flags, "--role", "scout", "--result-file", good)
+    code, out = run_json(capsys, "collect", *flags, "scout", "--result-file", good)
     assert code == 0 and out["event"]["event_type"] == "worker_complete"
 
 
@@ -482,7 +482,7 @@ def test_cli_finish_blocks_active_worker_then_passes(mission, tmp_path, capsys, 
     assert not (squad / "m1" / "result.json").exists()
 
     result = write_result(tmp_path / "r.json", "scout", "NOT_VERIFIED")
-    assert run(capsys, "complete", *flags, "--role", "scout", "--result-file", result)[0] == 0
+    assert run(capsys, "collect", *flags, "scout", "--result-file", result)[0] == 0
     code, out = run_json(capsys, "finish", *flags)
     assert code == 0 and out["status"] == "FINISHED"
     assert out["gate_results"]["G3"]["status"] == "NOT_CONFIGURED"
@@ -493,14 +493,14 @@ def test_cli_finish_blocks_active_worker_then_passes(mission, tmp_path, capsys, 
     # Re-finishing is idempotent; late worker events are refused.
     assert run(capsys, "finish", *flags)[0] == 0
     assert (squad / "m1" / "result.json").read_text() == first
-    assert run(capsys, "fail", *flags, "--role", "scout", "--reason", "late")[0] == 2
+    assert run(capsys, "collect", *flags, "scout", "--fail", "late")[0] == 2
 
 
 def test_cli_finish_blocks_inconclusive_claim_and_open_checklist(mission, tmp_path, capsys):
     squad, flags = mission
     LedgerStore(squad).append("m1", EventType.MISSION_PLAN, {"checklist": [{"item": "repro"}]})
     result = write_result(tmp_path / "r.json", "scout", "INCONCLUSIVE")
-    run(capsys, "complete", *flags, "--role", "scout", "--result-file", result)
+    run(capsys, "collect", *flags, "scout", "--result-file", result)
     code, out = run_json(capsys, "finish", *flags)
     gate = out["gate_results"]["G2"]
     assert code == 1 and gate["inconclusive_claims"] == [claim_key("scout", "c1")]
@@ -509,19 +509,21 @@ def test_cli_finish_blocks_inconclusive_claim_and_open_checklist(mission, tmp_pa
     ]
 
 
-def test_cli_fail_and_watch_once(mission, capsys):
+@pytest.mark.parametrize("watch", [["status", "--watch"], ["watch"]])
+def test_cli_fail_and_watch_once(mission, capsys, watch):
     squad, flags = mission
     LedgerStore(squad).append("m1", EventType.WORKER_SPAWNING, {"harness": "codex\x1b[2J"}, "coder")
-    assert run(capsys, "fail", *flags, "--role", "scout", "--reason", "no result file")[0] == 0
-    code, frame = run(capsys, "watch", *flags, "--once")
+    assert run(capsys, "collect", *flags, "scout", "--fail", "no result file")[0] == 0
+    code, frame = run(capsys, *watch, *flags, "--once")
     assert code == 0
     assert "G1:BLOCK" in frame and "scout" in frame and "FAILED" in frame and "codex" in frame
-    assert "events=3" in frame and "\x1b" not in frame
+    assert "events=4" in frame and "\x1b" not in frame
 
 
-def test_cli_watch_once_before_init(tmp_path, capsys):
+@pytest.mark.parametrize("watch", [["status", "--watch"], ["watch"]])
+def test_cli_watch_once_before_start(tmp_path, capsys, watch):
     squad = tmp_path / "none"
-    code, frame = run(capsys, "watch", "--squad-dir", str(squad), "--once")
+    code, frame = run(capsys, *watch, "--squad-dir", str(squad), "--once")
     assert code == 0 and "waiting" in frame and not squad.exists()
 
 
@@ -539,9 +541,9 @@ def claim_result(path: Path, role: str, claim_id: str, verdict: str) -> str:
 def test_slash_role_cannot_overwrite_inconclusive_claim(mission, tmp_path, capsys):
     squad, flags = mission
     first = claim_result(tmp_path / "a.json", "a", "b/c", "INCONCLUSIVE")
-    assert run(capsys, "complete", *flags, "--role", "a", "--result-file", first)[0] == 0
+    assert run(capsys, "collect", *flags, "a", "--result-file", first)[0] == 0
     second = claim_result(tmp_path / "b.json", "a/b", "c", "VERIFIED")
-    code, out = run_json(capsys, "complete", *flags, "--role", "a/b", "--result-file", second)
+    code, out = run_json(capsys, "collect", *flags, "a/b", "--result-file", second)
     assert code == 2 and "Invalid role" in out["message"]
     code, out = run_json(capsys, "finish", *flags)
     assert code == 1 and out["gate_results"]["G2"]["inconclusive_claims"] == [claim_key("a", "b/c")]
@@ -578,20 +580,20 @@ def test_invalid_roles_rejected_by_store_fold_and_cli(mission, tmp_path, capsys,
     with pytest.raises(ValueError, match="Invalid role"):
         fold_events([raw])
     result = claim_result(tmp_path / "r.json", role, "c", "VERIFIED")
-    for command in (
-        ["complete", "--result-file", result],
-        ["fail", "--reason", "r"],
-        ["decide", "--what", "w", "--why", "y", "--evidence", "e", "--result", "r"],
+    for argv in (
+        ["collect", *flags, "--result-file", result, "--", role],
+        ["collect", *flags, "--fail", "r", "--", role],
+        ["decide", *flags, f"--role={role}", "--what", "w", "--why", "y", "--evidence", "e", "--result", "r"],
     ):
-        code, out = run_json(capsys, command[0], *flags, f"--role={role}", *command[1:])
+        code, out = run_json(capsys, *argv)
         assert code == 2 and "Invalid role" in out["message"]
-    assert len(LedgerStore(squad).events()) == 1
+    assert len(LedgerStore(squad).events()) == 2
 
 
 @pytest.mark.parametrize("role", ["a", "worker-sonnet", "cov_1.retry", "x" * 64])
 def test_valid_roles_accepted(mission, capsys, role):
     _, flags = mission
-    assert run(capsys, "fail", *flags, "--role", role, "--reason", "r")[0] == 0
+    assert run(capsys, "collect", *flags, role, "--fail", "r")[0] == 0
 
 
 @pytest.mark.parametrize(
@@ -601,8 +603,8 @@ def test_valid_roles_accepted(mission, capsys, role):
 )
 def test_reserved_mission_ids_rejected_before_creating_anything(tmp_path, capsys, mission_id):
     squad = tmp_path / "squad"
-    code, out = run_json(capsys, "init", "--mission-id", mission_id, "--squad-dir", str(squad),
-                         "--objective", "o", "--done", "d")
+    code, out = run_json(capsys, "start", "o", "--mission-id", mission_id, "--squad-dir", str(squad),
+                         "--done", "d", "--base", str(tmp_path))
     assert code == 2 and "Reserved mission id" in out["message"]
     assert not squad.exists()
     with pytest.raises(ValueError, match="Reserved mission id"):

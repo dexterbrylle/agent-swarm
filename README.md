@@ -37,7 +37,7 @@ uv run pytest -q
 uv tool install --editable .
 ```
 
-3. Start a two-pane Herdr workspace with a lead pane and a live `asw watch` pane.
+3. Start a two-pane Herdr workspace with a lead pane and a live `asw status --watch` pane.
 
 ```bash
 agent-swarm "fix auth race in api"
@@ -85,82 +85,50 @@ Start the mission from your project directory. If your project has no `agentswar
 
 ## How `asw` is used
 
-In normal use, the lead agent runs `asw` commands while you monitor `asw watch`. You can also run `asw` commands directly in a terminal or a script.
+In normal use, the lead agent runs `asw` commands while you watch `asw status --watch`. You can also run them yourself in a terminal or a script. `asw` has eleven commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `finish`, `status`, `decide`, `reap`, `doctor` and `install-skills`.
 
-1. Create a local SQLite WAL ledger for the mission.
-
-```bash
-asw init --mission-id m-auth --objective "Fix token race" --done "Held-out G3 passes"
-```
-
-2. If the mission uses held-out tests, lock the test bundle outside the worker worktrees and pin it before you spawn the first worker. `asw` rejects a bundle pin after a worker spawns.
+A whole mission, run from inside the git repository you want to change:
 
 ```bash
-asw bundle lock --repo-root . --out ~/.local/share/agent-swarm/worktrees/m-auth-heldout tests/test_auth.py
-
-asw plan --mission-id m-auth \
-	--pair anthropic:deepseek \
-	--pair openai:google \
-	--checklist "repro=c1" \
-	--checklist write-docs \
-	--held-out-bundle ~/.local/share/agent-swarm/worktrees/m-auth-heldout
+asw start "Fix token race" --done "Held-out G3 passes" --check repro \
+  --held-out tests/test_auth.py --test "pytest -q"
+asw spawn coder "Fix race in src/auth.py" --write --provider openai
+asw collect coder
+asw verify coder repro "pytest -q tests/test_auth.py"
+git merge --no-edit fix-token-race/coder
+asw finish
 ```
 
-3. Spawn a worker. `asw spawn` writes a `WORKER_SPAWNING` event to the ledger before it starts the worker process. Omit `--model` to resolve the model and effort from `[roles.<role>.models.<provider>]` in `agentswarm.toml`. Pass `--dispatch herdr-core` to launch the worker in a managed `herdr-core` terminal that cleans up when finished.
+What each line does:
+
+1. `asw start` creates `.squad/` at the top of the repository, records the mission (its id is the objective made into a slug, here `fix-token-race`) and makes it the current mission in `.squad/current`. It records the base commit and makes a clean, detached base worktree under `[runtime].worktree_root`. It copies `tests/test_auth.py` into a read-only bundle outside the repository and pins its hash before any worker runs. It records `pytest -q` as the held-out test command that G3 runs. Every later command reads these defaults from the ledger, so you do not repeat them.
+2. `asw spawn ... --write` makes a git worktree on a new branch `fix-token-race/coder`, starting at the base commit, and launches the worker there. The worker's brief ends with its deadline and the mission budget that remains. Omit `--model` to resolve the model and effort from `[roles.<role>.models.<provider>]` in `agentswarm.toml`. Pass `--dispatch herdr-core` to launch the worker in a managed `herdr-core` terminal.
+3. `asw collect` waits for the worker under the wall-clock and silence timeouts, then reads the WorkerResult JSON from its output, checks the schema, scans it for prompt-injection anomalies, and records it. A timeout, a stall, or output with no valid result records a failure instead (exit 1).
+4. `asw verify` replays the claim's command on the base worktree and on the worker's worktree, with no LLM involved. The claim is verified only if the command fails on base and passes on head. A verified claim also resolves the checklist row of the same id.
+5. You (or the lead) merge the worker's branch.
+6. `asw finish` checks gates G1 through G4. G3 runs the held-out tests on the base, plus the `src/` changes of the merged repository, plus the pinned bundle. When every gate passes it writes `result.json`, removes the worktrees `asw` made (branches and the bundle stay), and clears the current mission.
+
+Other things you will use:
 
 ```bash
-asw spawn --mission-id m-auth --role coder --role-profile worker --domain codebase_write \
-	--provider openai --dispatch herdr-core --work-dir ~/.local/share/agent-swarm/worktrees/m-auth-coder \
-	--slice "Fix race in src/auth.py"
+asw start --amend --check write-docs --max-usd 5   # add checklist rows, tighten budgets
+asw resolve write-docs                               # close a row that no claim resolves
+asw collect coder --no-block                         # is it still running?
+asw status                                           # the mission state as JSON
+asw status --events                                  # every ledger event
+asw status --watch                                   # a live dashboard
+asw reap --role coder                                # end one worker
+asw reap --abort                                     # end every worker and remove the mission's worktrees
 ```
 
-4. Wait for the worker process with wall-clock and silence timeouts. If a timeout expires, `asw wait` kills the worker process group.
-
-```bash
-asw wait --mission-id m-auth --role coder --wall-timeout 1800 --stall 300
-```
-
-5. Collect the worker result. `asw complete` reads the WorkerResult JSON from the worker stdout, validates the schema, writes `.squad/m-auth/results/coder.json` on the host, and scans the text for prompt-injection anomalies.
-
-```bash
-asw complete --mission-id m-auth --role coder
-```
-
-6. Replay the proof command on both the base tree and the head tree without calling an LLM.
-
-```bash
-asw verify --mission-id m-auth --role coder --claim-id c1 \
-	--base-dir /path/to/base --head-dir /path/to/head --command "pytest -q tests/test_auth.py"
-```
-
-7. Resolve a checklist row. `asw verify` resolves a row that is linked by `claim_id`. `asw checklist --resolve` closes a row that has no claim.
-
-```bash
-asw checklist --mission-id m-auth --resolve write-docs
-```
-
-8. View live mission progress in a terminal pane.
-
-```bash
-asw watch --mission-id m-auth
-```
-
-9. Close the mission through gates G1 through G4. `--allowed-prefix` names the paths that G3 may apply from the head tree, and it defaults to the `[verify]` value in `agentswarm.toml`.
-
-```bash
-asw finish --mission-id m-auth \
-	--base-repo /path/to/base --head-repo /path/to/merged \
-	--held-out-bundle ~/.local/share/agent-swarm/worktrees/m-auth-heldout \
-	--allowed-prefix src/ \
-	--g3-cmd-json '["pytest", "-q"]'
-```
+`--squad-dir` and `--mission-id` work on every command; without them `asw` uses the nearest `.squad/` above the current directory and the mission in `.squad/current`.
 
 ## How this is measured
 
 Measurement has three active layers today.
 
 - **Control-plane correctness and safety.** The test suite in `tests/` runs 572 tests (`uv run pytest -q`, about 50 seconds) that test all 11 invariants with adversarial reproductions. Those tests include 12 concurrent OS processes writing 16 KB payloads to SQLite WAL, a simulated crash between `WORKER_SPAWNING` and process launch, tampered `conftest.py` and `pyproject.toml` files, a clean `git merge` that breaks imports on the merged tree, an `echo PASS` tautology, a 360 KB regex backtracking payload, and full `herdr-core` terminal spawn, wait, G1, and cleanup paths.
-- **Per-mission operational metrics.** The ledger records `spawns_used`, `tokens_used`, `cost_usd`, worker elapsed time, retry counts per role, and gate results for G1 through G4. `asw watch` displays these numbers live, and `asw finish` writes them to `result.json`.
+- **Per-mission operational metrics.** The ledger records `spawns_used`, `tokens_used`, `cost_usd`, worker elapsed time, retry counts per role, and gate results for G1 through G4. `asw status --watch` displays these numbers live, and `asw finish` writes them to `result.json`.
 - **Two-minute demo and measured baseline.** `examples/two-minute-demo/run_demo.sh` runs a small mission on `pkg/rate_limiter.py` with two seeded bugs. Use `--fast` for an offline run with scripted workers and no token cost. Use `--live` for real CLIs, where Claude writes the fix and a read-only challenger reviews it. Measured runs from 2026-12-06:
   - Single agent (`claude-sonnet-5-5`): 15.6 s wall clock, 143,358 tokens, $0.1224, 4 of 4 held-out tests passed. No cross-vendor review, no tamper-isolated G3, and no ledger audit trail.
   - `agent-swarm` live (`claude-sonnet-5-5` coder and `pi` DeepSeek read-only challenger): 68.3 s wall clock, 249,036 tokens total ($0.1437 coder and $0.0161 challenger, $0.1598 total), 4 of 4 held-out tests passed, and G1 through G4 passed with `asw finish` exit 0. The run also produced a cross-vendor review and deterministic audit artifacts.
@@ -208,7 +176,7 @@ Measurement has three active layers today.
 
 ### `agent-swarm-skill` and playbooks (`skills/`)
 
-`skills/agent-swarm-skill/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/agent-swarm-skill`), Codex (`~/.codex/skills/agent-swarm-skill`), Antigravity (`~/.gemini/config/skills/agent-swarm-skill`), and Pi (`~/.pi/agent/skills/agent-swarm-skill`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), pins any held-out bundle with `asw plan --held-out-bundle`, and picks one of four playbooks under `skills/agent-swarm-skill/playbooks/`:
+`skills/agent-swarm-skill/SKILL.md` is the auto-invocable router installed across Claude Code (`~/.claude/skills/agent-swarm-skill`), Codex (`~/.codex/skills/agent-swarm-skill`), Antigravity (`~/.gemini/config/skills/agent-swarm-skill`), and Pi (`~/.pi/agent/skills/agent-swarm-skill`). When a mission starts, the lead frames a falsifiable done condition, enforces cross-vendor review (I7), locks and pins any held-out bundle with `asw start --held-out`, and picks one of four playbooks under `skills/agent-swarm-skill/playbooks/`:
 
 | Playbook | File | Workflow |
 | --- | --- | --- |
@@ -238,7 +206,7 @@ The `asw` package contains nine Python modules under `src/asw/`. Each module own
 |  verify.py  Replays evidence without an LLM. Runs clean-base G3 and G1-G4. |
 |  guard.py   Wraps untrusted worker text. Flags suspicious output patterns. |
 |  resources.py Bundles default config, doctrine, and skill files.           |
-|  cli.py     Provides the `asw` CLI, `asw watch`, and `agent-swarm`.        |
+|  cli.py     Provides the `asw` CLI, its dashboard, and `agent-swarm`.     |
 +-----------+-----------------+-----------------+-----------------+----------+
             |                 |                 |                 |
             v                 v                 v                 v
@@ -266,7 +234,7 @@ Each provider family runs on its native agent CLI by default. The `[harnesses]` 
 
 - `.squad/ledger.db` stores the append-only SQLite WAL event log. `asw` rejects network filesystems before it creates this file.
 - `.squad/briefs/` stores markdown task briefs for workers.
-- `.squad/results/` stores result JSON that `asw complete` captures from worker stdout and writes on the host. Workers do not write these files.
+- `.squad/results/` stores result JSON that `asw collect` captures from worker stdout and writes on the host. Workers do not write these files.
 - `.squad/decisions.tsv` stores a tab-separated audit log of orchestration decisions.
 - `.squad/resume.md` stores a short state summary so a lead can compact context or resume after a disconnect.
 - `.squad/<mission_id>/` stores compiled CLI guards, worker logs, isolated temporary directories, and final mission outputs (`result.json`, `resume.md`, and `decisions.tsv`).

@@ -259,15 +259,14 @@ def test_spawn_needs_no_checkout_or_config_file(tmp_path, capsys, monkeypatch):
     work.mkdir()
     monkeypatch.chdir(work)
     flags = ["--mission-id", "m1", "--squad-dir", str(work / ".squad")]
-    assert asw(capsys, "init", *flags, "--objective", "o", "--done", "d")[0] == 0
+    assert asw(capsys, "start", "o", *flags, "--done", "d", "--base", work)[0] == 0
     command = json.dumps([sys.executable, "-c", "pass"])
-    code, out = asw(capsys, "spawn", *flags, "--role", "scout", "--slice", "look", "--work-dir", work,
-                    "--command-json", command)
+    code, out = asw(capsys, "spawn", *flags, "scout", "look", "--work-dir", work, "--command-json", command)
     assert code == 0, out
     brief = Path(out["spawn"]["prompt_path"]).read_text()
     from asw.resources import default_doctrine_text
     assert brief.startswith(default_doctrine_text("worker.md")) and "## Mission\no" in brief
-    assert LedgerStore(work / ".squad").events("m1")[1].event_type.value == "worker_spawning"
+    assert LedgerStore(work / ".squad").events("m1")[2].event_type.value == "worker_spawning"
 
 
 # --- a built wheel, with the checkout out of reach ---------------------------
@@ -318,24 +317,21 @@ def test_installed_wheel_runs_a_mission_without_the_checkout(wheel_env, tmp_path
     assert "site-packages" in package and not package.startswith(str(REPO))
 
     flags = ["--mission-id", "m1", "--squad-dir", str(project / ".squad")]
-    run(asw_bin, "init", *flags, "--objective", "o", "--done", "d")
-    run(asw_bin, "plan", *flags, "--checklist", "docs")
     held = project / "held"
     held.mkdir()
     (held / "test_ok.py").write_text("def test_ok():\n    pass\n")
     bundle = tmp_path / "bundle"
-    locked = run(asw_bin, "bundle", "lock", "--repo-root", str(project), "--out", str(bundle), "held")
-    assert locked["file_count"] == 1
-    run(asw_bin, "plan", *flags, "--held-out-bundle", str(bundle))
-    spawned = run(asw_bin, "spawn", *flags, "--role", "scout", "--slice", "look", "--work-dir", str(project),
-                  "--command-json", json.dumps([sys.executable, "-c", "pass"]))
-    assert "## Mission\no" in Path(spawned["spawn"]["prompt_path"]).read_text()
-    run(asw_bin, "wait", *flags, "--role", "scout")
-    result = project / "scout.json"
+    started = run(asw_bin, "start", "o", *flags, "--done", "d", "--base", str(project), "--check", "docs",
+                  "--held-out", "held", "--held-out-root", str(project), "--bundle-dir", str(bundle))
+    assert started["held_out_bundle_sha256"] and (bundle / "files" / "held" / "test_ok.py").is_file()
     claim = {"claim_id": "c1", "summary": "src/fixed.txt now exists", "verdict": "VERIFIED", "evidence": None}
-    result.write_text(json.dumps({"role": "scout", "status": "PASS", "summary": "done", "claims": [claim]}))
-    run(asw_bin, "complete", *flags, "--role", "scout", "--result-file", str(result))
-    run(asw_bin, "checklist", *flags, "--resolve", "docs")
+    result = json.dumps({"role": "scout", "status": "PASS", "summary": "done", "claims": [claim]})
+    spawned = run(asw_bin, "spawn", *flags, "scout", "look", "--work-dir", str(project),
+                  "--command-json", json.dumps([sys.executable, "-c", f"print({result!r})"]))
+    assert "## Mission\no" in Path(spawned["spawn"]["prompt_path"]).read_text()
+    collected = run(asw_bin, "collect", *flags, "scout")
+    assert collected["outcome"] == "complete" and collected["state"] == "COMPLETED", collected
+    run(asw_bin, "resolve", *flags, "docs")
     base, head = tmp_path / "base", tmp_path / "head"
     for tree in (base, head):
         shutil.copytree(project / "held", tree / "held")
@@ -343,15 +339,14 @@ def test_installed_wheel_runs_a_mission_without_the_checkout(wheel_env, tmp_path
     (head / "src" / "fixed.txt").write_text("fixed\n")  # the change the claim is about
 
     # Without a replay the reported VERIFIED claim does not satisfy G4.
-    blocked = run(asw_bin, "finish", *flags, expect=1)
-    assert blocked["gate_results"]["G4"]["passed"] is False
-    verified = run(asw_bin, "verify", *flags, "--role", "scout", "--claim-id", "c1",
-                   "--command", "test -f src/fixed.txt", "--base-dir", str(base), "--head-dir", str(head))
+    g3 = ["--base-repo", str(base), "--head-repo", str(head), "--g3-cmd-json", json.dumps([sys.executable, "-c", "pass"])]
+    blocked = run(asw_bin, "finish", *flags, *g3, expect=1)
+    assert blocked["gate_results"]["G4"]["passed"] is False and blocked["gate_results"]["G3"]["passed"] is True
+    verified = run(asw_bin, "verify", *flags, "scout", "c1", "test -f src/fixed.txt",
+                   "--base-dir", str(base), "--head-dir", str(head))
     assert verified["ok"] is True and verified["replay"]["verdict"] == "VERIFIED"
     assert verified["replay"]["base_exit_code"] != 0 and verified["replay"]["head_exit_code"] == 0
-    finished = run(asw_bin, "finish", *flags, "--base-repo", str(base), "--head-repo", str(head),
-                   "--held-out-bundle", str(bundle),
-                   "--g3-cmd-json", json.dumps([sys.executable, "-c", "pass"]))
+    finished = run(asw_bin, "finish", *flags, *g3)
     assert finished["ok"] and all(gate["passed"] for gate in finished["gate_results"].values())
 
     run(asw_bin, "install-skills")  # into the temporary HOME

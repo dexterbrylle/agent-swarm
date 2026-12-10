@@ -10,7 +10,7 @@ Standard library only. Commands:
     setup_demo_repo.py fast-reviewer       offline stand-in for a reviewer: print its result JSON
 
 ``DIR/base`` and ``DIR/head`` hold the buggy package (``pkg/rate_limiter.py``). ``DIR/held_src``
-holds the held-out tests, which ``asw bundle lock`` copies outside every worktree.
+holds the held-out tests, which ``asw start --held-out`` copies outside every worktree.
 """
 
 from __future__ import annotations

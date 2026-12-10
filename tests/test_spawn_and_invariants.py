@@ -78,7 +78,7 @@ def no_leftover_processes():
 def mission(tmp_path, capsys):
     squad = tmp_path / "squad"
     flags = ["--mission-id", "m1", "--squad-dir", str(squad)]
-    assert cli.main(["init", *flags, "--objective", "o", "--done", "d"]) == 0
+    assert cli.main(["start", "o", *flags, "--done", "d", "--base", str(tmp_path)]) == 0
     capsys.readouterr()
     return LedgerStore(squad), flags
 
@@ -132,7 +132,7 @@ def test_i2_crash_before_exec_leaves_spawning_row_that_blocks_finish(mission, tm
     assert worker["state"] == "SPAWNING" and worker["details"]["spawn_token"]
     code, out = run_json(capsys, "finish", *flags)
     assert code == 1 and out["gate_results"]["G1"]["active_workers"] == ["scout"]
-    code, out = run_json(capsys, "wait", *flags, "--role", "scout")
+    code, out = run_json(capsys, "collect", *flags, "scout")
     assert code == 1 and out["launched"] is False
 
     reap_worker(store, "m1", "scout", "crashed before exec")
@@ -669,15 +669,14 @@ def print_script(text):
 def run_worker(store, flags, capsys, tmp_path, text, role="scout"):
     """Spawn ``role`` printing ``text`` through the CLI, and wait until it has exited."""
     assert cli.main(spawn_args(flags, tmp_path, print_script(text), role=role)) == 0
-    capsys.readouterr()
-    assert cli.main(["wait", *flags, "--role", role]) == 0
-    capsys.readouterr()
+    pid = json.loads(capsys.readouterr().out)["spawn"]["pid"]
+    spawn._CHILDREN[pid].wait(timeout=30)  # exited, and nothing recorded yet
 
 
 def test_cli_complete_collects_the_result_from_stdout_and_writes_it_from_the_host(mission, tmp_path, capsys):
     store, flags = mission
     run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json(**SPOOF)))
-    code, out = run_json(capsys, "complete", *flags, "--role", "scout")
+    code, out = run_json(capsys, "collect", *flags, "scout")
     assert code == 0, out
     written = store.squad_dir / "m1" / "results" / "scout.json"
     on_disk = json.loads(written.read_text())
@@ -688,25 +687,24 @@ def test_cli_complete_collects_the_result_from_stdout_and_writes_it_from_the_hos
     assert not list(written.parent.glob(".*"))  # the atomic write left no temp file
 
 
-def test_cli_complete_without_output_or_result_is_an_error(mission, tmp_path, capsys):
+def test_cli_collect_without_output_or_result_records_a_bad_result(mission, tmp_path, capsys):
     store, flags = mission
     run_worker(store, flags, capsys, tmp_path, "no result here")
-    code, out = run_json(capsys, "complete", *flags, "--role", "scout")
-    assert code == 2 and "No WorkerResult JSON" in out["message"]
+    code, out = run_json(capsys, "collect", *flags, "scout")
+    assert code == 1 and out["reason"].startswith("bad_result: ") and "No WorkerResult JSON" in out["reason"]
+    assert state_of(store).workers["scout"]["state"] == "FAILED"
     assert not (store.squad_dir / "m1" / "results" / "scout.json").exists()
-    assert run_json(capsys, "complete", *flags, "--role", "nobody")[0] == 2
+    assert run_json(capsys, "collect", *flags, "nobody")[0] == 2
 
 
 def test_cli_codex_result_is_read_from_the_output_file(mission, tmp_path, capsys):
     store, flags = mission
     args = spawn_args(flags, tmp_path, print_script(envelope("codex", worker_json(summary="stream"))))
     assert cli.main([*args, "--provider", "openai"]) == 0
-    capsys.readouterr()
-    cli.main(["wait", *flags, "--role", "scout"])
-    capsys.readouterr()
+    spawn._CHILDREN[json.loads(capsys.readouterr().out)["spawn"]["pid"]].wait(timeout=30)
     log = Path(state_of(store).workers["scout"]["details"]["log_path"])
     codex_output_path_for(log).write_text(json.dumps(worker_json(summary="from -o file")))
-    code, out = run_json(capsys, "complete", *flags, "--role", "scout")
+    code, out = run_json(capsys, "collect", *flags, "scout")
     assert code == 0 and store.events("m1")[-1].payload["result"]["summary"] == "from -o file"
     assert store.events("m1")[-1].payload["result"]["tokens_used"] == 2000
 
@@ -716,7 +714,7 @@ def test_cli_result_file_keeps_host_usage_over_a_spoofed_file(mission, tmp_path,
     run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json()))
     path = tmp_path / "result.json"
     path.write_text(json.dumps(worker_json(tokens_used=0, cost_usd=0.0)))
-    code, _ = run_json(capsys, "complete", *flags, "--role", "scout", "--result-file", str(path))
+    code, _ = run_json(capsys, "collect", *flags, "scout", "--result-file", str(path))
     result = store.events("m1")[-1].payload["result"]
     assert code == 0 and (result["tokens_used"], result["cost_usd"]) == (2000, 1.25)
 
@@ -726,7 +724,7 @@ def test_cli_result_file_keeps_its_own_numbers_when_the_host_saw_none(mission, t
     run_worker(store, flags, capsys, tmp_path, "pass")
     path = tmp_path / "result.json"
     path.write_text(json.dumps(worker_json(tokens_used=77, cost_usd=0.5)))
-    assert run_json(capsys, "complete", *flags, "--role", "scout", "--result-file", str(path))[0] == 0
+    assert run_json(capsys, "collect", *flags, "scout", "--result-file", str(path))[0] == 0
     result = store.events("m1")[-1].payload["result"]
     assert (result["tokens_used"], result["cost_usd"]) == (77, 0.5)
 
@@ -734,9 +732,9 @@ def test_cli_result_file_keeps_its_own_numbers_when_the_host_saw_none(mission, t
 def test_host_reported_cost_blocks_the_next_spawn_even_if_the_worker_reports_zero(mission, tmp_path, capsys):
     store, flags = mission
     config = ["--config", str(REPO / "agentswarm.toml")]
-    assert run_json(capsys, "plan", *flags, *config, "--max-usd", "1.0")[0] == 0
+    assert run_json(capsys, "start", "--amend", *flags, *config, "--max-usd", "1.0")[0] == 0
     run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json(**SPOOF)))
-    assert run_json(capsys, "complete", *flags, "--role", "scout")[0] == 0
+    assert run_json(capsys, "collect", *flags, "scout")[0] == 0
     code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass", role="second"))
     assert code == 1 and out["error"] == "BudgetExceededError" and "max_usd reached: 1.2500/1.0" in out["message"]
     assert "second" not in state_of(store).workers
@@ -745,9 +743,9 @@ def test_host_reported_cost_blocks_the_next_spawn_even_if_the_worker_reports_zer
 def test_failed_runs_still_count_toward_max_usd(mission, tmp_path, capsys):
     store, flags = mission
     config = ["--config", str(REPO / "agentswarm.toml")]
-    assert run_json(capsys, "plan", *flags, *config, "--max-usd", "1.0")[0] == 0
+    assert run_json(capsys, "start", "--amend", *flags, *config, "--max-usd", "1.0")[0] == 0
     run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json(**SPOOF)))
-    assert run_json(capsys, "fail", *flags, "--role", "scout", "--reason", "bad output")[0] == 0
+    assert run_json(capsys, "collect", *flags, "scout", "--fail", "bad output")[0] == 0
     assert store.events("m1")[-1].payload == {"reason": "bad output", "tokens_used": 2000, "cost_usd": 1.25}
     code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass", role="second"))
     assert code == 1 and out["error"] == "BudgetExceededError"
@@ -756,7 +754,7 @@ def test_failed_runs_still_count_toward_max_usd(mission, tmp_path, capsys):
 def test_a_failure_without_output_records_only_its_reason(mission, tmp_path, capsys):
     store, flags = mission
     run_worker(store, flags, capsys, tmp_path, "nothing useful")
-    assert run_json(capsys, "fail", *flags, "--role", "scout", "--reason", "x")[0] == 0
+    assert run_json(capsys, "collect", *flags, "scout", "--fail", "x")[0] == 0
     assert store.events("m1")[-1].payload == {"reason": "x"}
 
 
@@ -790,15 +788,15 @@ def test_spawn_prompt_tells_the_worker_to_print_not_write(mission, tmp_path, cap
 
 
 def spawn_args(flags, tmp_path, script, role="scout"):
-    return ["spawn", *flags, "--role", role, "--slice", "look around", "--work-dir", str(tmp_path),
+    return ["spawn", *flags, role, "look around", "--work-dir", str(tmp_path),
             "--config", str(REPO / "agentswarm.toml"), "--command-json", json.dumps(python(script))]
 
 
-def test_cli_plan_records_pairs_budget_and_checklist(mission, capsys):
+def test_cli_start_amend_records_pairs_budget_and_checklist(mission, capsys):
     store, flags = mission
     config = ["--config", str(REPO / "agentswarm.toml")]
-    code, _ = run_json(capsys, "plan", *flags, *config, "--pair", "anthropic:deepseek",
-                       "--max-spawns", "3", "--checklist", "repro", "--wave", "1")
+    code, _ = run_json(capsys, "start", "--amend", *flags, *config, "--pair", "anthropic:deepseek",
+                       "--max-spawns", "3", "--check", "repro", "--wave", "1")
     state = state_of(store)
     assert code == 0 and state.budget.max_spawns == 3 and state.wave == 1
     assert state.checklist == [
@@ -834,27 +832,27 @@ def test_checklist_rows_reject_bad_input(values):
         cli.checklist_rows(values)
 
 
-def test_cli_checklist_resolve(mission, capsys):
+def test_cli_resolve(mission, capsys):
     store, flags = mission
-    run_json(capsys, "plan", *flags, "--checklist", "repro", "--checklist", "docs=c2")
-    code, out = run_json(capsys, "checklist", *flags, "--resolve", "repro", "--role", "lead")
+    run_json(capsys, "start", "--amend", *flags, "--check", "repro", "--check", "docs=c2")
+    code, out = run_json(capsys, "resolve", *flags, "repro", "--role", "lead")
     assert code == 0 and out["event"]["event_type"] == "checklist_resolved"
     assert out["event"]["payload"] == {"item_id": "repro", "resolved_by": "lead"}
     rows = {row["id"]: row["resolved"] for row in state_of(store).checklist}
     assert rows == {"repro": True, "docs": False}
 
-    code, out = run_json(capsys, "checklist", *flags, "--resolve", "nope")
+    code, out = run_json(capsys, "resolve", *flags, "nope")
     assert code == 2 and "No checklist item 'nope'" in out["message"] and "repro" in out["message"]
-    assert run_json(capsys, "checklist", *flags, "--resolve", "docs", "--role", "bad/role")[0] == 2
-    assert run_json(capsys, "checklist", *flags, "--resolve", "docs")[0] == 0
+    assert run_json(capsys, "resolve", *flags, "docs", "--role", "bad/role")[0] == 2
+    assert run_json(capsys, "resolve", *flags, "docs")[0] == 0
     assert run_json(capsys, "finish", *flags)[0] == 0
-    code, out = run_json(capsys, "checklist", *flags, "--resolve", "docs")
+    code, out = run_json(capsys, "resolve", *flags, "docs")
     assert code == 2 and "already finished" in out["message"]
 
 
-def test_cli_plan_rejects_a_bad_checklist(mission, capsys):
+def test_cli_start_rejects_a_bad_checklist(mission, capsys):
     _, flags = mission
-    assert run_json(capsys, "plan", *flags, "--checklist", "a", "--checklist", "a")[0] == 2
+    assert run_json(capsys, "start", "--amend", *flags, "--check", "a", "--check", "a")[0] == 2
 
 
 @pytest.mark.parametrize(
@@ -862,41 +860,41 @@ def test_cli_plan_rejects_a_bad_checklist(mission, capsys):
     [["--pair", "anthropic:anthropic"], ["--pair", "anthropic: Anthropic "], ["--pair", "antrophic:openai"],
      ["--pair", "openai"], ["--max-usd", "nan"], ["--max-spawns", "0"], ["--wave", "99"], []],
 )
-def test_cli_plan_rejects_invalid_input(mission, capsys, extra):
+def test_cli_start_amend_rejects_invalid_input(mission, capsys, extra):
     store, flags = mission
-    code, out = run_json(capsys, "plan", *flags, "--config", str(REPO / "agentswarm.toml"), *extra)
-    assert code == 2 and not out["ok"] and len(store.events("m1")) == 1
+    code, out = run_json(capsys, "start", "--amend", *flags, "--config", str(REPO / "agentswarm.toml"), *extra)
+    assert code == 2 and not out["ok"] and len(store.events("m1")) == 2
 
 
 def test_cli_planned_budget_is_enforced_and_cannot_be_raised(mission, tmp_path, capsys):
     store, flags = mission
-    assert run_json(capsys, "plan", *flags, "--max-spawns", "1")[0] == 0
+    assert run_json(capsys, "start", "--amend", *flags, "--max-spawns", "1")[0] == 0
     assert run_json(capsys, *spawn_args(flags, tmp_path, "pass"))[0] == 0
     code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass", role="second"))
     assert code == 1 and out["error"] == "BudgetExceededError"
     assert count(store, EventType.WORKER_SPAWNING) == 1
-    code, out = run_json(capsys, "plan", *flags, "--max-spawns", "5")
+    code, out = run_json(capsys, "start", "--amend", *flags, "--max-spawns", "5")
     assert code == 2 and "Cannot raise" in out["message"]
 
 
-def test_cli_spawn_wait_reap(mission, tmp_path, capsys):
+def test_cli_spawn_collect_reap(mission, tmp_path, capsys):
     store, flags = mission
     code, out = run_json(capsys, *spawn_args(flags, tmp_path, SLEEP))
     assert code == 0
     pid = out["spawn"]["pid"]
     prompt = Path(out["spawn"]["prompt_path"]).read_text()
     assert "look around" in prompt and "## Mission\no" in prompt
-    code, out = run_json(capsys, "wait", *flags, "--role", "scout", "--no-block")
-    assert code == 0 and out["alive"] is True and out["state"] == "RUNNING"
+    code, out = run_json(capsys, "collect", *flags, "scout", "--no-block")
+    assert code == 0 and out["alive"] is True and out["state"] == "RUNNING" and out["outcome"] == "running"
     code, out = run_json(capsys, "reap", *flags, "--role", "scout", "--reason", "done testing")
     assert code == 0 and gone(pid)
-    code, out = run_json(capsys, "wait", *flags, "--role", "scout")
-    assert code == 0 and out["alive"] is False and out["state"] == "REAPED"
+    code, out = run_json(capsys, "collect", *flags, "scout")  # already ended: reported, nothing recorded
+    assert code == 1 and out["outcome"] == "failed" and out["state"] == "REAPED" and out["event"] is None
     assert run_json(capsys, "reap", *flags, "--role", "nobody")[0] == 2
 
 
 @pytest.mark.parametrize("flag, reason", [("--stall", "no_output_stall"), ("--wall-timeout", "wall_timeout")])
-def test_cli_wait_from_another_process_kills_and_records(mission, tmp_path, capsys, flag, reason):
+def test_cli_collect_from_another_process_kills_and_records(mission, tmp_path, capsys, flag, reason):
     """Launcher and waiter are separate processes, as in real use."""
     store, flags = mission
     env = {**os.environ, "PYTHONPATH": str(REPO / "src")}
@@ -910,8 +908,8 @@ def test_cli_wait_from_another_process_kills_and_records(mission, tmp_path, caps
     assert code == 0, out
     pgid = out["spawn"]["pgid"]
     try:
-        code, out = asw("wait", *flags, "--role", "scout", flag, "0.4")
-        assert code == 1 and out["state"] == "FAILED" and out["outcome"]["exit_code"] is None
+        code, out = asw("collect", *flags, "scout", flag, "0.4")
+        assert code == 1 and out["state"] == "FAILED" and out["wait"]["exit_code"] is None
         assert gone(pgid)
         assert state_of(store).workers["scout"]["fail_reasons"] == [reason]
     finally:
@@ -919,7 +917,7 @@ def test_cli_wait_from_another_process_kills_and_records(mission, tmp_path, caps
             os.killpg(pgid, signal.SIGKILL)
 
 
-def test_cli_wait_never_kills_a_recycled_pid(mission, capsys):
+def test_cli_collect_never_kills_a_recycled_pid(mission, capsys):
     store, flags = mission
     bystander = subprocess.Popen(python(SLEEP), start_new_session=True)
     try:
@@ -927,8 +925,10 @@ def test_cli_wait_never_kills_a_recycled_pid(mission, capsys):
         store.append("m1", EventType.WORKER_RUNNING,
                      {"pid": bystander.pid, "pgid": bystander.pid, "pid_start": "Thu Jan  1 00:00:00 1970",
                       "log_path": "/nonexistent"}, "scout")
-        code, out = run_json(capsys, "wait", *flags, "--role", "scout", "--wall-timeout", "0")
-        assert code == 0 and out["alive"] is False and bystander.poll() is None
+        code, out = run_json(capsys, "collect", *flags, "scout", "--wall-timeout", "0")
+        # Not ours: treated as exited (never waited on), so only its missing output is recorded.
+        assert code == 1 and out["wait"] is None and out["reason"].startswith("bad_result")
+        assert bystander.poll() is None
     finally:
         bystander.kill()
         bystander.wait()
@@ -1197,7 +1197,7 @@ def test_herdr_spawn_is_write_ahead_and_records_the_terminal(mission, tmp_path, 
     store, _ = mission
     monkeypatch.setattr(spawn.subprocess, "Popen", lambda *a, **k: pytest.fail("no direct launch"))
     seen = []
-    hc.on_run = lambda: seen.append([e.event_type for e in store.events("m1")][1:])
+    hc.on_run = lambda: seen.append([e.event_type for e in store.events("m1")][2:])
     record = in_terminal(store, tmp_path, hc)
 
     assert seen == [[EventType.WORKER_SPAWNING]]
@@ -1274,7 +1274,7 @@ def test_herdr_reap_finds_a_terminal_known_only_by_its_token(mission, tmp_path, 
 def test_herdr_retry_while_the_old_terminal_is_still_live(mission, tmp_path, capsys, hc):
     store, flags = mission
     assert run_json(capsys, *herdr_spawn_args(flags, tmp_path))[0] == 0
-    assert run_json(capsys, "fail", *flags, "--role", "scout", "--reason", "gave up")[0] == 0
+    assert run_json(capsys, "collect", *flags, "scout", "--fail", "gave up")[0] == 0
     code, out = run_json(capsys, *herdr_spawn_args(flags, tmp_path))
     assert code == 0, out
     names = [call[call.index("--name") + 1] for call in hc.calls if call[0] == "run"]
@@ -1388,8 +1388,8 @@ def test_herdr_cli_wait_records_failure_when_the_wait_hangs(mission, tmp_path, c
     store, flags = mission
     run_json(capsys, *herdr_spawn_args(flags, tmp_path))
     monkeypatch.setattr(herdr, "_RUNNER", hanging_wait(hc))
-    code, out = run_json(capsys, "wait", *flags, "--role", "scout")
-    assert code == 1 and out["outcome"]["timed_out"] and out["state"] == "FAILED" and hc.terminals == {}
+    code, out = run_json(capsys, "collect", *flags, "scout")
+    assert code == 1 and out["wait"]["timed_out"] and out["state"] == "FAILED" and hc.terminals == {}
 
 
 def stale_record(**changes):
@@ -1425,7 +1425,7 @@ def test_herdr_cli_complete_discards_the_terminal(mission, tmp_path, capsys, hc)
     store, flags = mission
     code, out = run_json(capsys, *herdr_spawn_args(flags, tmp_path))
     assert code == 0 and out["spawn"]["terminal_id"] == "t1" and out["spawn"]["dispatch_mode"] == "herdr-core"
-    code, out = run_json(capsys, "complete", *flags, "--role", "scout", "--result-file", result_file(tmp_path))
+    code, out = run_json(capsys, "collect", *flags, "scout", "--result-file", result_file(tmp_path))
     assert code == 0 and out["herdr_cleanup"]["removed"] and hc.terminals == {}
     assert hc.verbs()[-2:] == ["kill", "rm"]
 
@@ -1440,7 +1440,7 @@ def test_herdr_cli_complete_survives_own_terminal_and_failures(
         monkeypatch.setenv("HC_TERMINAL_ID", "t1")
     if broken:
         hc.errors = {"kill": (1, "internal")}
-    code, out = run_json(capsys, "complete", *flags, "--role", "scout", "--result-file", result_file(tmp_path))
+    code, out = run_json(capsys, "collect", *flags, "scout", "--result-file", result_file(tmp_path))
     assert code == 0 and state_of(store).workers["scout"]["state"] == "COMPLETED"
     assert list(hc.terminals) == ["t1"]
     assert out["herdr_cleanup"]["skipped" if own else "error"]
@@ -1469,15 +1469,15 @@ def test_herdr_cli_finish_asks_only_when_needed(mission, capsys, hc):
     assert run_json(capsys, "finish", *flags)[0] == 0 and hc.calls == []
 
 
-def test_herdr_cli_wait_and_reap(mission, tmp_path, capsys, hc):
+def test_herdr_cli_collect_and_reap(mission, tmp_path, capsys, hc):
     store, flags = mission
     run_json(capsys, *herdr_spawn_args(flags, tmp_path))
-    code, out = run_json(capsys, "wait", *flags, "--role", "scout", "--no-block")
+    code, out = run_json(capsys, "collect", *flags, "scout", "--no-block")
     assert code == 0 and out["launched"] and out["alive"]
-    code, out = run_json(capsys, "wait", *flags, "--role", "scout", "--wall-timeout", "0.2")
-    assert code == 1 and out["outcome"]["timed_out"] and out["state"] == "FAILED" and hc.terminals == {}
-    code, out = run_json(capsys, "wait", *flags, "--role", "scout")
-    assert code == 0 and out["alive"] is False
+    code, out = run_json(capsys, "collect", *flags, "scout", "--wall-timeout", "0.2")
+    assert code == 1 and out["wait"]["timed_out"] and out["state"] == "FAILED" and hc.terminals == {}
+    code, out = run_json(capsys, "collect", *flags, "scout")  # already failed: nothing more is recorded
+    assert code == 1 and out["event"] is None and out["state"] == "FAILED"
     run_json(capsys, *herdr_spawn_args(flags, tmp_path, role="two"))
     assert run_json(capsys, "reap", *flags, "--role", "two")[0] == 0 and hc.terminals == {}
 
@@ -1486,7 +1486,7 @@ def test_herdr_cli_spawn_needs_a_server_before_writing(mission, tmp_path, capsys
     store, flags = mission
     monkeypatch.setattr(herdr, "is_herdr_core_available", lambda env=None: False)
     code, out = run_json(capsys, *herdr_spawn_args(flags, tmp_path))
-    assert code == 2 and "herdr-core" in out["message"] and len(store.events("m1")) == 1
+    assert code == 2 and "herdr-core" in out["message"] and len(store.events("m1")) == 2
 
 
 MODELS_TOML = """
@@ -1539,7 +1539,7 @@ def test_cli_spawn_resolves_model_effort_and_dispatch(
     built = []
     real = cli.build_worker_policy
     monkeypatch.setattr(cli, "build_worker_policy", lambda *a, **k: built.append(real(*a, **k)) or built[-1])
-    code, out = run_json(capsys, "spawn", *flags, "--role", role, "--slice", "s", "--work-dir", str(tmp_path),
+    code, out = run_json(capsys, "spawn", *flags, role, "s", "--work-dir", str(tmp_path),
                          "--config", str(config), *extra)
     assert code == 0, out
     assert (built[0].model, built[0].effort) == (model, effort)
@@ -1550,14 +1550,15 @@ def test_cli_spawn_resolves_model_effort_and_dispatch(
 def test_cli_spawn_rejects_unknown_role_profile(mission, tmp_path, capsys):
     store, flags = mission
     code, _ = run_json(capsys, *spawn_args(flags, tmp_path, "pass"), "--role-profile", "nope")
-    assert code == 2 and len(store.events("m1")) == 1
+    assert code == 2 and len(store.events("m1")) == 2
 
 
 def test_cli_spawn_with_the_repo_config_stays_headless(mission, tmp_path, capsys):
     store, flags = mission
     code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass"))
     assert code == 0 and out["spawn"]["dispatch_mode"] == "headless" and out["spawn"]["terminal_id"] is None
-    assert run_json(capsys, "wait", *flags, "--role", "scout")[0] == 0
+    code, out = run_json(capsys, "collect", *flags, "scout")  # a headless wait: the worker prints no result
+    assert code == 1 and out["reason"].startswith("bad_result")
 
 
 # --- effort, pi tools, terminal stall polling (Wave 2) ----------------------
@@ -1608,7 +1609,7 @@ def test_cli_spawn_passes_the_configured_effort_through(mission, tmp_path, capsy
     seen = {}
     monkeypatch.setattr(spawn, "build_headless_command", lambda w, g, p, **k: seen.update(effort=w.effort)
                         or python("pass"))
-    args = ["spawn", *flags, "--role", "scout", "--slice", "x", "--work-dir", str(tmp_path),
+    args = ["spawn", *flags, "scout", "x", "--work-dir", str(tmp_path),
             "--config", str(REPO / "agentswarm.toml"), "--effort", "max"]
     assert cli.main(args) == 0 and seen["effort"] == "max"
 
@@ -1634,7 +1635,7 @@ def test_herdr_wait_persists_screen_text_and_the_result_is_collected(mission, tm
     outcome = wait_worker(record, wall_timeout_s=30, poll_interval_s=0.01, herdr_runner=hc)
     assert (outcome.exit_code, outcome.stalled) == (0, False) and record.log_path.read_text() == wrapped(result)
     assert "scout.json" in str(collect_worker_result(store, "m1", "scout")[0])
-    code, out = run_json(capsys, "complete", *flags, "--role", "scout")
+    code, out = run_json(capsys, "collect", *flags, "scout")
     assert code == 0 and store.events("m1")[-1].payload["result"]["summary"] == "from the screen"
 
 

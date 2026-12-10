@@ -22,6 +22,7 @@ from asw import cli, spawn
 from asw.schema import EventType, to_canonical_json
 from asw.spawn import is_group_alive, mission_state
 from asw.store import LedgerStore
+from asw.verify import bundle_digest, lock_held_out_bundle
 
 REPO = Path(__file__).resolve().parents[1]
 SRC = str(REPO / "src")
@@ -61,9 +62,12 @@ def cleanup(tmp_path):
 def mission(tmp_path, capsys):
     squad = tmp_path / "squad"
     flags = ["--mission-id", "m1", "--squad-dir", str(squad)]
-    assert cli.main(["init", *flags, "--objective", "fix add", "--done", "tests pass"]) == 0
+    assert cli.main(["start", "fix add", *flags, "--done", "tests pass", "--base", str(tmp_path)]) == 0
     capsys.readouterr()
     return LedgerStore(squad), flags
+
+
+START = [EventType.MISSION_INIT, EventType.MISSION_PLAN]  # what `asw start` records
 
 
 def asw(capsys, *argv):
@@ -94,7 +98,7 @@ def python(script: str) -> str:
 
 
 def spawn_args(flags, tmp_path, script=SLEEP, role="scout", *extra):
-    return ["spawn", *flags, "--role", role, "--slice", "look around", "--work-dir", str(tmp_path),
+    return ["spawn", *flags, role, "look around", "--work-dir", str(tmp_path),
             *CONFIG, "--command-json", python(script), *extra]
 
 
@@ -111,7 +115,7 @@ def result_file(tmp_path, role, summary="done", claims=()):
 
 
 def complete(capsys, flags, tmp_path, role, **kwargs):
-    code, out = asw(capsys, "complete", *flags, "--role", role, "--result-file", result_file(tmp_path, role, **kwargs))
+    code, out = asw(capsys, "collect", *flags, role, "--result-file", result_file(tmp_path, role, **kwargs))
     assert code == 0, out
     return out
 
@@ -144,13 +148,13 @@ def git(tmp_path: Path, repo: Path, *args: str) -> str:
 
 
 def g3_setup(capsys, flags, tmp_path, *, head_calc=CALC_OK, base_calc=CALC_OK, command=PYTEST):
-    """Lock a bundle through ``asw bundle lock``, pin it through ``asw plan``; return the finish flags."""
+    """Lock and pin a bundle through ``asw start --amend --held-out``; return the finish flags."""
     base, head = project(tmp_path / "base", base_calc), project(tmp_path / "head", head_calc)
     bundle = tmp_path / "bundle"
-    code, out = asw(capsys, "bundle", "lock", "--repo-root", base, "--out", bundle, *HELD_OUT)
-    assert code == 0, out
-    code, pinned = asw(capsys, "plan", *flags, "--held-out-bundle", bundle)
-    assert code == 0 and pinned["held_out_bundle_sha256"] == out["manifest_sha256"]
+    held = [arg for path in HELD_OUT for arg in ("--held-out", path)]
+    code, pinned = asw(capsys, "start", "--amend", *flags, *held, "--held-out-root", base, "--bundle-dir", bundle)
+    assert code == 0, pinned
+    assert pinned["held_out_bundle_sha256"] == bundle_digest(bundle)
     return base, head, bundle, [
         "--base-repo", str(base), "--head-repo", str(head), "--held-out-bundle", str(bundle),
         "--g3-cmd-json", json.dumps(command),
@@ -174,19 +178,19 @@ def test_i1_parallel_asw_processes_append_without_loss(mission, tmp_path, capsys
     for proc in procs:
         _, err = proc.communicate(timeout=120)
         assert proc.returncode == 0, err
-    code, events = asw(capsys, "log", *flags)
-    assert code == 0 and [e["seq"] for e in events] == list(range(1, 10))
+    code, events = asw(capsys, "status", *flags, "--events")
+    assert code == 0 and [e["seq"] for e in events] == list(range(1, 11))
     assert sorted(e["role"] for e in events if e["event_type"] == "decision") == sorted(f"w{i}" for i in range(8))
     assert all(e["payload"]["evidence"] == blob for e in events if e["event_type"] == "decision")
     code, status = asw(capsys, "status", *flags)
-    assert code == 0 and len(status["decisions"]) == 8 and status["event_count"] == 9
+    assert code == 0 and len(status["decisions"]) == 8 and status["event_count"] == 10
 
 
-def test_i1_a_second_init_cannot_overwrite_a_mission(mission, capsys):
+def test_i1_a_second_start_cannot_overwrite_a_mission(mission, tmp_path, capsys):
     store, flags = mission
-    code, out = asw(capsys, "init", *flags, "--objective", "other", "--done", "other")
+    code, out = asw(capsys, "start", "other", *flags, "--done", "other", "--base", tmp_path)
     assert code == 2 and "already exists" in out["message"]
-    assert kinds(store) == [EventType.MISSION_INIT] and state_of(store).objective == "fix add"
+    assert kinds(store) == START and state_of(store).objective == "fix add"
 
 
 # --- I2: dispatch and process bijection -------------------------------------
@@ -195,7 +199,7 @@ def test_i1_a_second_init_cannot_overwrite_a_mission(mission, capsys):
 def test_i2_spawn_is_logged_before_running_and_a_live_worker_blocks_finish(mission, tmp_path, capsys):
     store, flags = mission
     record = launch(capsys, flags, tmp_path)
-    assert kinds(store)[1:] == [EventType.WORKER_SPAWNING, EventType.WORKER_RUNNING]
+    assert kinds(store)[2:] == [EventType.WORKER_SPAWNING, EventType.WORKER_RUNNING]
     code, out = asw(capsys, "finish", *flags)
     assert code == 1 and out["gate_results"]["G1"]["active_workers"] == ["scout"]
     assert record["pid"] in out["gate_results"]["G1"]["live_pids"]
@@ -208,11 +212,11 @@ def test_i2_spawn_is_logged_before_running_and_a_live_worker_blocks_finish(missi
     assert code == 0 and out["gate_results"]["G1"]["passed"]
 
 
-def test_i2_wait_reports_an_unlaunched_worker_as_not_launched(mission, tmp_path, capsys):
+def test_i2_collect_reports_an_unlaunched_worker_as_not_launched(mission, tmp_path, capsys):
     store, flags = mission
     store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "t"}, "ghost")  # a crash before exec
-    code, out = asw(capsys, "wait", *flags, "--role", "ghost")
-    assert code == 1 and out["launched"] is False
+    code, out = asw(capsys, "collect", *flags, "ghost")
+    assert code == 1 and out["launched"] is False and out["event"] is None
     assert asw(capsys, "finish", *flags)[0] == 1
 
 
@@ -235,10 +239,15 @@ def test_i3_tampered_runner_files_fail_g3_and_a_clean_head_passes(mission, tmp_p
 def test_i3_a_bundle_first_seen_after_dispatch_is_never_trusted(mission, tmp_path, capsys):
     store, flags = mission
     launch(capsys, flags, tmp_path, "pass")
-    base = project(tmp_path / "base")
+    base, head = project(tmp_path / "base"), project(tmp_path / "head")
+    held = [arg for path in HELD_OUT for arg in ("--held-out", path)]
+    code, out = asw(capsys, "start", "--amend", *flags, *held, "--held-out-root", base,
+                    "--bundle-dir", tmp_path / "late")
+    assert code == 2 and "pins never move" in out["message"]
     bundle = tmp_path / "bundle"
-    assert asw(capsys, "bundle", "lock", "--repo-root", base, "--out", bundle, *HELD_OUT)[0] == 0
-    code, out = asw(capsys, "plan", *flags, "--held-out-bundle", bundle)
+    lock_held_out_bundle([Path(p) for p in HELD_OUT], bundle, repo_root=base)
+    code, out = asw(capsys, "finish", *flags, "--base-repo", base, "--head", head, "--held-out-bundle", bundle,
+                    "--g3-cmd-json", json.dumps(PYTEST))
     assert code == 2 and "pre-dispatch pin" in out["message"]
 
 
@@ -246,10 +255,10 @@ def test_i3_a_pinned_bundle_cannot_be_swapped_or_skipped(mission, tmp_path, caps
     store, flags = mission
     base, head, bundle, g3 = g3_setup(capsys, flags, tmp_path)
     code, out = asw(capsys, "finish", *flags)  # leaving the G3 flags off cannot skip it
-    assert code == 1 and out["gate_results"]["G3"]["status"] == "REQUIRED"
+    assert code == 2 and "G3" in out["message"] and state_of(store).status == "ACTIVE"
     weak = write(tmp_path / "weak", {"tests/test_held_out.py": "def test_nothing():\n    pass\n"})
     other = tmp_path / "weak-bundle"
-    assert asw(capsys, "bundle", "lock", "--repo-root", weak, "--out", other, "tests")[0] == 0
+    lock_held_out_bundle([Path("tests")], other, repo_root=weak)
     swapped = [*g3[:5], str(other), *g3[6:]]
     code, out = asw(capsys, "finish", *flags, *swapped)
     assert code == 2 and "differs from the one pinned" in out["message"] and state_of(store).status == "ACTIVE"
@@ -281,7 +290,7 @@ def test_i4_unknown_domains_launch_nothing(mission, tmp_path, capsys):
     store, flags = mission
     code, out = asw(capsys, *spawn_args(flags, tmp_path, SLEEP, "scout", "--domain", "everything"))
     assert code == 2 and "Unknown domain" in out["message"]
-    assert kinds(store) == [EventType.MISSION_INIT]
+    assert kinds(store) == START
 
 
 # --- I5: parallel writer isolation ------------------------------------------
@@ -293,7 +302,8 @@ def test_i5_each_worker_gets_its_own_tmpdir_and_port_offset(mission, tmp_path, c
     logs = {}
     for role in ("alpha", "beta", "gamma"):
         logs[role] = Path(launch(capsys, flags, tmp_path, script, role)["log_path"])
-        assert asw(capsys, "wait", *flags, "--role", role)[0] == 0
+        code, out = asw(capsys, "collect", *flags, role)  # waits; the output holds no result
+        assert code == 1 and out["reason"].startswith("bad_result")
     seen = {role: log.read_text().split() for role, log in logs.items()}
     assert len({tmpdir for tmpdir, _, _ in seen.values()}) == 3
     assert [offset for _, offset, _ in (seen[r] for r in ("alpha", "beta", "gamma"))] == ["0", "100", "200"]
@@ -322,9 +332,9 @@ def test_i6_tautologies_are_rejected_and_real_contrasts_verified(mission, tmp_pa
     complete(capsys, flags, tmp_path, "coder", claims=[claim()])
     dirs = ["--base-dir", str(base), "--head-dir", str(head)]
     assert asw(capsys, "finish", *flags)[0] == 1  # a reported VERIFIED claim is not enough
-    code, out = asw(capsys, "verify", *flags, "--role", "coder", "--claim-id", "c1", "--command", "echo PASS", *dirs)
+    code, out = asw(capsys, "verify", *flags, "coder", "c1", "echo PASS", *dirs)
     assert code == 1 and "tautology" in out["replay"]["reason"]
-    code, out = asw(capsys, "verify", *flags, "--role", "coder", "--claim-id", "c1", "--command", check_add(), *dirs)
+    code, out = asw(capsys, "verify", *flags, "coder", "c1", check_add(), *dirs)
     assert code == 0 and out["replay"]["verdict"] == "VERIFIED"
     assert asw(capsys, "finish", *flags)[0] == 0
 
@@ -335,8 +345,7 @@ def test_i6_rolling_query_windows_are_rejected_and_pinned_ones_verified(mission,
     artifact.write_text("rows")
     digest = hashlib.sha256(b"rows").hexdigest()
     complete(capsys, flags, tmp_path, "analyst", claims=[claim()])
-    base = ["verify", *flags, "--role", "analyst", "--claim-id", "c1", "--command", "SELECT 1",
-            "--artifact", str(artifact), "--artifact-hash", digest]
+    base = ["verify", *flags, "analyst", "c1", "SELECT 1", "--artifact", str(artifact), "--artifact-hash", digest]
     code, out = asw(capsys, *base, "--t0", "now-1h", "--t1", "now")
     assert code == 1 and out["replay"]["verdict"] == "NOT_VERIFIED"
     code, out = asw(capsys, *base, "--t0", "2026-12-03T10:00:00Z", "--t1", "2026-12-03T10:15:00Z")
@@ -377,13 +386,14 @@ def test_i6_claim_flags_are_validated_and_the_single_form_still_works(mission, t
         ["--claim", f"ghost:c1:{check_add()}", *dirs],                                 # no such claim
         ["--claim", f"alice:c1:{check_add()}"],                                        # no directories
         ["--claim", json.dumps({"role": "alice", "claim_id": "c1", "command": "x", "oops": 1}), *dirs],
-        ["--claim", f"alice:c1:{check_add()}", "--role", "alice", *dirs],              # mixed forms
-        ["--role", "alice", *dirs],                                                    # single form, missing flags
+        ["--claim", f"alice:c1:{check_add()}", "alice", *dirs],                        # mixed forms
+        ["alice", *dirs],                                                              # single form, missing parts
+        ["alice", "c1", check_add()],                                                  # no directories recorded
     ):
         code, out = asw(capsys, "verify", *flags, *bad)
         assert code == 2 and out["ok"] is False, bad
     assert len(store.events("m1")) == before  # nothing half-written
-    code, out = asw(capsys, "verify", *flags, "--role", "alice", "--claim-id", "c1", "--command", check_add(), *dirs)
+    code, out = asw(capsys, "verify", *flags, "alice", "c1", check_add(), *dirs)
     assert code == 0 and out["replay"]["verdict"] == "VERIFIED"
 
 
@@ -392,7 +402,7 @@ def test_i6_claim_flags_are_validated_and_the_single_form_still_works(mission, t
 
 def test_i7_a_reviewer_on_the_authors_provider_is_refused_before_launch(mission, tmp_path, capsys):
     store, flags = mission
-    assert asw(capsys, "plan", *flags, *CONFIG, "--pair", "anthropic:deepseek")[0] == 0
+    assert asw(capsys, "start", "--amend", *flags, *CONFIG, "--pair", "anthropic:deepseek")[0] == 0
     launch(capsys, flags, tmp_path, "pass", "coder", "--provider", "anthropic")
     before = kinds(store)
     for role, extra in (
@@ -504,20 +514,20 @@ def test_i8_status_caps_worker_text_and_spills_the_rest(mission, tmp_path, capsy
 
 def test_i9_spawn_budget_is_enforced_by_the_cli(mission, tmp_path, capsys):
     store, flags = mission
-    assert asw(capsys, "plan", *flags, *CONFIG, "--max-spawns", "1")[0] == 0
+    assert asw(capsys, "start", "--amend", *flags, *CONFIG, "--max-spawns", "1")[0] == 0
     launch(capsys, flags, tmp_path, "pass", "one")
     code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "two"))
     assert code == 1 and out["error"] == "BudgetExceededError" and "max_spawns" in out["message"]
-    code, out = asw(capsys, "plan", *flags, *CONFIG, "--max-spawns", "5")
+    code, out = asw(capsys, "start", "--amend", *flags, *CONFIG, "--max-spawns", "5")
     assert code == 2 and "Cannot raise budgets" in out["message"]
 
 
 def test_i9_two_failures_stop_the_third_attempt_whatever_the_wording(mission, tmp_path, capsys):
     store, flags = mission
     for reason in ("tests failed", "TESTS FAILED!!"):
-        launch(capsys, flags, tmp_path, "pass", "coder")
-        assert asw(capsys, "wait", *flags, "--role", "coder")[0] == 0
-        assert asw(capsys, "fail", *flags, "--role", "coder", "--reason", reason)[0] == 0
+        record = launch(capsys, flags, tmp_path, "pass", "coder")
+        assert asw(capsys, "collect", *flags, "coder", "--fail", reason)[0] == 0
+        spawn._CHILDREN[record["pid"]].wait(timeout=10)
     code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "coder"))
     assert code == 1 and out["error"] == "PremiseStopError" and "PREMISE_STOP" in out["message"]
 
@@ -530,8 +540,8 @@ def test_i9_watchdogs_kill_the_whole_group_and_record_the_failure(mission, tmp_p
     store, flags = mission
     child = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
     record = launch(capsys, flags, tmp_path, child + SLEEP)
-    code, out = asw(capsys, "wait", *flags, "--role", "scout", *wait_flags, "--poll-interval", "0.05")
-    assert code == 1 and out["ok"] is False and out["state"] == "FAILED"
+    code, out = asw(capsys, "collect", *flags, "scout", *wait_flags, "--poll-interval", "0.05")
+    assert code == 1 and out["ok"] is False and out["state"] == "FAILED" and out["reason"] == reason
     assert store.events("m1")[-1].payload["reason"] == reason
     deadline = time.monotonic() + 5
     while is_group_alive(record["pgid"]) and time.monotonic() < deadline:
@@ -580,7 +590,7 @@ def test_i10_injection_text_is_flagged_and_g3_output_is_wrapped(mission, tmp_pat
 
 def test_i11_status_is_the_canonical_fold_and_repeatable(mission, tmp_path, capsys):
     store, flags = mission
-    assert asw(capsys, "plan", *flags, "--checklist", "repro", "--checklist", "docs=c1")[0] == 0
+    assert asw(capsys, "start", "--amend", *flags, "--check", "repro", "--check", "docs=c1")[0] == 0
     complete(capsys, flags, tmp_path, "scout")
     raw = []
     for _ in range(2):
@@ -616,8 +626,9 @@ def test_i11_finish_records_the_verified_commits_and_rewrites_identical_artifact
 def test_a_checklist_and_non_src_layout_mission_finishes_through_asw_alone(tmp_path, capsys):
     squad = tmp_path / "squad"
     flags = ["--mission-id", "m1", "--squad-dir", str(squad)]
-    assert cli.main(["init", *flags, "--objective", "o", "--done", "d"]) == 0
+    assert cli.main(["start", "o", *flags, "--done", "d", "--base", str(tmp_path)]) == 0
     capsys.readouterr()
+
     def pkg_project(root, calc):
         return write(root, {
             "pkg/calc.py": calc,
@@ -628,21 +639,21 @@ def test_a_checklist_and_non_src_layout_mission_finishes_through_asw_alone(tmp_p
 
     base, head = pkg_project(tmp_path / "base", CALC_BROKEN), pkg_project(tmp_path / "head", CALC_OK)
     bundle = tmp_path / "bundle"
-    assert asw(capsys, "bundle", "lock", "--repo-root", base, "--out", bundle, *HELD_OUT)[0] == 0
-    assert asw(capsys, "plan", *flags, "--held-out-bundle", bundle, "--checklist", "repro=c1",
-               "--checklist", "docs")[0] == 0
-    launch(capsys, flags, tmp_path, "pass", "coder")
-    assert asw(capsys, "wait", *flags, "--role", "coder")[0] == 0
-    complete(capsys, flags, tmp_path, "coder", claims=[claim()])
+    held = [arg for path in HELD_OUT for arg in ("--held-out", path)]
+    assert asw(capsys, "start", "--amend", *flags, *held, "--held-out-root", base, "--bundle-dir", bundle,
+               "--check", "repro=c1", "--check", "docs")[0] == 0
+    printed = json.dumps({"role": "coder", "status": "PASS", "summary": "done", "claims": [claim()]})
+    launch(capsys, flags, tmp_path, f"print({printed!r})", "coder")
+    code, out = asw(capsys, "collect", *flags, "coder")
+    assert code == 0 and out["outcome"] == "complete", out
     g3 = ["--base-repo", str(base), "--head-repo", str(head), "--held-out-bundle", str(bundle),
           "--g3-cmd-json", json.dumps(PYTEST)]
     code, out = asw(capsys, "finish", *flags, *g3, "--allowed-prefix", "pkg/")
     assert code == 1 and not out["gate_results"]["G2"]["passed"] and not out["gate_results"]["G4"]["passed"]
     assert out["gate_results"]["G3"]["status"] == "PASS", json.dumps(out["gate_results"]["G3"])
     command = f"{PY} -c \"import sys; sys.path.insert(0, 'pkg'); from calc import add; assert add(2, 3) == 5\""
-    code, out = asw(capsys, "verify", *flags, "--role", "coder", "--claim-id", "c1", "--command", command,
-                    "--base-dir", base, "--head-dir", head)
+    code, out = asw(capsys, "verify", *flags, "coder", "c1", command, "--base-dir", base, "--head-dir", head)
     assert code == 0, out
-    assert asw(capsys, "checklist", *flags, "--resolve", "docs")[0] == 0
+    assert asw(capsys, "resolve", *flags, "docs")[0] == 0
     code, out = asw(capsys, "finish", *flags, *g3, "--allowed-prefix", "pkg/")
     assert code == 0 and all(g["passed"] for g in out["gate_results"].values())

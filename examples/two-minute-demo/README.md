@@ -9,7 +9,7 @@ This demo shows `asw` from start to finish on a small target: a rate limiter wit
 1. **Off-by-one burst limit.** It allows `limit + 1` requests in a burst (`<=` where `<` is correct).
 2. **Stale window.** It records rejected requests, so a rejected call extends the window and delays the next allowed call.
 
-The tests that prove the fix are held out. `setup_demo_repo.py` writes them to `held_src/`, and `asw bundle lock` copies them to a read-only bundle outside the worker's directory. No worker can read or change them.
+The tests that prove the fix are held out. `setup_demo_repo.py` writes them to `held_src/`, and `asw start --held-out` copies them to a read-only bundle outside the worker's directory. No worker can read or change them.
 
 ## Run it
 
@@ -43,14 +43,12 @@ Set `ASW` to change the `asw` command (for example `ASW="python -m asw.cli"`) an
 
 | Step | Command | What it proves |
 | --- | --- | --- |
-| 1 | `asw init` | A mission starts in a SQLite ledger. |
-| 2 | `asw bundle lock` | The held-out tests move to a read-only bundle outside the worktrees. |
-| 3 | `asw plan --pair --checklist --held-out-bundle` | The bundle is pinned before any worker runs. A cross-vendor pair and a checklist are recorded. |
-| 4 | `asw spawn`, `wait`, `complete` | The coder fixes `head/`. The host collects its result from stdout and records the tokens and cost it observes. |
-| 5 | `asw spawn --reviewing coder` | The reviewer must use a different provider family than the coder. The same family is refused before launch. |
-| 6 | `asw checklist --resolve` | The reviewer's checklist row is closed. |
-| 7 | `asw verify --claim` | Both claims are replayed on `base/` and `head/`. A claim is `VERIFIED` only if it fails on base and passes on head. |
-| 8 | `asw finish --allowed-prefix pkg/` | G1 (no live worker), G2 (checklist), G3 (held-out tests on the merged tree), and G4 (replayed evidence) must all pass. |
+| 1 | `asw start --pair --check --held-out --test --allowed-prefix pkg/` | A mission starts in a SQLite ledger. The held-out tests move to a read-only bundle outside the worktrees and are pinned before any worker runs. A cross-vendor pair, a checklist, the G3 test command and the allowed prefix are recorded. |
+| 2 | `asw spawn`, `asw collect` | The coder fixes `head/`. The host collects its result from stdout and records the tokens and cost it observes. |
+| 3 | `asw spawn --reviewing coder` | The reviewer must use a different provider family than the coder. The same family is refused before launch. |
+| 4 | `asw resolve` | The reviewer's checklist row is closed. |
+| 5 | `asw verify --claim` | Both claims are replayed on `base/` and on the coder's `head/`. A claim is `VERIFIED` only if it fails on base and passes on head. |
+| 6 | `asw finish --base-repo --head` | G1 (no live worker), G2 (checklist), G3 (held-out tests on the merged tree), and G4 (replayed evidence) must all pass. The bundle, test command and prefix come from the ledger. |
 
 The script ends with the four gate results, the wall-clock time, the total tokens, and the total cost. In `--fast` mode the tokens and cost are zero because no model runs.
 
