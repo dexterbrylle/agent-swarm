@@ -20,6 +20,7 @@ from typing import Any, Mapping
 from asw import herdr, resources
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.policy import (
+    _canonical_provider as canonical_provider,
     assert_cross_vendor,
     build_shared_prefix,
     build_worker_policy,
@@ -49,6 +50,7 @@ from asw.spawn import (
     collect_worker_result,
     host_usage,
     mission_state,
+    model_effort_flags,
     owns_group,
     reap_worker,
     recorded_processes,
@@ -1118,19 +1120,31 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _resolve_spawn_model(args: argparse.Namespace, config: dict[str, Any]) -> tuple[str, str, str | None]:
-    """``(provider, model, effort)`` from the flags, filled in from the role profile."""
+def _resolve_spawn_model(
+    args: argparse.Namespace, config: dict[str, Any], profile: str,
+) -> tuple[str, str, str | None]:
+    """``(provider, model, effort)`` from the flags, constrained to the role profile's configured models."""
     roles = config.get("roles", {})
-    profile = args.role_profile or (args.role if args.role in roles else "worker")
     if args.role_profile and args.role_profile not in roles:
         raise ValueError(f"Unknown role profile: {args.role_profile!r}")
-    if not args.model:
-        return resolve_role_model(profile, args.provider, config=config, effort_override=args.effort)
-    defaults = roles.get(profile, {})
-    provider = args.provider or defaults.get("provider_family")
-    if not provider:
-        raise ValueError(f"No provider configured for {args.role}; give --provider")
-    return provider, args.model, args.effort or defaults.get("effort")
+    # A custom command does not use model flags and may run with a domains-only config.
+    if args.command_json and not roles and args.provider and args.model:
+        return canonical_provider(args.provider), args.model, args.effort
+    provider, configured_model, effort = resolve_role_model(
+        profile, args.provider, config=config, effort_override=args.effort
+    )
+    if args.model:
+        defaults = roles.get(profile, {})
+        allowed = {configured_model}
+        if provider == defaults.get("provider_family") and defaults.get("model"):
+            allowed.add(defaults["model"])
+        if args.model not in allowed:
+            raise ValueError(
+                f"Model {args.model!r} is not allowed for role profile {profile!r} and provider {provider!r}; "
+                f"configured: {', '.join(sorted(allowed))}"
+            )
+        return provider, args.model, effort
+    return provider, configured_model, effort
 
 
 REVIEWER_PREFIXES = ("challenger", "judge", "reviewer")
@@ -1288,7 +1302,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     doctrine_path, include_domains = prompt_overrides(config, Path(config_path) if config_path else None)
     doctrine = (doctrine_path.read_text(encoding="utf-8") if doctrine_path
                 else resources.default_doctrine_text("worker.md"))
-    provider, model, effort = _resolve_spawn_model(args, config)
+    roles = config.get("roles", {})
+    role_profile = args.role_profile or (args.role if args.role in roles else "worker")
+    provider, model, effort = _resolve_spawn_model(args, config, role_profile)
     configured = config.get("runtime", {}).get("dispatch_mode")
     dispatch = args.dispatch or ("herdr-core" if configured == "herdr-core" else "headless")
     if dispatch == "herdr-core" and not herdr.is_herdr_core_available():
@@ -1318,13 +1334,14 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         raise ValueError("--from only applies to a worktree asw creates (--write without --work-dir)")
     policy = build_worker_policy(
         args.role, domain, provider, model, config=config,
+        role_profile=role_profile,
         effort=effort, worktree_path=work_dir,
     )
     slice_text = args.slice if args.slice is not None else Path(args.slice_file).read_text(encoding="utf-8")
     spellings = held_out_redactions(state, events)
     check_cross_vendor_spawn(
         state, args.role, policy.provider_family,
-        role_profile=args.role_profile or (args.role if args.role in config.get("roles", {}) else None),
+        role_profile=role_profile,
         reviewing=args.reviewing,
     )
     limits = _launch_limits(store, args.mission_id, args.wall_timeout, args.pace)
@@ -1334,7 +1351,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         _make_worker_worktree(Path(defaults["base_repo"]), work_dir, managed["branch"], managed["start"])
         work_dir = work_dir.resolve()
         policy = build_worker_policy(
-            args.role, domain, provider, model, config=config, effort=effort, worktree_path=work_dir,
+            args.role, domain, provider, model, config=config, role_profile=role_profile,
+            effort=effort, worktree_path=work_dir,
         )
     prefix = build_shared_prefix(
         doctrine,
@@ -1534,6 +1552,7 @@ def _spawn_record(mission_id: str, role: str, worker: dict[str, Any]) -> SpawnRe
         log_path=Path(details.get("log_path", "")), prompt_path=Path(details.get("prompt_path", "")),
         terminal_id=details.get("terminal_id"), dispatch_mode=details.get("dispatch_mode", "headless"),
         streams_output=details.get("streams_output", True), pid_start=details.get("pid_start"),
+        effort=details.get("effort"),
     )
 
 
@@ -1586,6 +1605,23 @@ def _check_local_fs(squad_dir: Path) -> dict[str, Any]:
     return {"ok": True, "path": probe}
 
 
+def _check_config_provider(value: Any, field: str) -> None:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a provider name")
+    try:
+        canonical_provider(value)
+    except ValueError as exc:
+        raise ValueError(f"{field}: {exc}") from exc
+
+
+def _check_model_fields(entry: dict[str, Any], section: str, *, require_model: bool = False) -> None:
+    for field in ("model", "effort"):
+        if field in entry or (field == "model" and require_model):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"[{section}].{field} must be a non-empty string")
+
+
 def _check_config(config_arg: str | None) -> dict[str, Any]:
     local = Path("agentswarm.toml")
     source = Path(config_arg) if config_arg else local if local.is_file() else "bundled"
@@ -1599,9 +1635,40 @@ def _check_config(config_arg: str | None) -> dict[str, Any]:
             expanded = Path(os.path.expanduser(root))
             if not expanded.is_absolute():
                 raise ValueError(f"[runtime].worktree_root does not expand to an absolute path: {root!r}")
-        for name in ("roles", "domains"):
+        for name in ("roles", "domains", "harnesses"):
             if not isinstance(config.get(name, {}), dict):
                 raise ValueError(f"[{name}] must be a table")
+        for provider, harness in config.get("harnesses", {}).items():
+            if not isinstance(harness, str) or not harness.strip():
+                raise ValueError(f"[harnesses].{provider} must be a non-empty harness name")
+            try:
+                resolve_harness(provider, harness_override=harness)
+            except ValueError as exc:
+                raise ValueError(f"[harnesses].{provider}: {exc}") from exc
+        for name, role in config.get("roles", {}).items():
+            section = f"roles.{name}"
+            if not isinstance(role, dict):
+                raise ValueError(f"[{section}] must be a table")
+            if "provider_family" in role:
+                _check_config_provider(role["provider_family"], f"[{section}].provider_family")
+            if "harness" in role:
+                harness = role["harness"]
+                if not isinstance(harness, str) or not harness.strip():
+                    raise ValueError(f"[{section}].harness must be a non-empty harness name")
+                try:
+                    resolve_harness(role.get("provider_family") or "anthropic", harness_override=harness)
+                except ValueError as exc:
+                    raise ValueError(f"[{section}].harness: {exc}") from exc
+            _check_model_fields(role, section)
+            models = role.get("models", {})
+            if not isinstance(models, dict):
+                raise ValueError(f"[{section}.models] must be a table")
+            for provider, entry in models.items():
+                model_section = f"{section}.models.{provider}"
+                _check_config_provider(provider, f"[{model_section}]")
+                if not isinstance(entry, dict):
+                    raise ValueError(f"[{model_section}] must be a table")
+                _check_model_fields(entry, model_section, require_model=True)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"ok": False, "source": source, "error": f"{type(exc).__name__}: {exc}"}
     return {"ok": True, "source": source, "worktree_root": expanded,
@@ -1872,12 +1939,16 @@ def _runtime_config(cwd: Path) -> dict[str, str]:
 
     Read with ``load_config``, so it also works on Python 3.10, which has no TOML module.
     """
-    config = {"herdr_session": DEFAULT_SESSION, "default_lead": "claude"}
     local = Path(cwd) / "agentswarm.toml"
     try:
         runtime = load_config(local if local.is_file() else None).get("runtime", {})
     except (OSError, ValueError):
-        return config  # the launcher must still start the lead if the file is broken
+        runtime = {}
+    return _launch_runtime(runtime)
+
+
+def _launch_runtime(runtime: dict[str, Any]) -> dict[str, str]:
+    config = {"herdr_session": DEFAULT_SESSION, "default_lead": "claude"}
     config.update({key: runtime[key] for key in config if isinstance(runtime.get(key), str)})
     return config
 
@@ -1898,12 +1969,24 @@ def build_launch_plan(
     cwd: Path,
 ) -> dict[str, Any]:
     """Describe the launch without touching anything but agentswarm.toml."""
-    config = _runtime_config(cwd)
-    lead = lead or config["default_lead"]
-    if lead not in LEADS:
-        raise ValueError(f"Unsupported lead {lead!r}; choose one of {', '.join(LEADS)}")
+    local = cwd / "agentswarm.toml"
+    config = load_config(local if local.is_file() else resources.default_config_path())
+    roles = config.get("roles", {})
+    harnesses = config.get("harnesses", {})
+    if not isinstance(roles, dict):
+        raise ValueError("[roles] must be a table")
+    if not isinstance(harnesses, dict):
+        raise ValueError("[harnesses] must be a table")
+    lead_role = roles.get("lead", {})
+    if not isinstance(lead_role, dict):
+        raise ValueError("[roles.lead] must be a table")
+    models = lead_role.get("models", {})
+    if not isinstance(models, dict):
+        raise ValueError("[roles.lead.models] must be a table")
+    runtime = _launch_runtime(config.get("runtime", {}))
+    lead = lead or runtime["default_lead"]
     mode = detect_mode(env)
-    session = config["herdr_session"]
+    session = runtime["herdr_session"]
     squad_path = str((cwd / squad_dir).resolve())
     # The new pane may not inherit this environment, so name the interpreter that has asw installed.
     watch_argv = [
@@ -1917,7 +2000,24 @@ def build_launch_plan(
     first_message = "Use the agent-swarm-skill skill to lead an agent-swarm mission."
     if prompt:
         first_message += f" Objective: {prompt}"
-    lead_argv = [lead, "-i", first_message] if lead == "agy" else [lead, first_message]
+    lead_argv = [lead]
+    if lead in LEADS and "lead" in roles:
+        family = lead_role.get("provider_family")
+        if "provider_family" in lead_role:
+            _check_config_provider(family, "[roles.lead].provider_family")
+        if not family or resolve_harness(family, config=config, harness_override=lead_role.get("harness")) != lead:
+            family = next(
+                (canonical_provider(provider) for provider, harness in harnesses.items()
+                 if isinstance(harness, str) and harness.strip().casefold() == lead),
+                {"claude": "anthropic", "codex": "openai", "agy": "google", "pi": "deepseek"}[lead],
+            )
+        if not isinstance(models.get(canonical_provider(family), {}), dict):
+            raise ValueError(f"[roles.lead.models.{family}] must be a table")
+        _, model, effort = resolve_role_model("lead", family, config=config)
+        lead_argv.extend(model_effort_flags(lead, model, effort))
+    if lead == "agy":
+        lead_argv.append("-i")
+    lead_argv.append(first_message)
 
     plan: dict[str, Any] = {
         "mode": mode,
@@ -1973,7 +2073,7 @@ def _execute_plan(plan: dict[str, Any]) -> int:
 def agent_swarm_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent-swarm", description="Open a lead + ledger-watch layout")
     parser.add_argument("prompt", nargs="?")
-    parser.add_argument("--lead", choices=LEADS)
+    parser.add_argument("--lead", help="lead executable")
     parser.add_argument("--squad-dir", default=".squad")
     parser.add_argument("--dry-run", action="store_true", help="print the launch plan; change nothing")
     try:

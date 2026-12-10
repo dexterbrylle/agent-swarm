@@ -454,7 +454,11 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
         {"type": "command", "command": command},
     ]}]}}
     config_path = _write_text_atomic(directory / "settings.json", to_canonical_json(settings), 0o444)
-    flags = ("--allowedTools", ",".join(tools), "--settings", str(config_path))
+    flags = (
+        "--allowedTools", ",".join(tools),
+        "--settings", str(config_path),
+        "--permission-mode", "dontAsk",
+    )
     return HarnessGuardArtifact(harness, grade, flags, config_path, hook_path, policy_path)
 
 

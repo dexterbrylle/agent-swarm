@@ -81,6 +81,7 @@ class SpawnRecord:
     dispatch_mode: str = "headless"  # in herdr-core mode pid and pgid are 0 when unknown
     streams_output: bool = True  # False: the harness is silent until it ends, so no stall check
     pid_start: str | None = None  # the leader's start time recorded at launch; a recycled pid differs
+    effort: str | None = None  # the effort passed to the CLI; None under command_override
 
 
 @dataclass
@@ -338,23 +339,32 @@ def write_result_schema(directory: Path) -> Path:
     return _write_file_atomic(Path(directory) / SCHEMA_FILE, text, 0o444)
 
 
-def _effort_flags(policy: WorkerPolicy) -> list[str]:
-    """The reasoning-effort flag of ``policy.harness``, checked against each installed CLI's --help.
+def _effort_flags(harness: str, effort: str | None, role: str | None = None) -> list[str]:
+    """The reasoning-effort flag of ``harness``, checked against each installed CLI's --help.
 
     ``claude --effort``, ``agy --effort``, ``pi --thinking`` and ``codex -c model_reasoning_effort=``.
     The CLI itself rejects a level it does not know.
     """
-    effort = policy.effort
     if effort is None:
         return []
     if not isinstance(effort, str) or not _EFFORT.match(effort):
-        raise ValueError(f"Invalid effort for {policy.role}: {effort!r}")
+        raise ValueError(f"Invalid effort for {role or harness}: {effort!r}")
     return {
         "claude": ["--effort", effort],
         "agy": ["--effort", effort],
         "pi": ["--thinking", effort],
         "codex": ["-c", f"model_reasoning_effort={effort}"],
-    }[policy.harness]
+    }[harness]
+
+
+def _model_flag(model: str | None) -> list[str]:
+    """``--model`` for ``model``; "default" (or nothing) lets the CLI choose its own, so no flag."""
+    return [] if (model or "").strip().lower() in ("", "default") else ["--model", model]
+
+
+def model_effort_flags(harness: str, model: str | None, effort: str | None) -> list[str]:
+    """The effort flags of ``harness`` followed by ``--model``, as ``spawn`` would pass them."""
+    return [*_effort_flags(harness, effort), *_model_flag(model)]
 
 
 def _pi_tool_flags(policy: WorkerPolicy) -> list[str]:
@@ -392,10 +402,8 @@ def build_headless_command(
     ``.squad`` is added to its workspace.
     """
     harness = policy.harness
-    # "default" (or nothing) means: let the CLI choose its own model, so pass no --model at all.
-    name = (policy.model or "").strip()
-    model_flag = [] if name.lower() in ("", "default") else ["--model", policy.model]
-    effort, pi_tools = _effort_flags(policy), _pi_tool_flags(policy)
+    model_flag = _model_flag(policy.model)
+    effort, pi_tools = _effort_flags(harness, policy.effort, policy.role), _pi_tool_flags(policy)
     instruction = f"Read and execute {prompt_path}"
     inline_schema = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
     add_dir = ["--add-dir", str(briefs_dir)] if briefs_dir is not None else []
@@ -733,6 +741,7 @@ def spawn_worker(
     stdin_prompt = command_override is None and policy.harness in STDIN_PROMPT_HARNESSES
     grade = EnforcementGrade.ADVISORY if command_override else guard.enforcement_grade
     streams = streams_output(policy.harness)
+    effective_effort = None if command_override is not None else policy.effort
 
     with store.transaction() as tx:
         _check_spawnable(tx, mission_id, role)
@@ -746,6 +755,7 @@ def spawn_worker(
                 "harness": policy.harness,
                 "provider_family": policy.provider_family,
                 "model": policy.model,
+                "effort": effective_effort,
                 "enforcement_grade": grade.value,
                 "prompt_path": str(prompt_path),
                 "command_override": command_override is not None,
@@ -780,6 +790,7 @@ def spawn_worker(
             terminal_id=terminal_id,
             dispatch_mode=dispatch_mode,
             streams_output=streams,
+            effort=effective_effort,
         )
 
     try:
@@ -841,6 +852,7 @@ def spawn_worker(
         prompt_path=prompt_path,
         streams_output=streams,
         pid_start=info[1] if info else None,
+        effort=effective_effort,
     )
 
 

@@ -1529,7 +1529,7 @@ read_only = true
         ("scout", ["--effort", "xhigh"], "scout-gemini", "xhigh"),
         ("helper", [], "worker-claude", "medium"),
         ("helper", ["--role-profile", "scout"], "scout-gemini", "high"),
-        ("scout", ["--model", "explicit"], "explicit", "low"),
+        ("scout", ["--model", "scout-default"], "scout-default", "high"),
     ],
 )
 def test_cli_spawn_resolves_model_effort_and_dispatch(
@@ -1547,6 +1547,19 @@ def test_cli_spawn_resolves_model_effort_and_dispatch(
     assert (built[0].model, built[0].effort) == (model, effort)
     assert out["spawn"]["dispatch_mode"] == "herdr-core"  # the configured default
     assert hc.calls[0][hc.calls[0].index("--model") + 1] == model
+
+
+def test_cli_spawn_rejects_model_outside_role_config(mission, tmp_path, capsys):
+    store, flags = mission
+    config = tmp_path / "models.toml"
+    config.write_text(MODELS_TOML)
+    code, out = run_json(
+        capsys, "spawn", *flags, "writer-b", "s",
+        "--work-dir", str(tmp_path), "--config", str(config), "--model", "claude-opus-5-5",
+    )
+    assert code == 2
+    assert "not allowed for role profile 'worker'" in out["message"]
+    assert len(store.events("m1")) == 2
 
 
 def test_cli_spawn_rejects_unknown_role_profile(mission, tmp_path, capsys):
@@ -1614,6 +1627,74 @@ def test_cli_spawn_passes_the_configured_effort_through(mission, tmp_path, capsy
     args = ["spawn", *flags, "scout", "x", "--work-dir", str(tmp_path),
             "--config", str(REPO / "agentswarm.toml"), "--effort", "max"]
     assert cli.main(args) == 0 and seen["effort"] == "max"
+
+
+def toml_effort_policy():
+    """A scout whose model and effort both come from agentswarm.toml."""
+    worker = build_worker_policy("scout", "codebase_readonly", "anthropic", config=CONFIG)
+    assert worker.effort == CONFIG["roles"]["scout"]["models"]["anthropic"]["effort"] is not None
+    return worker
+
+
+def spawning_payload(store):
+    return [e for e in store.events("m1") if e.event_type is EventType.WORKER_SPAWNING][-1].payload
+
+
+def test_spawning_event_and_record_carry_the_toml_effort(mission, tmp_path, monkeypatch):
+    store, _ = mission
+    worker = toml_effort_policy()
+    monkeypatch.setattr(spawn, "build_headless_command", lambda *a, **k: python("pass"))
+    record = spawn_worker(store, "m1", worker, "brief", tmp_path)
+    assert spawning_payload(store)["effort"] == record.effort == worker.effort
+    assert state_of(store).workers["scout"]["details"]["effort"] == worker.effort
+    wait_worker(record)
+
+
+def test_command_override_records_no_effort(mission, tmp_path):
+    store, _ = mission
+    worker = toml_effort_policy()
+    record = spawn_worker(store, "m1", worker, "brief", tmp_path, command_override=python("pass"))
+    assert "effort" in spawning_payload(store) and spawning_payload(store)["effort"] is None
+    assert record.effort is None
+    wait_worker(record)
+
+
+def test_herdr_spawn_records_and_passes_the_toml_effort(mission, tmp_path, hc):
+    store, _ = mission
+    worker = toml_effort_policy()
+    record = spawn_worker(store, "m1", worker, "brief", tmp_path, dispatch_mode="herdr-core", herdr_runner=hc)
+    assert spawning_payload(store)["effort"] == record.effort == worker.effort
+    run = hc.calls[0]
+    argv = run[run.index("--") + 1:]
+    assert argv[argv.index("--effort") + 1] == worker.effort
+    assert argv[argv.index("--model") + 1] == worker.model
+
+
+@pytest.mark.parametrize(
+    "harness, model, effort, expected",
+    [
+        ("claude", "sonnet", "high", ["--effort", "high", "--model", "sonnet"]),
+        ("agy", "gemini-pro", "low", ["--effort", "low", "--model", "gemini-pro"]),
+        ("codex", "gpt-5", "medium", ["-c", "model_reasoning_effort=medium", "--model", "gpt-5"]),
+        ("pi", "deepseek", "max", ["--thinking", "max", "--model", "deepseek"]),
+        ("claude", "default", "high", ["--effort", "high"]),
+        ("codex", "DEFAULT", "low", ["-c", "model_reasoning_effort=low"]),
+        ("pi", "", "high", ["--thinking", "high"]),
+        ("agy", None, "medium", ["--effort", "medium"]),
+        ("claude", "opus", None, ["--model", "opus"]),
+        ("codex", "gpt-5", None, ["--model", "gpt-5"]),
+        ("pi", "default", None, []),
+        ("agy", "", None, []),
+    ],
+)
+def test_model_effort_flags_are_exact_per_harness(harness, model, effort, expected):
+    assert spawn.model_effort_flags(harness, model, effort) == expected
+
+
+@pytest.mark.parametrize("effort", ["", "--model", "high;ls"])
+def test_model_effort_flags_refuse_an_invalid_effort(effort):
+    with pytest.raises(ValueError, match="Invalid effort"):
+        spawn.model_effort_flags("claude", "sonnet", effort)
 
 
 def wrapped(text, width=23):

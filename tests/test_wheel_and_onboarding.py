@@ -68,6 +68,50 @@ def test_doctor_healthy_machine(tmp_path, capsys, healthy):
     assert not (tmp_path / "squad").exists() and not (tmp_path / "home").exists()  # doctor changes nothing
 
 
+@pytest.mark.parametrize(("contents", "field"), [
+    ('roles = []', "[roles]"),
+    ('[roles]\nlead = false', "[roles.lead]"),
+    ('[roles.lead]\nprovider_family = 42', "provider_family"),
+    ('[roles.lead]\nprovider_family = "unknown"', "provider_family"),
+    ('[roles.worker]\nharness = "bogus"', "[roles.worker].harness"),
+    ('[roles.worker]\nharness = 42', "[roles.worker].harness"),
+    ('[roles.worker]\nharness = ""', "[roles.worker].harness"),
+    ('[roles.lead]\nmodel = " "', ".model"),
+    ('[roles.lead]\neffort = []', ".effort"),
+    ('[roles.lead]\nmodels = []', "[roles.lead.models]"),
+    ('[roles.lead.models.unknown]\nmodel = "m"', "[roles.lead.models.unknown]"),
+    ('[roles.lead.models]\nopenai = "m"', "[roles.lead.models.openai]"),
+    ('[roles.lead.models.openai]\neffort = "xhigh"', ".model"),
+    ('[roles.lead.models.openai]\nmodel = "m"\neffort = ""', ".effort"),
+    ('harnesses = []', "[harnesses]"),
+    ('[harnesses]\nunknown = "codex"', "[harnesses].unknown"),
+    ('[harnesses]\nopenai = "unknown"', "[harnesses].openai"),
+    ('[harnesses]\nopenai = false', "[harnesses].openai"),
+])
+def test_doctor_model_config_rejects_invalid_values(tmp_path, contents, field):
+    config = tmp_path / "agentswarm.toml"
+    config.write_text(contents)
+    report = cli._check_config(str(config))
+    assert report["ok"] is False
+    assert field in report["error"]
+
+
+def test_doctor_model_config_accepts_xhigh(tmp_path):
+    config = tmp_path / "agentswarm.toml"
+    config.write_text(
+        '[harnesses]\nOpenAI = " CODEX "\n'
+        '[roles.lead]\nprovider_family = " OpenAI "\nmodel = "m"\neffort = "xhigh"\n'
+        '[roles.lead.models.OpenAI]\nmodel = "m-override"\neffort = "xhigh"\n'
+    )
+    assert cli._check_config(str(config))["ok"] is True
+
+
+def test_doctor_accepts_role_harness(tmp_path):
+    config = tmp_path / "agentswarm.toml"
+    config.write_text('[roles.worker]\nharness = "agy"\n')
+    assert cli._check_config(str(config))["ok"] is True
+
+
 def test_doctor_reports_herdr_and_a_single_cli(tmp_path, capsys, healthy, monkeypatch):
     monkeypatch.setenv("PATH", fake_path(tmp_path, "pi", "herdr-core"))
     code, out = asw(capsys, "doctor", *healthy)
@@ -230,6 +274,87 @@ def test_launcher_runs_watch_with_the_current_interpreter_only(tmp_path):
     plan = cli.build_launch_plan(None, None, ".squad", {}, tmp_path)
     assert plan["watch_argv"] == [sys.executable, "-m", "asw.cli", "watch", "--squad-dir",
                                   str((tmp_path / ".squad").resolve())]
+
+
+@pytest.mark.parametrize(("lead", "provider", "model", "flags"), [
+    ("claude", "anthropic", "lead-claude", ["--effort", "xhigh", "--model", "lead-claude"]),
+    ("codex", "openai", "lead-codex", ["-c", "model_reasoning_effort=xhigh", "--model", "lead-codex"]),
+    ("agy", "google", "lead-agy", ["--effort", "xhigh", "--model", "lead-agy", "-i"]),
+    ("pi", "deepseek", "default", ["--thinking", "xhigh"]),
+    ("claude", "openai", "routed", ["--effort", "xhigh", "--model", "routed"]),
+    ("custom", "openai", "ignored", []),
+])
+def test_launch_plan_model_flags(tmp_path, lead, provider, model, flags):
+    config = tmp_path / "agentswarm.toml"
+    routing = '[harnesses]\nOpenAI = " CLAUDE "\n' if model == "routed" else ""
+    config.write_text(
+        routing + f'[roles.lead]\nprovider_family = "{provider}"\nmodel = "base"\neffort = "low"\n'
+        f'[roles.lead.models.{provider}]\nmodel = "{model}"\neffort = "xhigh"\n'
+    )
+    plan = cli.build_launch_plan("test", lead, ".squad", {"HERDR_ENV": "1"}, tmp_path)
+    assert plan["lead_argv"][:-1] == [lead, *flags]
+    assert plan["lead_argv"][-1].endswith("Objective: test")
+    assert plan["steps"][-1]["argv"] == plan["lead_argv"]
+
+
+def test_launch_plan_model_config_reports_broken_toml(tmp_path):
+    (tmp_path / "agentswarm.toml").write_text("[roles.lead")
+    with pytest.raises(ValueError):
+        cli.build_launch_plan(None, None, ".squad", {}, tmp_path)
+
+
+@pytest.mark.parametrize(("routing", "role_harness", "lead", "model"), [
+    ('[harnesses]\nopenai = "claude"\n', "", None, "anthropic-lead"),
+    ("", 'harness = "codex"\n', "codex", "anthropic-lead"),
+    ("", "", "codex", "openai-lead"),
+    ('[harnesses]\nopenai = "agy"\n', "", "agy", "openai-lead"),
+])
+def test_launch_plan_prefers_lead_provider_when_harness_matches(tmp_path, routing, role_harness, lead, model):
+    (tmp_path / "agentswarm.toml").write_text(
+        routing + '[roles.lead]\nprovider_family = "anthropic"\nmodel = "anthropic-lead"\n'
+        + role_harness + '[roles.lead.models.openai]\nmodel = "openai-lead"\n'
+    )
+    argv = cli.build_launch_plan(None, lead, ".squad", {}, tmp_path)["lead_argv"]
+    assert argv[argv.index("--model") + 1] == model
+
+
+@pytest.mark.parametrize(("contents", "section"), [
+    ("roles = 3", "[roles]"),
+    ("harnesses = []", "[harnesses]"),
+    ("[roles]\nlead = false", "[roles.lead]"),
+    ("[roles.lead]\nmodels = []", "[roles.lead.models]"),
+])
+def test_launch_plan_reports_malformed_config_tables(tmp_path, monkeypatch, capsys, contents, section):
+    (tmp_path / "agentswarm.toml").write_text(contents)
+    with pytest.raises(ValueError) as exc:
+        cli.build_launch_plan(None, None, ".squad", {}, tmp_path)
+    assert section in str(exc.value)
+
+    monkeypatch.chdir(tmp_path)
+    assert cli.agent_swarm_main(["--dry-run"]) == 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"ok": False, "error": "ValueError", "message": str(exc.value)}
+    assert captured.err == ""
+
+
+def test_spawn_forwards_role_profile_to_worker_policy(tmp_path, capsys, monkeypatch):
+    config = tmp_path / "agentswarm.toml"
+    config.write_text(
+        '[roles.worker]\nprovider_family = "openai"\nmodel = "m"\nharness = "agy"\n'
+        '[domains.codebase_write]\nread_only = false\n'
+    )
+    flags = ["--mission-id", "m1", "--squad-dir", tmp_path / ".squad"]
+    monkeypatch.chdir(tmp_path)
+    assert asw(capsys, "start", "o", *flags, "--done", "d")[0] == 0
+
+    def record_policy(store, mission_id, policy, *args, **kwargs):
+        return {"harness": policy.harness}
+
+    monkeypatch.setattr(cli, "spawn_worker", record_policy)
+    code, out = asw(capsys, "spawn", *flags, "coder", "work", "--config", config,
+                    "--role-profile", "worker", "--domain", "codebase_write", "--work-dir", tmp_path)
+    assert code == 0, out
+    assert out["spawn"]["harness"] == "agy"
 
 
 def test_runtime_config_reads_the_file_without_tomllib(tmp_path, monkeypatch):

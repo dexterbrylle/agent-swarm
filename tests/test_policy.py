@@ -154,7 +154,9 @@ def test_claude_hook_blocks_disallowed_tools_and_commands(tmp_path):
     artifact = compile_harness_guard(policy, tmp_path / "guard files")
     assert policy.enforcement_grade is artifact.enforcement_grade is EnforcementGrade.ADVISORY
     assert artifact.cli_flags == (
-        "--allowedTools", ",".join((*policy.allowed_tools, "StructuredOutput")), "--settings", str(artifact.config_path)
+        "--allowedTools", ",".join((*policy.allowed_tools, "StructuredOutput")),
+        "--settings", str(artifact.config_path),
+        "--permission-mode", "dontAsk",
     )
     assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o555
     for path in (artifact.config_path, artifact.policy_path):
