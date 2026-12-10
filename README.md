@@ -111,7 +111,7 @@ What each line does:
 Other things you will use:
 
 ```bash
-asw start --amend --check write-docs --max-usd 5   # add checklist rows, tighten budgets
+asw start --amend --check write-docs --max-usd 5   # replace the checklist rows, tighten budgets
 asw resolve write-docs                               # close a row that no claim resolves
 asw collect coder --no-block                         # is it still running?
 asw status                                           # the mission state as JSON

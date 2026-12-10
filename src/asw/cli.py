@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -194,6 +195,7 @@ SQUAD = ".squad"
 CURRENT = "current"
 NO_MISSION = "No active mission: run asw start"
 HELD_OUT_PLACEHOLDER = "[held-out bundle]"
+RESERVED_WORKTREE_ROLES = frozenset({"base"})  # <worktree_root>/<mission>/base is the base worktree
 
 
 def _ceilings() -> set[Path]:
@@ -206,11 +208,14 @@ def find_squad_dir(start: Path | None = None) -> Path | None:
     """The first ``.squad`` directory at or above ``start`` (default: the cwd)."""
     here = Path(start or Path.cwd()).resolve()
     ceilings = _ceilings()
+    top = git_toplevel(here)  # never past the repository: an outer .squad belongs to another project
     for directory in (here, *here.parents):
         if directory != here and directory in ceilings:
             break
         if (directory / SQUAD).is_dir():
             return directory / SQUAD
+        if directory == top:
+            break
     return None
 
 
@@ -448,6 +453,11 @@ def _start_amend(args: argparse.Namespace) -> int:
                 raise ValueError(f"Cannot raise budgets after the first spawn: {', '.join(raised)}")
             if args.held_out:
                 raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
+        if args.held_out:  # checked again here: another amend may have pinned, or a worker run, meanwhile
+            if state.workers:
+                raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
+            if _pinned_bundle(tx.events(mission_id)):
+                raise ValueError("This mission already has a pinned held-out bundle: pins never move")
         if args.wave is not None:
             limit = budget.get("max_waves", state.budget.max_waves)
             if not state.wave <= args.wave <= limit:
@@ -659,10 +669,20 @@ def _prune_worktrees(store: LedgerStore, mission_id: str) -> list[str]:
     base_repo = defaults.get("base_repo")
     if not base_repo or not Path(base_repo).is_dir():
         return []
+    root = defaults.get("worktree_root")
+    if not root:
+        return []
+    mission_root = (Path(root) / validate_mission_id(mission_id)).resolve()
+    listing = _git(Path(base_repo), "worktree", "list", "--porcelain", check=False).stdout
+    registered = {Path(line[len("worktree "):]).resolve() for line in listing.splitlines()
+                  if line.startswith("worktree ")}
     removed = []
     for path in _managed_worktrees(events, defaults):
-        if Path(path).exists():
-            _git(Path(base_repo), "worktree", "remove", "--force", path)
+        resolved = Path(path).resolve()
+        # Only worktrees under <worktree_root>/<mission> that git still knows: never a user's, never a plain dir.
+        if not resolved.is_relative_to(mission_root) or resolved == mission_root or resolved not in registered:
+            continue
+        if _git(Path(base_repo), "worktree", "remove", "--force", path, check=False).returncode == 0:
             removed.append(path)
     _git(Path(base_repo), "worktree", "prune", check=False)
     return removed
@@ -1232,6 +1252,9 @@ def _make_worker_worktree(base_repo: Path, path: Path, branch: str, start_ref: s
     start = _branch_tip(base_repo, start_ref)
     if start is None:
         raise ValueError(f"--from names no commit: {start_ref}")
+    tip = _branch_tip(base_repo, f"refs/heads/{branch}")
+    if tip is not None and tip != start:  # refuse before anything is removed
+        raise ValueError(f"Branch {branch} already has commits of its own; pass --work-dir or delete it")
     if path.exists():
         dirty = _git(path, "status", "--porcelain", check=False)
         if dirty.returncode != 0 or dirty.stdout.strip() or _branch_tip(path, "HEAD") != start:
@@ -1239,10 +1262,7 @@ def _make_worker_worktree(base_repo: Path, path: Path, branch: str, start_ref: s
                              f"pass --work-dir or clean it up")
         _git(base_repo, "worktree", "remove", "--force", str(path))
     _git(base_repo, "worktree", "prune", check=False)
-    tip = _branch_tip(base_repo, f"refs/heads/{branch}")
     if tip is not None:
-        if tip != start:
-            raise ValueError(f"Branch {branch} already has commits of its own; pass --work-dir or delete it")
         _git(base_repo, "branch", "-D", branch)
     path.parent.mkdir(parents=True, exist_ok=True)
     _git(base_repo, "worktree", "add", "-b", branch, str(path), start)
@@ -1282,6 +1302,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         if not defaults.get("base_repo") or not defaults.get("worktree_root"):
             raise ValueError("--write needs a mission started in a git repository (with "
                              "[runtime].worktree_root), or --work-dir")
+        if args.role.casefold() in RESERVED_WORKTREE_ROLES:
+            raise ValueError(f"Role {args.role!r} names the mission's base worktree; pick another role "
+                             f"or pass --work-dir")
         work_dir = Path(defaults["worktree_root"]) / args.mission_id / args.role
         managed = {"branch": f"{args.mission_id}/{args.role}",
                    "start": args.from_ref or defaults.get("base_sha") or "HEAD"}
@@ -1363,6 +1386,12 @@ def cmd_collect(args: argparse.Namespace) -> int:
     validate_role(args.role)
     if sum(bool(x) for x in (args.fail is not None, args.result_file is not None, args.no_block)) > 1:
         raise ValueError("Give at most one of --fail, --result-file and --no-block")
+    # Zero is a valid tightening ("do not wait"); NaN would silently disable a timeout.
+    for flag, value, least in (("--wall-timeout", args.wall_timeout, 0), ("--stall", args.stall, 0),
+                               ("--poll-interval", args.poll_interval, None)):
+        if value is not None and not (math.isfinite(value) and (value >= least if least is not None else value > 0)):
+            kind = "non-negative" if least is not None else "positive"
+            raise ValueError(f"{flag} must be a finite {kind} number of seconds, got {value}")
     store = LedgerStore(args.squad_dir)
     with store.transaction() as tx:
         state = _state_in(tx, args.mission_id)
@@ -1500,7 +1529,7 @@ def _spawn_record(mission_id: str, role: str, worker: dict[str, Any]) -> SpawnRe
         pid=details.get("pid") or 0, pgid=details.get("pgid") or 0, command=(),
         log_path=Path(details.get("log_path", "")), prompt_path=Path(details.get("prompt_path", "")),
         terminal_id=details.get("terminal_id"), dispatch_mode=details.get("dispatch_mode", "headless"),
-        streams_output=details.get("streams_output", True),
+        streams_output=details.get("streams_output", True), pid_start=details.get("pid_start"),
     )
 
 
@@ -1666,8 +1695,8 @@ def _build_parser() -> argparse.ArgumentParser:
         sub = commands.add_parser(name, help=summary) if summary else commands.add_parser(name)
         sub.set_defaults(handler=handler, mission_policy=mission, squad_policy=squad)
         sub.add_argument("--squad-dir", help="default: the nearest .squad at or above the cwd")
-        if mission != "none":
-            sub.add_argument("--mission-id", help="default: the mission in .squad/current")
+        sub.add_argument("--mission-id", help="default: the mission in .squad/current"
+                         if mission != "none" else "accepted and ignored: this command takes no mission")
         return sub
 
     start = add("start", cmd_start, "record a mission and make it current", mission="given", squad="create")
@@ -1802,10 +1831,8 @@ def _prepare(args: argparse.Namespace) -> None:
         found = find_squad_dir()
         if found is not None:
             args.squad_dir = str(found)
-        elif args.squad_policy == "create":
+        elif args.squad_policy == "create" or watching:  # watch looks where start will create it
             args.squad_dir = str((git_toplevel(Path.cwd()) or Path.cwd().resolve()) / SQUAD)
-        elif watching:
-            args.squad_dir = SQUAD
         else:
             raise ValueError("No .squad directory here or in any parent directory: run asw start")
     if args.mission_policy in ("current", "status") and args.mission_id is None and not watching:

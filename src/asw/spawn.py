@@ -80,6 +80,7 @@ class SpawnRecord:
     terminal_id: str | None = None
     dispatch_mode: str = "headless"  # in herdr-core mode pid and pgid are 0 when unknown
     streams_output: bool = True  # False: the harness is silent until it ends, so no stall check
+    pid_start: str | None = None  # the leader's start time recorded at launch; a recycled pid differs
 
 
 @dataclass
@@ -496,8 +497,9 @@ def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | 
     for envelope in envelopes:
         if _result_dict(envelope) is not None:  # a bare WorkerResult: its own numbers are not the host's
             continue
-        if envelope.get("event") == "result" and isinstance(envelope.get("result"), dict):
-            envelope = envelope["result"]
+        inner = envelope.get("result")
+        if envelope.get("event") == "result" and isinstance(inner, dict) and _result_dict(inner) is None:
+            envelope = inner  # unwrap only an inner envelope, never the WorkerResult itself
         found = next(
             (r for key in ("structured_output", "result", "response") if (r := _result_dict(envelope.get(key)))),
             None,
@@ -838,6 +840,7 @@ def spawn_worker(
         log_path=log_path,
         prompt_path=prompt_path,
         streams_output=streams,
+        pid_start=info[1] if info else None,
     )
 
 
@@ -1043,8 +1046,10 @@ def wait_worker(
         )
     proc = proc or _CHILDREN.get(record.pid)
     start = time.monotonic()
-    initial = None if proc else _process_info(record.pid)
-    pid_start = initial[1] if initial else None
+    pid_start = record.pid_start
+    if pid_start is None and not proc:  # older records: sample now
+        initial = _process_info(record.pid)
+        pid_start = initial[1] if initial else None
 
     signature = _log_signature(record.log_path)
     # Silence before this call counts too: date the last output from the log's mtime.
@@ -1071,7 +1076,8 @@ def wait_worker(
         timed_out = now - start >= wall_timeout_s
         stalled = not timed_out and now - last_output >= no_output_stall_s
         if timed_out or stalled:
-            kill_process_group(record.pgid)
+            if proc or owns_group(record.pid, record.pgid, pid_start):  # never a recycled group
+                kill_process_group(record.pgid)
             if proc:
                 proc.wait(timeout=5)
             break
