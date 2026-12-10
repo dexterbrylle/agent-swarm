@@ -1,0 +1,2 @@
+# Variant "current": the brief asw ships. No [prompts] table, so `asw spawn` uses the bundled
+# doctrine/worker.md and includes the ## Domains table, byte for byte as without this harness.

@@ -1,0 +1,5 @@
+# Variant "trimmed": a shorter worker doctrine and no ## Domains table.
+# worker_doctrine is relative to this file; run_eval.py writes it into the row's config as an absolute path.
+[prompts]
+worker_doctrine = "worker.md"
+include_domains = false

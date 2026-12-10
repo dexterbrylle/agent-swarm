@@ -1249,6 +1249,8 @@ def _make_worker_worktree(base_repo: Path, path: Path, branch: str, start_ref: s
 
 
 def cmd_spawn(args: argparse.Namespace) -> int:
+    from asw.policy import prompt_overrides
+
     validate_role(args.role)
     if (args.slice is None) == (args.slice_file is None):
         raise ValueError("Give exactly one of SLICE or --slice-file")
@@ -1257,7 +1259,11 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         state = _state_in(tx, args.mission_id)
         events = tx.events(args.mission_id)
     defaults = state.defaults
-    config = _config(args.config or defaults.get("config"))
+    config_path = args.config or defaults.get("config")
+    config = _config(config_path)
+    doctrine_path, include_domains = prompt_overrides(config, Path(config_path) if config_path else None)
+    doctrine = (doctrine_path.read_text(encoding="utf-8") if doctrine_path
+                else resources.default_doctrine_text("worker.md"))
     provider, model, effort = _resolve_spawn_model(args, config)
     configured = config.get("runtime", {}).get("dispatch_mode")
     dispatch = args.dispatch or ("herdr-core" if configured == "herdr-core" else "headless")
@@ -1304,11 +1310,11 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             args.role, domain, provider, model, config=config, effort=effort, worktree_path=work_dir,
         )
     prefix = build_shared_prefix(
-        resources.default_doctrine_text("worker.md"),
+        doctrine,
         redact_held_out(state.objective, spellings),
         redact_held_out(state.done_predicate, spellings),
         RESULT_CONTRACT,
-        to_canonical_json(config.get("domains", {})),
+        to_canonical_json(config.get("domains", {})) if include_domains else None,
     )
     result_path = (_mission_dir(store, args.mission_id) / "results" / f"{args.role}.json").resolve()
     result_path.parent.mkdir(parents=True, exist_ok=True)

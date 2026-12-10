@@ -1,0 +1,19 @@
+[domains.codebase_readonly]
+read_only = true
+capabilities = ["read", "search"]
+
+[domains.codebase_write]
+read_only = false
+capabilities = ["read", "search", "write_owned_source", "run_sandboxed_checks"]
+
+[domains.tests]
+read_only = false
+capabilities = ["read", "search", "write_owned_tests", "run_sandboxed_checks"]
+
+[domains.docs]
+read_only = false
+capabilities = ["read", "search", "write_owned_docs"]
+
+[domains.review]
+read_only = true
+capabilities = ["read", "search", "run_sandboxed_repro"]

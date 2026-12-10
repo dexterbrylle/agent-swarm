@@ -463,15 +463,47 @@ def build_shared_prefix(
     mission_objective: str,
     done_predicate: str,
     schema_contract: str,
-    domain_table: str,
+    domain_table: str | None,
 ) -> str:
-    return (
+    """The brief text every worker of a mission shares; ``domain_table=None`` omits ``## Domains``."""
+    prefix = (
         f"{worker_doctrine}\n\n"
         f"## Mission\n{mission_objective}\n\n"
         f"## Done predicate\n{done_predicate}\n\n"
-        f"## Result schema\n{schema_contract}\n\n"
-        f"## Domains\n{domain_table}\n"
+        f"## Result schema\n{schema_contract}\n"
     )
+    return prefix if domain_table is None else f"{prefix}\n## Domains\n{domain_table}\n"
+
+
+_PROMPT_KEYS = {"worker_doctrine", "include_domains"}
+
+
+def prompt_overrides(config: dict[str, Any], config_path: Path | None) -> tuple[Path | None, bool]:
+    """The optional ``[prompts]`` table: ``(worker_doctrine file or None, include_domains)``.
+
+    ``worker_doctrine`` replaces the bundled ``worker.md``; a relative path is read from the
+    config file's directory (the cwd when no config file was given). ``include_domains = false``
+    leaves ``## Domains`` out of the brief. Without the table the brief is unchanged.
+    """
+    table = config.get("prompts", {})
+    if not isinstance(table, dict):
+        raise ValueError("[prompts] must be a table")
+    if unknown := sorted(set(table) - _PROMPT_KEYS):
+        raise ValueError(f"Unknown [prompts] keys: {', '.join(unknown)}")
+    include = table.get("include_domains", True)
+    if not isinstance(include, bool):
+        raise ValueError("[prompts].include_domains must be true or false")
+    doctrine = table.get("worker_doctrine")
+    if doctrine is None:
+        return None, include
+    if not isinstance(doctrine, str) or not doctrine.strip():
+        raise ValueError("[prompts].worker_doctrine must be a file path")
+    path = Path(doctrine).expanduser()
+    if not path.is_absolute():
+        path = (Path(config_path).expanduser().resolve().parent if config_path else Path.cwd()) / path
+    if not path.is_file():
+        raise ValueError(f"[prompts].worker_doctrine is not a file: {path}")
+    return path.resolve(), include
 
 
 PACE_LINES = {
