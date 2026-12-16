@@ -1,572 +1,272 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>agent-swarm: local control plane for coding agents</title>
-<meta name="description" content="A local control plane for Claude Code, Codex, Antigravity, and Pi. Isolate worker worktrees, enforce agentswarm.toml models, require cross-vendor review, and pass four finish gates.">
-<link rel="canonical" href="https://agent-swarm.dexterbrylle.com/">
-<meta name="color-scheme" content="light">
-<meta name="theme-color" content="#ffffff">
-<meta property="og:type" content="website">
-<meta property="og:title" content="agent-swarm: local control plane for coding agents">
-<meta property="og:description" content="Coordinate Claude Code, Codex, Antigravity, and Pi on one repository with isolated worktrees, cross-vendor review, and four finish gates.">
-<meta property="og:url" content="https://agent-swarm.dexterbrylle.com/">
-<style>
-  :root {
-    --bg: #ffffff;
-    --surface: #f6f6f6;
-    --ink: #000000;
-    --muted: #595959;
-    --line: #e2e2e2;
-    --line-strong: #000000;
-    --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-  }
-
-  *, *::before, *::after {
-    box-sizing: border-box;
-  }
-
-  html {
-    -webkit-text-size-adjust: 100%;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    html {
-      scroll-behavior: smooth;
-    }
-  }
-
-  body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--ink);
-    font-family: var(--sans);
-    font-size: 1rem;
-    line-height: 1.65;
-    -webkit-font-smoothing: antialiased;
-  }
-
-  h1, h2, h3, p, ul, ol, dl, dd, pre {
-    margin: 0;
-  }
-
-  a {
-    color: var(--ink);
-    text-underline-offset: 0.2em;
-    text-decoration-thickness: 1px;
-  }
-
-  a:hover {
-    text-decoration-thickness: 2px;
-  }
-
-  :focus-visible {
-    outline: 2px solid var(--ink);
-    outline-offset: 3px;
-  }
-
-  code {
-    font-family: var(--mono);
-    font-size: 0.875em;
-    background: var(--surface);
-    padding: 0.12em 0.35em;
-    border-radius: 3px;
-  }
-
-  .wrap {
-    width: 100%;
-    max-width: 720px;
-    margin: 0 auto;
-    padding: 0 24px;
-  }
-
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-    border: 0;
-  }
-
-  .skip {
-    position: absolute;
-    left: 16px;
-    top: -100px;
-    z-index: 10;
-    background: var(--ink);
-    color: var(--bg);
-    text-decoration: none;
-    padding: 8px 14px;
-    font-size: 0.875rem;
-  }
-
-  .skip:focus {
-    top: 16px;
-  }
-
-  /* Header */
-  .site-head {
-    padding: 20px 0;
-    border-bottom: 1px solid var(--line);
-  }
-
-  .head-row {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px 24px;
-    flex-wrap: wrap;
-  }
-
-  .brand {
-    font-family: var(--mono);
-    font-size: 0.95rem;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    text-decoration: none;
-  }
-
-  .brand:hover {
-    text-decoration: underline;
-  }
-
-  .site-nav {
-    display: flex;
-    align-items: center;
-    gap: 20px;
-    font-size: 0.9rem;
-    flex-wrap: wrap;
-  }
-
-  .site-nav a {
-    color: var(--muted);
-    text-decoration: none;
-  }
-
-  .site-nav a:hover {
-    color: var(--ink);
-    text-decoration: underline;
-  }
-
-  .site-nav .nav-gh {
-    color: var(--ink);
-    font-weight: 600;
-  }
-
-  /* Hero */
-  .hero {
-    padding: clamp(48px, 8vw, 88px) 0 0;
-  }
-
-  h1 {
-    font-size: clamp(2rem, 5vw, 3rem);
-    line-height: 1.08;
-    letter-spacing: -0.03em;
-    font-weight: 700;
-    max-width: 18ch;
-  }
-
-  .lede {
-    margin-top: 20px;
-    max-width: 60ch;
-    color: var(--muted);
-    font-size: 1.05rem;
-  }
-
-  .lede + .lede {
-    margin-top: 12px;
-  }
-
-  .facts {
-    margin-top: 24px;
-    padding: 0;
-    list-style: none;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px 24px;
-    font-size: 0.875rem;
-    color: var(--muted);
-  }
-
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    margin-top: 28px;
-  }
-
-  .btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 10px 18px;
-    font-size: 0.92rem;
-    font-weight: 600;
-    text-decoration: none;
-    border: 1px solid var(--ink);
-    border-radius: 4px;
-  }
-
-  .btn-primary {
-    background: var(--ink);
-    color: var(--bg);
-  }
-
-  .btn-primary:hover {
-    background: #262626;
-    border-color: #262626;
-  }
-
-  .btn-secondary {
-    background: var(--bg);
-    color: var(--ink);
-  }
-
-  .btn-secondary:hover {
-    background: var(--surface);
-  }
-
-  /* Code blocks */
-  .code-block {
-    margin-top: 32px;
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    background: var(--surface);
-  }
-
-  .code-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--line);
-    font-size: 0.82rem;
-    color: var(--muted);
-  }
-
-  .code-block pre {
-    padding: 16px;
-    overflow-x: auto;
-    font-family: var(--mono);
-    font-size: 0.85rem;
-    line-height: 1.75;
-    color: var(--ink);
-  }
-
-  .code-block pre code {
-    background: none;
-    padding: 0;
-    border-radius: 0;
-    font-size: 1em;
-  }
-
-  .comment {
-    color: var(--muted);
-  }
-
-  .copy {
-    font-family: var(--sans);
-    font-size: 0.8rem;
-    font-weight: 600;
-    color: var(--ink);
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 3px;
-    padding: 3px 10px;
-    cursor: pointer;
-  }
-
-  .copy:hover {
-    border-color: var(--ink);
-  }
-
-  .copy[hidden] {
-    display: none;
-  }
-
-  .copy[data-state="done"] {
-    background: var(--ink);
-    border-color: var(--ink);
-    color: var(--bg);
-  }
-
-  /* Sections */
-  .section {
-    margin-top: clamp(56px, 8vw, 84px);
-    padding-top: 28px;
-    border-top: 1px solid var(--line);
-  }
-
-  h2 {
-    font-size: 1.35rem;
-    line-height: 1.25;
-    letter-spacing: -0.02em;
-    font-weight: 700;
-  }
-
-  .section-intro {
-    margin-top: 10px;
-    color: var(--muted);
-    max-width: 60ch;
-  }
-
-  .rows {
-    margin-top: 24px;
-  }
-
-  .row {
-    display: grid;
-    grid-template-columns: minmax(150px, 190px) minmax(0, 1fr);
-    gap: 6px 24px;
-    padding: 14px 0;
-    border-top: 1px solid var(--line);
-  }
-
-  .row:last-child {
-    border-bottom: 1px solid var(--line);
-  }
-
-  .row dt {
-    font-weight: 600;
-    font-size: 0.95rem;
-  }
-
-  .row dd {
-    color: var(--muted);
-    font-size: 0.95rem;
-  }
-
-  .steps {
-    margin: 20px 0 0;
-    padding-left: 20px;
-    display: grid;
-    gap: 8px;
-    color: var(--muted);
-    font-size: 0.95rem;
-  }
-
-  .note {
-    margin-top: 14px;
-    font-size: 0.9rem;
-    color: var(--muted);
-  }
-
-  .copy-error {
-    margin-top: 10px;
-    font-size: 0.875rem;
-    color: var(--ink);
-  }
-
-  .copy-error[hidden] {
-    display: none;
-  }
-
-  @media (max-width: 620px) {
-    .row {
-      grid-template-columns: 1fr;
-    }
-  }
-
-  /* Footer */
-  .site-foot {
-    margin-top: clamp(56px, 8vw, 88px);
-    padding: 24px 0 44px;
-    border-top: 1px solid var(--line);
-    font-size: 0.875rem;
-    color: var(--muted);
-  }
-
-  .foot-row {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    gap: 10px 24px;
-  }
-
-  .foot-links {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px 18px;
-  }
-
-  .foot-links a {
-    color: var(--muted);
-  }
-
-  .foot-links a:hover {
-    color: var(--ink);
-  }
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Swarm — One repo. Multiple agents.</title>
+  <meta name="description" content="Run Claude Code, Codex, Antigravity, and Pi in parallel on one repository. Isolate each writer in a Git worktree and verify changes with four finish gates.">
+  <link rel="canonical" href="https://agent-swarm.dexterbrylle.com/">
+  <link rel="icon" type="image/png" sizes="32x32" href="scout-32.png">
+  <link rel="icon" type="image/svg+xml" href="scout.svg">
+  <link rel="apple-touch-icon" href="scout-180.png">
+  <meta name="theme-color" content="#ffffff">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Agent Swarm">
+  <meta property="og:title" content="Agent Swarm — One repo. Multiple agents.">
+  <meta property="og:description" content="Run Claude Code, Codex, Antigravity, and Pi in parallel on one repository. Isolate each writer in a Git worktree and verify changes with four finish gates.">
+  <meta property="og:url" content="https://agent-swarm.dexterbrylle.com/">
+  <meta property="og:image" content="https://agent-swarm.dexterbrylle.com/share.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Scout, a folded gradient bee, gathers two streams of particles above the Agent Swarm wordmark.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Agent Swarm — One repo. Multiple agents.">
+  <meta name="twitter:description" content="Run Claude Code, Codex, Antigravity, and Pi in parallel on one repository. Isolate each writer in a Git worktree and verify changes with four finish gates.">
+  <meta name="twitter:image" content="https://agent-swarm.dexterbrylle.com/share.png">
+  <meta name="twitter:image:alt" content="Agent Swarm — One repo. Multiple agents.">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+  <script defer src="swarm.js"></script>
 </head>
 <body id="top">
 <a class="skip" href="#main">Skip to content</a>
-
-<header class="site-head">
-  <div class="wrap head-row">
-    <a class="brand" href="#top">agent-swarm</a>
-    <nav class="site-nav" aria-label="Primary">
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="#top"><img src="scout.svg" width="34" height="34" alt="">agent-swarm</a>
+    <nav aria-label="Main">
       <a href="#how">How it works</a>
       <a href="#gates">Finish gates</a>
+      <a href="#commands">Commands</a>
       <a href="#install">Install</a>
-      <a class="nav-gh" href="https://github.com/dexterbrylle/agent-swarm">GitHub</a>
     </nav>
+    <a class="nav-gh" href="https://github.com/dexterbrylle/agent-swarm"><svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 0a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.9 2.8 1.4 3.5 1.1.1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6A4.7 4.7 0 0 1 5.6 8C5.5 7.7 5 6.4 5.7 4.6c0 0 1-.3 3.3 1.3a11.5 11.5 0 0 1 6 0c2.3-1.6 3.3-1.3 3.3-1.3.7 1.8.2 3.1.1 3.4a4.7 4.7 0 0 1 1.3 3.4c0 4.7-2.8 5.7-5.5 6 .5.4.8 1.1.8 2.2v3.2c0 .3.2.7.8.6A12 12 0 0 0 12 0Z"/></svg>GitHub</a>
   </div>
 </header>
-
-<main id="main" class="wrap">
-  <section class="hero" aria-labelledby="hero-title">
-    <h1 id="hero-title">Coordinate coding agents on one repository.</h1>
-    <p class="lede"><code>agent-swarm</code> is a local control plane for Claude Code, Codex, Antigravity, and Pi. It puts each worker in its own git worktree, enforces the models and effort in <code>agentswarm.toml</code>, and checks locked held-out tests before a mission closes.</p>
-    <p class="lede">It runs in pure Python with SQLite WAL and zero runtime dependencies. You can use a single CLI such as Claude Code, or add a second CLI such as Codex for cross-vendor review.</p>
-    <ul class="facts" aria-label="Project facts">
-      <li>9 standard-library modules</li>
-      <li>0 runtime dependencies</li>
-      <li>11 invariants</li>
-      <li>730 tests</li>
-    </ul>
-    <div class="actions">
-      <a class="btn btn-primary" href="#install">Install from source</a>
-      <a class="btn btn-secondary" href="https://github.com/dexterbrylle/agent-swarm">View on GitHub</a>
+<main id="main">
+  <section class="hero" aria-labelledby="title">
+    <div class="flight" aria-hidden="true">
+      <canvas></canvas>
+      <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">
+  <defs>
+    <linearGradient id="spectrum" gradientUnits="userSpaceOnUse" x1="7" y1="15" x2="92" y2="52">
+      <stop offset="0" stop-color="#D9704F"/>
+      <stop offset=".28" stop-color="#F44B69"/>
+      <stop offset=".55" stop-color="#7746EE"/>
+      <stop offset=".8" stop-color="#1275F7"/>
+      <stop offset="1" stop-color="#29B8FA"/>
+    </linearGradient>
+  </defs>
+  <g fill="url(#spectrum)">
+    <path d="M48 2 61 10V25L48 33 35 25V10Z"/>
+    <g class="left-wing">
+      <path d="M1 10 42 38V58L12 44Z"/>
+      <path fill="#4c003b" opacity=".2" d="M1 10 42 58 12 44Z"/>
+    </g>
+    <g class="right-wing">
+      <path d="M95 10 54 38V58L84 44Z"/>
+      <path fill="#030e72" opacity=".24" d="M95 10 54 58 84 44Z"/>
+    </g>
+    <path d="M21 55 48 68 75 55 70 69 48 79 26 69ZM33 79 48 86 63 79 48 95Z"/>
+  </g>
+</svg>
     </div>
-
-    <div class="code-block">
-      <div class="code-head">
-        <span>Complete mission</span>
-        <button class="copy" type="button" hidden data-copy="mission-cmd">Copy</button>
+    <div class="wrap">
+      <h1 id="title">One repo. <span>Multiple agents.</span></h1>
+      <p>Run coding agents in parallel on your machine. Isolate changes in Git worktrees, review across providers, and verify each fix.</p>
+      <div class="actions">
+        <a class="button primary" href="#install"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5l7 7-7 7m10 0h8"/></svg> Get started</a>
+        <a class="button" href="https://github.com/dexterbrylle/agent-swarm#readme"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg> Read the docs</a>
       </div>
-<pre id="mission-cmd" tabindex="0"><code>asw start "Fix token race" --done "Held-out G3 passes" --check repro \
-	--held-out tests/test_auth.py --test "pytest -q"
-asw spawn coder "Fix race in src/auth.py" --write --provider openai
+    </div>
+    <button type="button" id="motion" hidden aria-label="Pause animation">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path class="pause" d="M4 3h3v10H4zM9 3h3v10H9z"/>
+        <path class="play" d="M4 2l10 6-10 6z"/>
+      </svg>
+    </button>
+  </section>
+  <div class="providers">
+    <div class="wrap">
+      <span>Works with</span>
+      <strong><svg viewBox="-15 -15 30 30" stroke="#d5714d" stroke-width="3.6" aria-hidden="true"><path d="M-15 0H15M0-15V15M-13-7.5 13 7.5M-7.5-13 7.5 13M-13 7.5 13-7.5M-7.5 13 7.5-13"/></svg>Claude Code</strong>
+      <strong><svg viewBox="0 0 32 32" fill="none" stroke="#147df5" stroke-width="3" aria-hidden="true"><path d="M10 27a8 8 0 0 1-4-15 11 11 0 0 1 21 2 7 7 0 0 1-4 13Z"/><path d="m9 12 5 5-5 5m7-1h6"/></svg>Codex</strong>
+      <strong><svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="agy" x2="1" y2=".2"><stop stop-color="#3990ff"/><stop offset=".4" stop-color="#5045f4"/><stop offset=".67" stop-color="#f24651"/><stop offset="1" stop-color="#ffac37"/></linearGradient></defs><path fill="url(#agy)" d="M0 26C10 24 7 4 16 4s6 20 16 22c-13 1-11-13-16-13S13 27 0 26"/></svg>Antigravity</strong>
+      <strong><svg viewBox="0 0 28 28" fill="currentColor" aria-hidden="true"><path d="M2 4h24v5h-3v15h-5V9h-7v15H6V9H2Z"/></svg>Pi</strong>
+    </div>
+  </div>
+
+  <section class="wrap block" id="how">
+    <div class="heading">
+      <h2>How it works</h2>
+      <p>Each mission has a goal, a checklist, and a local SQLite ledger. The <code>asw</code> CLI records every step in <code>.agent-swarm/ledger.db</code> using only the Python standard library.</p>
+    </div>
+    <div class="demo">
+      <div class="steps">
+        <div>
+          <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4zM8 12l3 3 5-6"/></svg>
+          <h3>Define the goal</h3>
+          <p>Set the checks up front. Lock a copy of the tests outside the workers’ directories.</p>
+        </div>
+        <div>
+          <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v14a2.5 2.5 0 1 0 .1 0M6 15c0-7 12-1 12-9a2.5 2.5 0 1 0-.1 0"/></svg>
+          <h3>Split the work</h3>
+          <p>Each writer gets its own branch and worktree. Set models and effort by role in <code>agentswarm.toml</code>. With two providers, assign a different one to review.</p>
+        </div>
+        <div>
+          <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l9 4v5q0 7-9 11-9-4-9-11V6zM8 12l3 3 5-6"/></svg>
+          <h3>Verify the fix</h3>
+          <p>Replay the same check on both versions. A fix passes when the check fails on the original and succeeds on the worker’s branch.</p>
+        </div>
+      </div>
+      <div class="terminal">
+        <div class="topline"><span>Example mission</span><button type="button" hidden data-copy="mission">Copy</button></div>
+        <pre tabindex="0" id="mission"><code><span># Lock the regression test</span>
+asw start "Fix token race" --check repro \
+  --done "Held-out G3 passes" \
+  --held-out tests/test_auth.py --test "pytest -q"
+
+<span># Launch a writer and collect its result</span>
+asw spawn coder "Fix race in src/auth.py" \
+  --write --provider openai
 asw collect coder
+
+<span># Replay the check before merging</span>
 asw verify coder repro "pytest -q tests/test_auth.py"
 git merge --no-edit fix-token-race/coder
 asw finish</code></pre>
+      </div>
     </div>
   </section>
-
-  <section class="section" id="how" aria-labelledby="how-title">
-    <h2 id="how-title">How it works</h2>
-    <p class="section-intro"><code>asw</code> is not a model and runs no background server. Each command performs one step, prints JSON, and appends state changes to <code>.squad/ledger.db</code>.</p>
-    <dl class="rows">
-      <div class="row">
-        <dt>Isolated worktrees</dt>
-        <dd><code>asw spawn --write</code> creates a separate git worktree, branch, temp directory, and port offset for each writer.</dd>
-      </div>
-      <div class="row">
-        <dt>Enforced model config</dt>
-        <dd><code>agentswarm.toml</code> sets the model and effort for each role. <code>agent-swarm</code> and <code>asw spawn</code> apply those settings, <code>asw doctor</code> validates them, and the ledger records them.</dd>
-      </div>
-      <div class="row">
-        <dt>Cross-vendor review</dt>
-        <dd>When you install two CLIs from different providers, <code>asw</code> refuses a reviewer that matches the author provider family before launch.</dd>
-      </div>
-      <div class="row">
-        <dt>Replayed evidence</dt>
-        <dd><code>asw verify</code> runs each code check on the base tree and the head tree without calling a model. A claim passes only when it fails on base and passes on head.</dd>
-      </div>
+  <section class="wrap block" id="gates">
+    <div class="heading">
+      <h2>Four finish gates</h2>
+      <p>After you merge, <code>asw finish</code> checks the integrated result. If any gate fails, the command exits with code 1 and keeps the mission open.</p>
+    </div>
+    <dl class="gates">
+      <div><dt><span>G1</span>Liveness</dt><dd>All workers have stopped. No process groups from the mission are still running.</dd></div>
+      <div><dt><span>G2</span>Coverage</dt><dd>Every required checklist item is resolved, and no claim remains inconclusive.</dd></div>
+      <div><dt><span>G3</span>Integrity</dt><dd>Locked tests pass on a clean base with only permitted changes. Edits to test runners or symlinks fail this check.</dd></div>
+      <div><dt><span>G4</span>Evidence</dt><dd>Every verified claim has replay output or a pinned artifact hash and time window.</dd></div>
     </dl>
   </section>
-
-  <section class="section" id="gates" aria-labelledby="gates-title">
-    <h2 id="gates-title">Four finish gates</h2>
-    <p class="section-intro"><code>asw finish</code> checks four gates before it marks a mission finished. If any gate fails, the command exits 1 and the mission stays active.</p>
-    <dl class="rows">
-      <div class="row">
-        <dt>G1 Liveness</dt>
-        <dd>Zero spawning or running workers remain in the ledger, and zero mission process groups remain alive on the host.</dd>
+  <section class="wrap command-block" aria-label="Command reference">
+    <details id="commands">
+      <summary><h2>Command reference</h2><span>14 commands</span></summary>
+      <div class="reference">
+        <p>Run <code>asw --help</code> for the public list or add <code>--help</code> to any command for its flags. Examples assume a sample repository with an auth test.</p>
+        <input hidden type="search" aria-label="Filter commands" placeholder="Filter by name or task">
+        <p id="none" role="status" hidden>No matching commands. Try “worker” or “status”.</p>
+        <div class="group">
+          <h3>Setup and launch</h3>
+          <div class="command">
+            <code>asw doctor</code>
+            <div><p>Check local CLIs, configuration, skills, and SQLite support.</p><samp>asw doctor</samp></div>
+          </div>
+          <div class="command">
+            <code>asw install-skills</code>
+            <div><p>Link the Agent Swarm skill to installed agent CLIs. Preview the links first.</p><samp>asw install-skills --dry-run</samp></div>
+          </div>
+          <div class="command">
+            <code>agent-swarm</code>
+            <div><p>Open a lead agent and a live status pane in Herdr. Preview the layout without launching it.</p><samp>agent-swarm --lead codex --dry-run "Fix token race"</samp></div>
+          </div>
+        </div>
+        <div class="group">
+          <h3>Mission and workers</h3>
+          <div class="command">
+            <code>asw start</code>
+            <div><p>Set the objective, completion criteria, and checks. Use --amend to update a mission.</p><samp>asw start "Fix token race" --done "Auth tests pass" --check repro --held-out tests/test_auth.py --test "pytest -q"</samp></div>
+          </div>
+          <div class="command">
+            <code>asw spawn</code>
+            <div><p>Launch a worker. Use --write for an isolated branch and worktree.</p><samp>asw spawn coder "Fix race in src/auth.py" --write --provider openai</samp></div>
+          </div>
+          <div class="command">
+            <code>asw status</code>
+            <div><p>Inspect the mission. Use --events for history or --watch for live updates.</p><samp>asw status --watch</samp></div>
+          </div>
+          <div class="command">
+            <code>asw collect</code>
+            <div><p>Wait for a worker and record the result or failure.</p><samp>asw collect coder</samp></div>
+          </div>
+          <div class="command">
+            <code>asw decide</code>
+            <div><p>Record the lead’s decision, reasoning, evidence, and result.</p><samp>asw decide --role lead --what "Keep the lock" --why "Concurrent refreshes" --evidence "Auth test" --result "Accepted"</samp></div>
+          </div>
+          <div class="command">
+            <code>asw reap</code>
+            <div><p>Stop a worker. The --abort option stops the mission and removes its worktrees.</p><samp>asw reap --role coder</samp></div>
+          </div>
+        </div>
+        <div class="group">
+          <h3>Verification and completion</h3>
+          <div class="command">
+            <code>asw verify</code>
+            <div><p>Replay a claim against the original and changed trees.</p><samp>asw verify coder repro "pytest -q tests/test_auth.py"</samp></div>
+          </div>
+          <div class="command">
+            <code>asw resolve</code>
+            <div><p>Mark a checklist item as resolved by its ID.</p><samp>asw resolve write-docs</samp></div>
+          </div>
+          <div class="command">
+            <code>asw finish</code>
+            <div><p>Run all four finish gates and close the mission if they pass.</p><samp>asw finish</samp></div>
+          </div>
+        </div>
+        <div class="group">
+          <h3>Utilities omitted from the main help list</h3>
+          <div class="command">
+            <code>asw watch</code>
+            <div><p>Display the same dashboard as asw status --watch. Use --once for one snapshot.</p><samp>asw watch --once</samp></div>
+          </div>
+          <div class="command">
+            <code>asw scrub</code>
+            <div><p>Remove vendor labels from text or a file for blind comparisons.</p><samp>asw scrub --text "Review from OpenAI"</samp></div>
+          </div>
+        </div>
       </div>
-      <div class="row">
-        <dt>G2 Coverage</dt>
-        <dd>Every required checklist row is resolved, and zero claims remain inconclusive.</dd>
-      </div>
-      <div class="row">
-        <dt>G3 Integrity</dt>
-        <dd><code>asw</code> copies the clean base tree, applies only changes that match <code>--allowed-prefix</code> (directory prefixes or exact file paths), overlays the locked held-out bundle, and runs the test command. Any edit to runner files or symlinks fails this gate.</dd>
-      </div>
-      <div class="row">
-        <dt>G4 Evidence</dt>
-        <dd>Every verified claim has an <code>asw verify</code> event with either base-and-head replay output or a pinned SHA-256 artifact hash and time window.</dd>
-      </div>
-    </dl>
+    </details>
   </section>
-
-  <section class="section" id="install" aria-labelledby="install-title">
-    <h2 id="install-title">Install and run the demo</h2>
-    <p class="section-intro">You need Python 3.10 or newer, <code>uv</code>, and <code>git</code>. The offline demo uses scripted workers and needs no agent CLI or tokens. Live missions need at least one CLI on <code>PATH</code>: <code>claude</code>, <code>codex</code>, <code>agy</code>, or <code>pi</code>. Herdr is optional.</p>
-
-    <div class="code-block">
-      <div class="code-head">
-        <span>Shell</span>
-        <button class="copy" type="button" hidden data-copy="install-cmd">Copy</button>
-      </div>
-<pre id="install-cmd" tabindex="0"><code>git clone https://github.com/dexterbrylle/agent-swarm.git
+  <section class="wrap block" id="install">
+    <div class="heading">
+      <h2>Get started</h2>
+      <p>You’ll need Python 3.10 or newer, Git, and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>. Try the offline demo with scripted workers before connecting an agent CLI.</p>
+    </div>
+    <div class="install-row">
+      <div><h3>Install from source</h3><p>Run these commands in your terminal. Keep the checkout in place for the editable install.</p></div>
+      <div class="terminal">
+        <div class="topline"><span>Shell</span><button type="button" hidden data-copy="setup">Copy</button></div>
+        <pre tabindex="0" id="setup"><code>git clone https://github.com/dexterbrylle/agent-swarm.git
 cd agent-swarm
 uv sync
-uv tool install --editable .
-asw install-skills
-asw doctor
-
-<span class="comment"># Run the offline demo with scripted workers and zero token cost</span>
-uv run bash examples/two-minute-demo/run_demo.sh --fast</code></pre>
+uv tool install --editable .</code></pre>
+      </div>
     </div>
-
-    <ol class="steps">
-      <li>Run <code>asw doctor</code> to verify your CLIs, local SQLite WAL support, and <code>agentswarm.toml</code>.</li>
-      <li>Run the offline demo to see <code>start</code>, <code>spawn</code>, <code>collect</code>, <code>verify</code>, and <code>finish</code> on a seeded repository.</li>
-      <li>Read <a href="https://github.com/dexterbrylle/agent-swarm#use-in-other-projects">use in other projects</a> to run missions in your own repository.</li>
-    </ol>
-    <p class="copy-error" id="copy-error" hidden>Clipboard access is blocked here. Select the commands above and copy them manually.</p>
-    <p class="sr-only" role="status" aria-live="polite" id="copy-status"></p>
+    <div class="install-row">
+      <div><h3>Run the offline demo</h3><p>From the same directory, watch a sample mission run through all four gates without spending tokens.</p></div>
+      <div class="terminal">
+        <div class="topline"><span>Shell</span><button type="button" hidden data-copy="offline">Copy</button></div>
+        <pre tabindex="0" id="offline"><code>uv run bash examples/two-minute-demo/run_demo.sh --fast</code></pre>
+      </div>
+    </div>
+    <div class="install-row">
+      <div><h3>Connect your agents</h3><p>For live missions, install at least one supported CLI. Link the skill and check your setup, then <a href="https://github.com/dexterbrylle/agent-swarm#use-in-other-projects">open your own repository</a>. Herdr is optional.</p></div>
+      <div class="terminal">
+        <div class="topline"><span>Shell</span><button type="button" hidden data-copy="live">Copy</button></div>
+        <pre tabindex="0" id="live"><code>asw install-skills
+asw doctor</code></pre>
+      </div>
+    </div>
   </section>
 </main>
-
-<footer class="site-foot">
-  <div class="wrap foot-row">
-    <p>MIT license. Copyright 2026 Dexter Brylle.</p>
-    <p class="foot-links">
-      <a href="https://github.com/dexterbrylle/agent-swarm">GitHub</a>
-      <a href="https://github.com/dexterbrylle/agent-swarm#readme">README</a>
-    </p>
-  </div>
+<footer class="wrap">
+  <a class="brand" href="#top"><img src="scout.svg" width="34" height="34" alt="">agent-swarm</a>
+  <span>MIT license · © 2026 Dexter Brylle</span>
+  <a href="https://github.com/dexterbrylle/agent-swarm">GitHub</a>
+  <a href="https://github.com/dexterbrylle/agent-swarm#readme">Docs</a>
+  <a href="share.png">Share card</a>
 </footer>
-
-<script>
-(function () {
-  var buttons = document.querySelectorAll('[data-copy]');
-  var status = document.getElementById('copy-status');
-  var error = document.getElementById('copy-error');
-  if (!buttons.length || !status || !error) return;
-  if (!(navigator.clipboard && window.isSecureContext)) return;
-
-  buttons.forEach(function (btn) {
-    btn.hidden = false;
-    var label = btn.textContent;
-    btn.addEventListener('click', function () {
-      var src = document.getElementById(btn.getAttribute('data-copy'));
-      if (!src) return;
-      navigator.clipboard.writeText(src.textContent).then(function () {
-        btn.textContent = 'Copied';
-        btn.setAttribute('data-state', 'done');
-        status.textContent = 'Commands copied to clipboard.';
-        setTimeout(function () {
-          btn.textContent = label;
-          btn.removeAttribute('data-state');
-          status.textContent = '';
-        }, 1800);
-      }).catch(function () {
-        error.hidden = false;
-        status.textContent = 'Copy failed. Select the commands and copy manually.';
-      });
-    });
-  });
-})();
-</script>
+<output role="status"></output>
 </body>
 </html>
