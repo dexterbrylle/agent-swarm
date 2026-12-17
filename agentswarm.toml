@@ -4,6 +4,12 @@ worktree_root = "~/.local/share/agent-swarm/worktrees"
 default_lead = "claude"
 dispatch_mode = "headless" # Valid modes: "headless", "herdr-core", and "interactive".
 
+# Environment passed to workers and to replay/G3 runs, by variable name. Values are never stored.
+# [env]
+# passthrough = ["MY_PROJECT_VAR"]        # every worker and every verification run
+# [env.harness]
+# codex = ["MY_CODEX_ONLY_VAR"]           # one worker CLI only
+
 [harnesses]
 anthropic = "claude"
 openai = "codex"
@@ -24,8 +30,8 @@ effort = "medium"
 
 [roles.worker]
 provider_family = "anthropic"
-model = "claude-sonnet-5-5"
-effort = "high"
+model = "gpt-6.2-sol"
+effort = "medium"
 
 [roles.challenger]
 provider_family = "google"
@@ -33,9 +39,9 @@ model = "gemini-4-neon-high"
 effort = "high"
 
 [roles.judge]
-provider_family = "openai"
-model = "gpt-6.2-sol"
-effort = "low"
+provider_family = "google"
+model = "gemini-4-neon-high"
+effort = "high"
 
 [panels]
 arena = ["anthropic", "openai", "deepseek"]
@@ -109,7 +115,7 @@ model = "gpt-6.2-sol"
 effort = "low"
 
 [roles.worker.models.google]
-model = "gemini-4-hydrogen-high"
+model = "claude-sonnet-5-5-high"
 effort = "high"
 
 [roles.worker.models.deepseek]

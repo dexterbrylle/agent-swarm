@@ -84,7 +84,7 @@ def test_fake_grid(isolated, tmp_path):
     assert table[1] == "| " + " | ".join("---" for _ in COLUMNS) + " |"
     assert table[2:] == ["| " + " | ".join(str(row[key]) for key in COLUMNS) + " |" for row in rows]
 
-    missions = list(out.glob("run-*/*/*/*/.squad/eval/result.json"))
+    missions = list(out.glob("run-*/*/*/*/.agent-swarm/eval/result.json"))
     assert len(missions) == 48
     for path in missions:
         result = json.loads(path.read_text())

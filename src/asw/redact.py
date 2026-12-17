@@ -1,0 +1,778 @@
+"""Centralized sensitive-data detection and redaction boundary (stdlib only).
+
+Detects both live/synthetic credential values present in the environment and recognizable
+credential patterns (API keys, tokens, private keys, auth headers, URL userinfo), without
+corrupting ordinary values, short strings, commit hashes, or legitimate verification evidence.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+from base64 import b64decode
+from bisect import bisect_right
+from dataclasses import is_dataclass, replace
+from functools import lru_cache
+from typing import Any, Iterator, Mapping
+from urllib.parse import quote, unquote
+
+REDACTED_SECRET = "[REDACTED_SECRET]"
+MIN_SECRET_VALUE_LEN = 8
+
+KNOWN_CREDENTIAL_ENV_VARS = frozenset({
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "PI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AZURE_OPENAI_API_KEY",
+    "COHERE_API_KEY",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITLAB_TOKEN",
+    "NPM_TOKEN",
+    "PYPI_TOKEN",
+    "DOCKER_AUTH_CONFIG",
+    "NETRC",
+    "OPENAI_KEY",
+    "ANTHROPIC_KEY",
+    "STRIPE_KEY",
+    "SLACK_WEBHOOK_URL",
+})
+
+_NON_SECRET_ENV_VARS = frozenset({
+    "ASW_MISSION_ID",
+    "ASW_ROLE",
+    "ASW_SPAWN_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "PI_CODING_AGENT_DIR",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUD_ML_REGION",
+    "PI_BASE_URL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_TTY",
+    "TERM",
+    "COLORTERM",
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "PWD",
+    "OLDPWD",
+})
+
+# A name is sensitive when it ends in one of these, or is one of them without the leading underscore.
+# No bare ``_KEY`` or ``_TOKENS``: CACHE_KEY and MAX_OUTPUT_TOKENS hold ordinary values, and a sensitive
+# name also makes its value a redaction target.
+_SECRET_NAME_SUFFIXES = (
+    "_API_KEY",
+    "APIKEY",
+    "_SECRET",
+    "_SECRETS",
+    "_SECRET_KEY",
+    "_ACCESS_KEY",
+    "_PRIVATE_KEY",
+    "_SIGNING_KEY",
+    "_ENCRYPTION_KEY",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "_PASS",
+    "_PWD",
+    "_PAT",
+    "_TOKEN",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_DSN",
+    "_CONNECTION_STRING",
+    "_DATABASE_URL",
+    "SECRET_KEY_BASE",
+    "MONGODB_URI",
+    "MONGO_URL",
+    "REDIS_URL",
+)
+_SECRET_BARE_NAMES = frozenset(s.lstrip("_") for s in _SECRET_NAME_SUFFIXES) - {"PWD", "PASS", "PAT"}
+_LOCATION_SUFFIXES = ("_DSN", "_CONNECTION_STRING", "DATABASE_URL", "MONGODB_URI", "MONGO_URL", "REDIS_URL")
+# Defaults and plain words that also occur in paths and prose. Matching them everywhere would destroy ordinary
+# text and recorded paths while hiding nothing; where one is assigned to a name or sits in a URL it is still found.
+_WEAK_VALUE = re.compile(r"[a-z]{1,10}|(?:postgres|password|changeme|localhost|development)[0-9]{0,3}|[0-9]{1,8}")
+_TRAILING_NUMBER_RE = re.compile(r"_?[0-9]+$")
+
+# Patterns start with a literal and are tried only when that literal occurs, so ordinary output costs a few
+# substring searches. A token must not continue a longer word, but may follow a JSON escape (``\n``) or an
+# ANSI colour (``[31m``), both of which end in a letter.
+
+
+def _token_re(literal: str, rest: str) -> re.Pattern[str]:
+    lit = re.escape(literal)
+    return re.compile(
+        rf"{lit}(?:(?<![A-Za-z0-9_]{lit})|(?<=\\[nrtbf]{lit})|(?<=[0-9;\[]m{lit})){rest}"
+    )
+
+
+_TOKENS = tuple((literal, _token_re(literal, rest)) for literal, rest in (
+    ("sk-", r"[A-Za-z0-9_-]{20,}"),
+    ("sk-ant-", r"[A-Za-z0-9_-]{10,}"),
+    ("AIza", r"[0-9A-Za-z_-]{20,}"),
+    *((f"gh{kind}_", r"[A-Za-z0-9]{20,}") for kind in "pousr"),
+    ("github_pat_", r"[A-Za-z0-9_]{20,}"),
+    ("glpat-", r"[A-Za-z0-9_-]{20,}"),
+    ("AKIA", r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    ("ASIA", r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    ("xox", r"[baprs]-[A-Za-z0-9-]{10,}"),
+    ("hf_", r"[A-Za-z0-9]{16,}"),
+    *((f"{kind}k_{mode}_", r"[A-Za-z0-9]{16,}") for kind in "sr" for mode in ("live", "test")),
+    ("npm_", r"[A-Za-z0-9]{30,}"),
+    ("pypi-", r"[A-Za-z0-9_-]{40,}"),
+))
+PEM_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9 ]{1,40} )?PRIVATE KEY(?: BLOCK)?-----")
+PEM_END_RE = re.compile(r"-----END (?:[A-Z0-9 ]{1,40} )?PRIVATE KEY(?: BLOCK)?-----")
+_PEM_BREAK = re.compile(r"[ \t]*(?:\\+[nr]|[\r\n])+")  # real or escaped line breaks
+_PEM_TRAILING_SPACE = re.compile(r"[ \t]*\Z")
+
+
+def _osc_end(text: str, start: int) -> int | None:
+    """End of an OSC sequence's body (after BEL or ST), or None if it never ends."""
+    index, length = start, len(text)
+    while index < length:
+        char = text[index]
+        if char in ("\x07", "\x9c"):
+            return index + 1
+        if char == "\x1b" and index + 1 < length and text[index + 1] == "\\":
+            return index + 2
+        index += 1
+    return None
+
+
+def _sequence_ranges(text: str) -> list[tuple[int, int]]:
+    """Complete CSI and OSC sequences in ``text``. Each character is visited once, even when unfinished."""
+    ranges: list[tuple[int, int]] = []
+    index, length = 0, len(text)
+    osc_has_no_end = False
+    while index < length:
+        char = text[index]
+        if char == "\x1b" and index + 1 < length and text[index + 1] in "[]":
+            start, kind, body = index, text[index + 1], index + 2
+        elif char in ("\x9b", "\x9d"):
+            start, kind, body = index, "[" if char == "\x9b" else "]", index + 1
+        else:
+            index += 1
+            continue
+        if kind == "[":
+            end = body
+            while end < length and "\x30" <= text[end] <= "\x3f":
+                end += 1
+            while end < length and "\x20" <= text[end] <= "\x2f":
+                end += 1
+            if end < length and "\x40" <= text[end] <= "\x7e":
+                ranges.append((start, end + 1))
+                index = end + 1
+            else:
+                index += 1
+            continue
+        if osc_has_no_end:
+            index += 1
+            continue
+        end = _osc_end(text, body)
+        if end is None:
+            osc_has_no_end = True
+            index += 1
+        else:
+            ranges.append((start, end))
+            index = end
+    return ranges
+
+
+def _delete_ranges(text: str, ranges: list[tuple[int, int]]) -> tuple[str, Any]:
+    """Remove sorted, disjoint ranges, mapping each kept character back to its original position."""
+    if not ranges:
+        return text, None
+    parts: list[str] = []
+    offsets: list[int] = []
+    removed: list[int] = []
+    position = size = 0
+    for start, end in ranges:
+        parts.append(text[position:start])
+        offsets.append(start - size)
+        size += end - start
+        removed.append(size)
+        position = end
+    parts.append(text[position:])
+
+    def original(index: int) -> int:
+        slot = bisect_right(offsets, index)
+        return index + (removed[slot - 1] if slot else 0)
+
+    return "".join(parts), original
+
+
+def _strip_sequences(text: str) -> str:
+    if "\x1b" not in text and "\x9b" not in text and "\x9d" not in text:
+        return text
+    return _delete_ranges(text, _sequence_ranges(text))[0]
+_SK_MIXED_CASE_OR_DIGIT = re.compile(r"[0-9A-Z]")
+_PEM_BODY = r"(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[A-Za-z0-9,:. ()/-]*|[A-Za-z0-9+/=]+)?"
+_PEM_ONE_LINE = re.compile(r"(?:[ \t]+[A-Za-z0-9+/=]+)*[ \t]*" + PEM_END_RE.pattern)
+_PEM_LONG_RUN = re.compile(r"[^\r\n\\\"']{0,300}?[A-Za-z0-9+/=]{40,}")
+# A header names itself; on its own, "bearer" needs a value with a digit and "basic" one that decodes.
+_AUTH_RE = re.compile(
+    r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(?:Authorization\s{0,8}(?:\\*[\"'])?\s{0,8}[:=]\s{0,8}(?:\\*[\"'])?\s{0,8}"
+    r"(?:Bearer|Basic|Token|ApiKey)\s{1,8}|(Bearer|Basic)\s{1,8}(?=[a-z._~+/-]*[0-9=]))([a-z0-9._~+/=-]{12,})"
+)
+# Not a port in a list, as in ``http://localhost:3000,admin@example.com``.
+_URL_USERINFO_RE = re.compile(r"://(?![^:\s/@]*:[0-9]+,)([^:\s/@\"'<>\\]*:[^@\s/\"'<>]+"
+                              r"|(?=[^@\s/]*[0-9])[A-Za-z0-9_.~-]{16,})@")
+_JWT_RE = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+_JWT_START = _token_re("eyJ", r"[A-Za-z0-9_-]{8}")
+# A JSON escape ends a value, except an escaped backslash, which belongs to it, and never starts one.
+_VALUE = r"(?!\\+[nrtbfu])(?:[^\"'\s,;}\]\\]|\\\\(?!\\{0,32}[\"'])|\\(?=[^nrtbfu\"'\\\s])){6,}"
+_ASSIGNMENT = r"(?:\\*[\"'])?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*[\"'])?"
+_NAMED_ASSIGNMENTS = tuple(
+    (name.lower(), re.compile(
+        rf"(?i){name}(?:(?<![a-z0-9_]{name})|(?<=\\[nrtbf]{name}))({_ASSIGNMENT})({_VALUE})"))
+    for name in sorted([*(KNOWN_CREDENTIAL_ENV_VARS - {"GOOGLE_APPLICATION_CREDENTIALS", "NETRC"}),
+                        "X-API-KEY", "_AUTHTOKEN"])
+)
+_NAMED_HINTS = tuple({name[max(name.rfind("_"), name.rfind("-")):] for name, _ in _NAMED_ASSIGNMENTS})
+# Any other sensitive name, written the way environment variables are: DB_PASSWORD=...
+_ENV_ASSIGNMENTS = tuple(
+    (word, re.compile(rf"{word}[0-9_]{{0,4}}({_ASSIGNMENT})({_VALUE})"))
+    for word in ("KEY", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASSPHRASE", "PASS", "PWD", "PAT", "TOKEN",
+                 "CREDENTIAL", "CREDENTIALS", "SECRET_KEY_BASE")
+)
+_ENV_NAME_END = re.compile(r"[A-Z][A-Z0-9_]*\Z")
+# What stands where a secret would: a reference to a variable, a type, or an obvious stand-in.
+_NOT_A_VALUE = re.compile(
+    r"(?i)[$<%({\[]|os\.|process\.|env[.\[(]|getenv|config[.\[]|settings\.|self\.|secrets\.|import\.meta"
+    r"|(?:dummy|fake|example|placeholder|changeme|change-me|your)(?![a-z])"
+    r"|(?:string|required|optional|missing|undefined|boolean|integer|number|str|none|null|unset|not-set|redacted)\b")
+_PLACEHOLDER = "[REDACTED"
+
+_DEFAULT_ENV_CACHE: tuple[int, Any, tuple[str, ...]] | None = None
+
+
+def is_sensitive_env_name(name: str) -> bool:
+    """True when ``name`` denotes an environment variable that holds a credential or secret."""
+    if not isinstance(name, str):
+        return False
+    upper = name.strip().upper()
+    if upper in _NON_SECRET_ENV_VARS:
+        return False
+    if upper in KNOWN_CREDENTIAL_ENV_VARS:
+        return True
+    upper = _TRAILING_NUMBER_RE.sub("", upper)  # MY_TOKEN_2
+    return upper in _SECRET_BARE_NAMES or upper.endswith(_SECRET_NAME_SUFFIXES)
+
+
+def is_proxy_env_name(name: str) -> bool:
+    """True for HTTP_PROXY, all_proxy, npm_config_proxy and the like, in any case."""
+    return isinstance(name, str) and name.upper().endswith("_PROXY")
+
+
+def proxy_url_has_credentials(value: str) -> bool:
+    """True when a proxy URL carries userinfo. Any ``@`` counts: a proxy URL has no other use for one, and
+    a malformed URL (an unescaped ``/`` in the password) would hide the userinfo from a parser."""
+    return isinstance(value, str) and "@" in value
+
+
+def _userinfo_secrets(value: str) -> list[str]:
+    """The password, and ``user:password``, of a URL. Split by hand: a malformed URL makes a parser raise."""
+    userinfo = value.strip().split("://", 1)[-1].rpartition("@")[0]
+    password = userinfo.partition(":")[2]
+    return [userinfo, password, unquote(password)] if password else []
+
+
+def _spellings(value: str) -> set[str]:
+    """``value`` as output may show it: itself, its longer lines, JSON-escaped once or twice, percent-encoded."""
+    plain = {value, *(line.strip() for line in value.splitlines() if len(line.strip()) >= 2 * MIN_SECRET_VALUE_LEN)}
+    out = set(plain)
+    for text in plain:
+        for ascii_only in (True, False):
+            once = json.dumps(text, ensure_ascii=ascii_only)[1:-1]
+            out.update((once, json.dumps(once, ensure_ascii=ascii_only)[1:-1]))
+        out.add(quote(text, safe=""))
+    return out
+
+
+def _compute_sensitive_env_values(source: Mapping[str, str]) -> tuple[str, ...]:
+    values: set[str] = set()
+    for name, value in source.items():
+        if not isinstance(value, str):
+            continue
+        if is_proxy_env_name(name):
+            found = _userinfo_secrets(value)
+        elif "://" in value and not is_sensitive_env_name(name):  # AMQP_URL=amqp://user:password@host
+            found = _userinfo_secrets(value)
+        elif not is_sensitive_env_name(name) or name == "GOOGLE_APPLICATION_CREDENTIALS":  # a path, not a secret
+            continue
+        elif name.upper().endswith("_PWD") and value.startswith("/"):  # START_PWD and the like: a directory
+            continue
+        elif name.upper().endswith(_LOCATION_SUFFIXES):  # only a secret when it carries one
+            carries = "@" in value or re.search(r"(?i)password|secret|key=", value)
+            found = [value, *_userinfo_secrets(value)] if carries else []
+        else:
+            found = [value.strip()]
+        for secret in found:
+            if len(secret) >= MIN_SECRET_VALUE_LEN and not _WEAK_VALUE.fullmatch(secret):
+                values.update(_spellings(secret))
+    return tuple(sorted((v for v in values if v not in REDACTED_SECRET), key=lambda v: (-len(v), v)))
+
+
+def sensitive_env_values(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Non-trivial secret values from ``env`` (longest first) for literal redaction."""
+    global _DEFAULT_ENV_CACHE
+    if env is None:
+        env_obj = os.environ
+        raw = getattr(env_obj, "_data", None)
+        if isinstance(raw, dict):
+            cached = _DEFAULT_ENV_CACHE
+            if cached is not None and cached[0] == id(env_obj) and cached[1] == raw:
+                return cached[2]
+            snap = raw.copy()
+            result = _compute_sensitive_env_values(env_obj)
+            _DEFAULT_ENV_CACHE = (id(env_obj), snap, result)
+            return result
+        items = tuple(env_obj.items())
+        cached = _DEFAULT_ENV_CACHE
+        if cached is not None and cached[0] == id(env_obj) and cached[1] == items:
+            return cached[2]
+        result = _compute_sensitive_env_values(env_obj)
+        _DEFAULT_ENV_CACHE = (id(env_obj), items, result)
+        return result
+    return _compute_sensitive_env_values(env)
+
+
+@lru_cache(maxsize=64)
+def _key_line(prefix: str) -> re.Pattern[str]:
+    """A line of a private key, bare or after the kind of prefix its first line has: a line number, a file
+    name, a quote mark, a time."""
+    pattern = "".join(
+        r"\d+" if part.isdigit() else r"\s*" if part.isspace() else "[:-]" if part in ":-" else re.escape(part)
+        for part in re.findall(r"\d+|\s+|[:-]|[^\d\s:-]+", prefix))
+    return re.compile(rf"(?:{pattern})?[ \t]*{_PEM_BODY}[ \t]*" if pattern else
+                      rf"(?:[ \t>+]|-(?!----(?:END|BEGIN)))*{_PEM_BODY}[ \t]*")
+
+
+def key_prefix(text: str, begin: int) -> str:
+    """What stands before ``begin`` on its line, real or inside a JSON string."""
+    before = text[max(0, begin - 300):begin]
+    return re.split(r"\\+[nr]|[\r\n\"']", before)[-1]
+
+
+def key_end(text: str, position: int, prefix: str) -> tuple[int, bool]:
+    """``(end, open)``: where the private key whose text goes on at ``position`` ends, and whether that is only
+    because ``text`` does. Every line is looked at once."""
+    if one_line := _PEM_ONE_LINE.match(text, position):
+        return one_line.end(), False
+    line = _key_line(prefix)
+    while position < len(text):
+        lines = _PEM_BREAK.match(text, position)
+        if lines is None:
+            return position, _PEM_TRAILING_SPACE.match(text, position) is not None
+        body = line.match(text, lines.end())
+        if body.end() == len(text) and lines.end() == body.end():  # ends with the break, which is not the key's
+            return position, True
+        if closing := PEM_END_RE.match(text, body.end()) or PEM_END_RE.match(text, lines.end()):
+            return closing.end(), False
+        if body.end() < len(text) and not _PEM_BREAK.match(text, body.end()):
+            if text[body.end()] in "\\\"'," and body.end() > lines.end():  # the string that holds it was cut
+                return body.end(), False
+            body = _PEM_LONG_RUN.match(text, lines.end())
+            if body is None:
+                return position, False
+        position = body.end()
+    return position, True
+
+
+def _literal(separator: str, value: str) -> bool:
+    """Whether an assigned value is one, and not a reference, a type or a word after a colon in prose."""
+    return not _NOT_A_VALUE.match(value) and not (
+        ":" in separator and separator[-1] not in "\"'" and value.rstrip(".:").isalpha() and value.islower())
+
+
+def _assigned_spans(text: str, lowered: str) -> Iterator[tuple[int, int]]:
+    if any(hint in lowered for hint in _NAMED_HINTS):
+        for name, pattern in _NAMED_ASSIGNMENTS:
+            if name in lowered:
+                yield from (m.span(2) for m in pattern.finditer(text)
+                            if _literal('"' if name == "x-api-key" else m[1], m[2]))
+    for word, pattern in _ENV_ASSIGNMENTS:
+        if word in text:
+            for m in pattern.finditer(text):
+                name = _ENV_NAME_END.search(text[max(0, m.start() - 80):m.start() + len(word)])
+                if name and is_sensitive_env_name(name[0]) and _literal(m[1], m[2]):
+                    yield m.span(2)
+
+
+def _is_credentials(value: str) -> bool:
+    """Whether a word after "basic" is base64 of ``user:password``."""
+    try:
+        return b":" in b64decode(value, validate=True)
+    except ValueError:
+        return False
+
+
+def _raw_secret_spans(text: str, secrets: tuple[str, ...]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for secret in secrets:
+        start = text.find(secret)
+        while start != -1:
+            spans.append((start, start + len(secret)))
+            start = text.find(secret, start + len(secret))
+    if "PRIVATE KEY" in text:
+        begin = PEM_BEGIN_RE.search(text)
+        while begin:
+            end, _ = key_end(text, begin.end(), key_prefix(text, begin.start()))
+            spans.append((begin.start(), end))
+            begin = PEM_BEGIN_RE.search(text, end)
+    if ".eyJ" in text:
+        for m in _JWT_RE.finditer(text):
+            if start := _JWT_START.search(text, m.start(), m.end(1)):
+                spans.append((start.start(), m.end()))
+    for literal, pattern in _TOKENS:
+        if literal in text:
+            # Consume each lowercase run once, even if it has many sk- prefixes.
+            spans.extend(m.span() for m in pattern.finditer(text)
+                         if literal != "sk-" or _SK_MIXED_CASE_OR_DIGIT.search(text, m.start(), m.end()))
+    if "://" in text and "@" in text:
+        spans += [m.span(1) for m in _URL_USERINFO_RE.finditer(text)]
+    lowered = text.lower()
+    if "bearer" in lowered or "basic" in lowered or "authorization" in lowered:
+        spans += [m.span(2) for m in _AUTH_RE.finditer(text)
+                  if (m[1] or "").lower() != "basic" or _is_credentials(m[2])]
+    spans += _assigned_spans(text, lowered)
+    return spans
+
+
+def _secret_spans(text: str, secrets: tuple[str, ...]) -> list[tuple[int, int]]:
+    """Where ``text`` holds a secret: sorted, disjoint ``(start, end)`` pairs."""
+    spans = _raw_secret_spans(text, secrets)
+    if "\x1b" in text or "\x9b" in text or "\x9d" in text:
+        clean, original = _delete_ranges(text, _sequence_ranges(text))
+        if original is not None:
+            spans += [(original(start), original(end - 1) + 1)
+                      for start, end in _raw_secret_spans(clean, secrets)]
+    if not spans:
+        return spans
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if text.startswith(_PLACEHOLDER, start):  # already redacted
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _replace_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    parts, position = [], 0
+    for start, end in spans:
+        parts += [text[position:start], REDACTED_SECRET]
+        position = end
+    return "".join([*parts, text[position:]])
+
+
+def _redact_secrets_with_values(text: str, secrets: tuple[str, ...]) -> tuple[str, bool]:
+    if not isinstance(text, str) or len(text) < 6:
+        return text, False
+    changed = False
+    while spans := _secret_spans(text, secrets):  # again after a change: a token may have been glued to another
+        text, changed = _replace_spans(text, spans), True
+    return text, changed
+
+
+def _parsed(text: str) -> Any:
+    """The JSON document in ``text``; None if it is not one."""
+    try:
+        return json.loads(text) if text.lstrip()[:1] in ('{', '[', '"') else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def _redact_document(value: Any, secrets: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return _redact_json_text(value, secrets)
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            out.append(_redact_document(item, secrets))
+        return out
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            key_name = _strip_sequences(key) if isinstance(key, str) else key
+            literal = str(item) if type(item) in (str, int, float) else ""
+            if (len(literal) >= 6 and (is_sensitive_env_name(key_name)
+                    or key_name.lower() in ("x-api-key", "_authtoken")) and _literal('"', literal)):
+                item = REDACTED_SECRET
+            elif isinstance(item, str) and key_name.lower() == "authorization":
+                prefix = f"{key_name}: "
+                combined, _ = _redact_secrets_with_values(prefix + item, secrets)
+                if combined.startswith(prefix):
+                    item = combined[len(prefix):]
+            out[_redact_secrets_with_values(key, secrets)[0]] = _redact_document(item, secrets)
+        return out
+    if type(value) in (int, float) and any(secret in str(value) for secret in secrets):
+        return REDACTED_SECRET
+    return value
+
+
+def _alternate_json_escapes(text: str, secrets: tuple[str, ...]) -> bool:
+    if "\\" not in text:
+        return False
+    return "\\u" in text or "\\/" in text or any(
+        any(char in secret for char in '\\"\r\n\t\b\f') for secret in secrets)
+
+
+def _redact_json_text(text: str, secrets: tuple[str, ...]) -> str:
+    """Redact ``text``; if it is a JSON document it stays one."""
+    redacted, changed = _redact_secrets_with_values(text, secrets)
+    alternate = _alternate_json_escapes(text, secrets)
+    if not alternate and (not changed or _parsed(redacted) is not None):
+        return redacted
+    document = _parsed(text)
+    if document is None:
+        return redacted
+    try:
+        clean = _redact_document(document, secrets)
+        if clean == document and (not changed or _parsed(redacted) is not None):
+            return redacted
+        serialized = json.dumps(clean, separators=(",", ":"))
+    except RecursionError:
+        serialized = json.dumps([REDACTED_SECRET])
+    # Context like Authorization: Bearer is also recognized on the serialized document.
+    candidate, changed = _redact_secrets_with_values(serialized, secrets)
+    if changed and _parsed(candidate) is not None:
+        serialized = candidate
+    return text[:len(text) - len(text.lstrip())] + serialized + text[len(text.rstrip()):]
+
+
+def redact_output(text: str, secrets: tuple[str, ...]) -> str:
+    """Redact program output. A document, and every line that is one, stays valid JSON."""
+    redacted, changed = _redact_secrets_with_values(text, secrets)
+    if not (changed or _alternate_json_escapes(text, secrets)):
+        return redacted
+    if not ('{' in text or '[' in text or '"' in text):
+        return redacted
+    if _parsed(text) is not None:
+        return _redact_json_text(text, secrets)
+    output, plain = [], []
+    for line in text.split("\n"):
+        if _parsed(line) is None:
+            plain.append(line)
+        else:
+            if plain:
+                output.append(_redact_secrets_with_values("\n".join(plain), secrets)[0])
+                plain.clear()
+            output.append(_redact_json_text(line, secrets))
+    if plain:
+        output.append(_redact_secrets_with_values("\n".join(plain), secrets)[0])
+    return "\n".join(output)
+
+
+def redact_edges(text: str, secrets: tuple[str, ...], *, start: bool = True, end: bool = True) -> str:
+    """Redact a known secret that was cut off at the start or end of ``text`` (6 characters or more of it)."""
+    for secret in secrets:
+        longest = min(len(secret) - 1, len(text))
+        if start and (cut := next((n for n in range(longest, 5, -1) if text.startswith(secret[-n:])), 0)):
+            text = REDACTED_SECRET + text[cut:]
+        if end and (cut := next((n for n in range(longest, 5, -1) if text.endswith(secret[:n])), 0)):
+            text = text[:-cut] + REDACTED_SECRET
+    return text
+
+
+def redact_screen(text: str, *, env: Mapping[str, str] | None = None) -> str:
+    """Redact terminal screen text, where a secret may be wrapped across lines or cut off at either end."""
+    secrets = sensitive_env_values(env)
+    raw = text
+    if "\x1b" in text or "\x9b" in text or "\x9d" in text:
+        text = _strip_sequences(text)
+    breaks: list[tuple[int, int]] = []
+    index = 0
+    while (index := text.find("\n", index)) != -1:
+        breaks.append((index - 1, index + 1) if index and text[index - 1] == "\r" else (index, index + 1))
+        index += 1
+    if breaks:
+        joined, original = _delete_ranges(text, breaks)
+    else:
+        joined = text
+
+        def original(position: int) -> int:
+            return position
+
+    wrapped = [(original(start), original(end - 1) + 1) for start, end in _secret_spans(joined, secrets)]
+    if "PRIVATE KEY" in joined:
+        for begin in PEM_BEGIN_RE.finditer(joined):
+            start, end = original(begin.start()), original(begin.end() - 1) + 1
+            if end - start > len(begin[0]):
+                end, _ = key_end(text, end, key_prefix(text, start))
+                wrapped.append((start, end))
+    spans: list[tuple[int, int]] = []
+    for start, end in sorted([*_secret_spans(text, secrets), *wrapped]):
+        if spans and start <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(end, spans[-1][1]))
+        else:
+            spans.append((start, end))
+    redacted, _ = _redact_secrets_with_values(_replace_spans(text, spans), secrets)
+    redacted = redact_edges(redacted, secrets)
+    return raw if redacted == text else redacted
+
+
+_COMMAND_ASSIGNMENT = re.compile(r"-*([A-Za-z_][A-Za-z0-9_-]*)(=|:\s*)(.+)", re.DOTALL)
+
+
+def command_has_secret(command: str | list[str], *, env: Mapping[str, str] | None = None, _depth: int = 2) -> bool:
+    """True when a command line holds credential material, as text or in any argument a shell would parse.
+
+    Besides what ``contains_secret`` finds, a literal value given to a sensitive name counts (``DB_PASSWORD=x``,
+    ``--password x``, ``x-api-key: x``, ``curl -u name:x``). A reference such as ``$DB_PASSWORD`` or an obvious
+    stand-in such as ``dummy-key`` does not.
+    """
+    text = command if isinstance(command, str) else " ".join(command)
+    if isinstance(command, str):
+        try:
+            parts = shlex.split(command)
+        except ValueError:
+            parts = command.split()
+    else:
+        parts = list(command)
+    if any(contains_secret(piece, env=env) for piece in (text, " ".join(parts), *parts)):
+        return True
+    curl = any(os.path.basename(part) in ("curl", "wget") for part in parts)
+    for index, part in enumerate(parts):
+        following = parts[index + 1] if index + 1 < len(parts) else ""
+        assigned = _COMMAND_ASSIGNMENT.fullmatch(part)
+        if assigned and is_sensitive_env_name(assigned[1].replace("-", "_")) and not _NOT_A_VALUE.match(assigned[3]):
+            return True
+        if (part.startswith("--") and is_sensitive_env_name(part[2:].replace("-", "_")) and following
+                and not following.startswith("-") and not _NOT_A_VALUE.match(following)):
+            return True
+        if curl and part in ("-u", "--user") and (password := following.partition(":")[2]) \
+                and not _NOT_A_VALUE.match(password):
+            return True
+        # ``sh -c 'TOKEN=x cmd'``: an argument can be a command line of its own.
+        if _depth and part != text and any(c.isspace() for c in part) and command_has_secret(part, env=env, _depth=_depth - 1):
+            return True
+    return False
+
+
+def redact_secrets(text: str, *, env: Mapping[str, str] | None = None) -> tuple[str, bool]:
+    """Replace sensitive environment values and credential patterns in ``text`` with ``[REDACTED_SECRET]``."""
+    if not isinstance(text, str) or len(text) < 6:
+        return text, False
+    return _redact_secrets_with_values(text, sensitive_env_values(env))
+
+
+def redact_text(text: str, *, env: Mapping[str, str] | None = None) -> str:
+    """Convenience wrapper returning only the redacted string."""
+    redacted, _ = redact_secrets(text, env=env)
+    return redacted
+
+
+def contains_secret(text: str, *, env: Mapping[str, str] | None = None) -> bool:
+    """True when ``text`` contains a known sensitive env value or recognizable credential pattern."""
+    _, changed = redact_secrets(text, env=env)
+    return changed
+
+
+def _redact_data_with_values(value: Any, secrets: tuple[str, ...]) -> tuple[Any, bool]:
+    if isinstance(value, str):
+        return _redact_secrets_with_values(value, secrets)
+    if isinstance(value, list):
+        items = []
+        changed = False
+        for item in value:
+            redacted, item_changed = _redact_data_with_values(item, secrets)
+            items.append(redacted)
+            changed = changed or item_changed
+        return items, changed
+    if isinstance(value, tuple):
+        items = []
+        changed = False
+        for item in value:
+            redacted, item_changed = _redact_data_with_values(item, secrets)
+            items.append(redacted)
+            changed = changed or item_changed
+        return tuple(items), changed
+    if isinstance(value, dict):
+        out: dict[Any, Any] = {}
+        changed = False
+        for k, v in value.items():
+            key, k_changed = _redact_data_with_values(k, secrets) if isinstance(k, str) else (k, False)
+            redacted, v_changed = _redact_data_with_values(v, secrets)
+            out[key] = redacted
+            changed = changed or k_changed or v_changed
+        return out, changed
+    if is_dataclass(value) and not isinstance(value, type):
+        updates: dict[str, Any] = {}
+        changed = False
+        for item_field in value.__dataclass_fields__:
+            field_val = getattr(value, item_field)
+            redacted, field_changed = _redact_data_with_values(field_val, secrets)
+            if field_changed:
+                updates[item_field] = redacted
+                changed = True
+        return (replace(value, **updates) if changed else value), changed
+    return value, False
+
+
+def redact_data(value: Any, *, env: Mapping[str, str] | None = None) -> tuple[Any, bool]:
+    """Recursively redact strings in nested containers and dataclasses without mutating inputs."""
+    return _redact_data_with_values(value, sensitive_env_values(env))
+
+
+def refuse_secret(label: str, *values: Any) -> None:
+    """Raise if any value, such as a name that becomes a path, holds credential material. Never echoes it."""
+    for value in values:
+        if value is not None and contains_secret(str(value)):
+            raise ValueError(f"{label} contains credential material")
+
+
+def refuse_secret_command(label: str, *commands: str | list[str] | None) -> None:
+    for command in commands:
+        if command and command_has_secret(command):
+            raise ValueError(f"{label} contains credential material; name an environment variable "
+                             "listed in [env].passthrough instead")

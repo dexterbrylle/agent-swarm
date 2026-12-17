@@ -10,27 +10,40 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, ContextManager, Mapping
 
 from asw import herdr, resources
+from asw.evidence import ClaimLedger, claim_coverage, claim_generations, replayed_claims
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
+from asw.audit import DEFAULT_ABANDONED_HOURS, DEFAULT_STALE_HOURS, audit_ledger
+from asw.fsutil import fix_permissions, ledger_path, private_mkdir, scan_permissions, write_private_text
+from asw.ownership import OwnedDirectory, claimed_directory, exclusive
 from asw.policy import (
+    EnvPolicy,
     _canonical_provider as canonical_provider,
     assert_cross_vendor,
     build_shared_prefix,
     build_worker_policy,
     build_worker_prompt,
     enforce_inline_caps,
+    env_policy_from_config,
+    git_helper_env,
     load_config,
     resolve_harness,
     resolve_role_model,
     strip_vendor_labels,
 )
+from asw.projections import publish
+from asw.redact import command_has_secret, redact_data, redact_text, refuse_secret, refuse_secret_command
 from asw.schema import (
     ClaimVerdict,
     EventType,
@@ -39,6 +52,7 @@ from asw.schema import (
     LedgerEvent,
     MissionState,
     to_canonical_json,
+    to_dict,
 )
 from asw.spawn import (
     BudgetExceededError,
@@ -48,7 +62,10 @@ from asw.spawn import (
     _spend,
     check_g1_liveness,
     collect_worker_result,
+    discard_mission_terminals,
+    end_processes,
     host_usage,
+    live_processes,
     mission_state,
     model_effort_flags,
     owns_group,
@@ -65,23 +82,20 @@ from asw.store import (
     LedgerStore,
     assert_local_filesystem,
     active_workers,
+    checklist_history,
     claim_key,
     one_line,
     utc_now,
     validate_mission_id,
     validate_role,
-    write_decisions_tsv,
-    write_result_json,
-    write_resume_md,
 )
 from asw.verify import (
     bundle_digest,
     evaluate_all_gates,
     git_head,
-    lock_held_out_bundle,
+    publish_held_out_bundle,
     replay_claims_parallel,
     replay_code_evidence,
-    replayed_claims,
     run_clean_base_g3,
     verify_query_evidence,
 )
@@ -116,30 +130,33 @@ G3_PERSISTED = (
 
 
 def _emit(data: Any) -> None:
-    print(to_canonical_json(data), flush=True)
+    print(to_canonical_json(redact_data(to_dict(data))[0]), flush=True)
+
+
+class _Parser(argparse.ArgumentParser):
+    """Its errors quote the arguments, so they are redacted as well."""
+
+    def error(self, message: str) -> Any:
+        super().error(redact_text(message))
 
 
 # --- shared helpers ---------------------------------------------------------
 
 
-def _resolve_mission(store: LedgerStore, mission_id: str | None) -> str:
-    """The given mission, or the most recently initialised one."""
-    initialised = [e.mission_id for e in store.events(mission_id) if e.event_type is EventType.MISSION_INIT]
-    if not initialised:
-        raise ValueError(f"Unknown mission: {mission_id}" if mission_id else "No mission in this ledger")
-    return initialised[-1]
-
-
-def _state_in(tx: Any, mission_id: str) -> MissionState:
-    events = tx.events(mission_id)
+def _known_state(mission_id: str, events: list[LedgerEvent]) -> MissionState:
     if not any(e.event_type is EventType.MISSION_INIT for e in events):
         raise ValueError(f"Unknown mission: {mission_id}")
     return mission_state(events)
 
 
-def _mission_dir(store: LedgerStore, mission_id: str) -> Path:
+def _state_in(tx: Any, mission_id: str) -> MissionState:
+    """The mission as ``tx`` sees it: a transaction, or a store for a lock-free read."""
+    return _known_state(mission_id, tx.events(mission_id))
+
+
+def _mission_dir(store: LedgerStore, mission_id: str, *parts: str) -> Path:
     # Ids are validated at init, but re-check: a ledger may be written by other code.
-    return store.squad_dir / validate_mission_id(mission_id)
+    return ledger_path(store.squad_dir, validate_mission_id(mission_id), *parts)
 
 
 def evaluate_gates(
@@ -169,13 +186,12 @@ def _pinned_bundle(events: list[LedgerEvent]) -> str | None:
     )
 
 
-def _pin_bundle(tx: Any, mission_id: str, bundle: str) -> str:
-    """Return the mission's pin, recording it only while no worker has run.
+def _pin_bundle(tx: Any, mission_id: str, digest: str) -> str:
+    """Check ``digest`` against the mission's pin, recording it only while no worker has run.
 
     A bundle first seen after dispatch may already have been rewritten by a worker, so
     it is never made authoritative. A pin can never be replaced.
     """
-    digest = bundle_digest(Path(bundle))
     pinned = _pinned_bundle(tx.events(mission_id))
     if pinned is None:
         state = _state_in(tx, mission_id)
@@ -193,7 +209,7 @@ def _pin_bundle(tx: Any, mission_id: str, bundle: str) -> str:
 # --- commands ---------------------------------------------------------------
 
 
-SQUAD = ".squad"
+SQUAD = ".agent-swarm"
 CURRENT = "current"
 NO_MISSION = "No active mission: run asw start"
 HELD_OUT_PLACEHOLDER = "[held-out bundle]"
@@ -207,49 +223,132 @@ def _ceilings() -> set[Path]:
 
 
 def find_squad_dir(start: Path | None = None) -> Path | None:
-    """The first ``.squad`` directory at or above ``start`` (default: the cwd)."""
+    """The first ``.agent-swarm`` directory at or above ``start`` (default: the cwd)."""
+    return _search_squad_dir(start)[0]
+
+
+def _is_repository_top(directory: Path) -> bool:
+    """A ``.git`` directory with a HEAD, or the ``.git`` file of a worktree or submodule."""
+    marker = directory / ".git"
+    return marker.is_file() or (marker / "HEAD").is_file()
+
+
+def _search_squad_dir(start: Path | None) -> tuple[Path | None, Path]:
+    """``(the nearest ledger directory, where a new one belongs)``, from the file system alone.
+
+    Never past the repository: an outer ``.agent-swarm`` belongs to another project. No process is
+    started, so a read-only command or a dry run stays one.
+    """
     here = Path(start or Path.cwd()).resolve()
     ceilings = _ceilings()
-    top = git_toplevel(here)  # never past the repository: an outer .squad belongs to another project
     for directory in (here, *here.parents):
         if directory != here and directory in ceilings:
             break
         if (directory / SQUAD).is_dir():
-            return directory / SQUAD
-        if directory == top:
-            break
-    return None
+            return directory / SQUAD, directory / SQUAD
+        if _is_repository_top(directory):
+            return None, directory / SQUAD
+    return None, here / SQUAD
 
 
-def read_current(squad_dir: str | Path) -> str | None:
-    """The mission id in ``.squad/current``, or None."""
+def default_squad_dir(cwd: Path | None = None) -> Path:
+    """Where this invocation's ledger lives: the nearest ``.agent-swarm``, else one at the repository top.
+
+    Outside a repository the directory itself. ``asw start`` and ``agent-swarm`` both use this, so a
+    watch pane and the mission it watches never disagree when launched from a subdirectory.
+    """
+    return _search_squad_dir(cwd)[1]
+
+
+_LOCK_DEPTH = threading.local()
+
+
+@contextmanager
+def _locked(path: Path, busy: str, *, wait: bool = True) -> Any:
+    """``exclusive`` with the same thread allowed to re-enter its own lock."""
+    key = os.path.abspath(os.fspath(path))
+    held = getattr(_LOCK_DEPTH, "held", None)
+    if held is None:
+        held = _LOCK_DEPTH.held = {}
+    if held.get(key):
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+    with exclusive(path, busy, wait=wait):
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held[key] = 0
+
+
+def _current_lock(squad_dir: str | Path) -> Any:
+    return _locked(Path(squad_dir) / ".current.lock",
+                   "Another command is changing the current mission; try again", wait=True)
+
+
+def _read_current_file(squad_dir: str | Path) -> str | None:
+    path = Path(squad_dir) / CURRENT
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        text = (Path(squad_dir) / CURRENT).read_text(encoding="utf-8").strip()
+        fd = os.open(path, flags)
     except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, 65536)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        text = data.decode("utf-8").strip()
+    except UnicodeDecodeError:
         return None
     return text or None
 
 
+def read_current(squad_dir: str | Path) -> str | None:
+    """The mission id in ``.agent-swarm/current``, or None."""
+    return _read_current_file(squad_dir)
+
+
 def _write_current(squad_dir: str | Path, mission_id: str) -> None:
-    path = Path(squad_dir) / CURRENT
-    scratch = path.with_name(f".{CURRENT}.{os.getpid()}")
-    scratch.write_text(mission_id + "\n", encoding="utf-8")
-    os.replace(scratch, path)
+    with _current_lock(squad_dir):
+        path = Path(squad_dir) / CURRENT
+        write_private_text(path, mission_id + "\n")
 
 
 def _clear_current(squad_dir: str | Path, mission_id: str) -> bool:
-    if read_current(squad_dir) != mission_id:
-        return False
-    (Path(squad_dir) / CURRENT).unlink(missing_ok=True)
-    return True
+    with _current_lock(squad_dir):
+        path = Path(squad_dir) / CURRENT
+        try:
+            before = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return False
+        if read_current(squad_dir) != mission_id:
+            return False
+        try:
+            after = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return False
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            return False
+        path.unlink(missing_ok=True)
+        return True
 
 
 def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("GIT_") or key == "GIT_CEILING_DIRECTORIES"}
-    done = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=120, env=env)
+    done = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True, text=True, timeout=120, env=git_helper_env(),
+    )
     if check and done.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed: {one_line(done.stderr or done.stdout)}")
+        raise RuntimeError(f"git {' '.join(args)} failed: {redact_text(one_line(done.stderr or done.stdout))}")
     return done
 
 
@@ -264,7 +363,8 @@ def git_toplevel(path: Path) -> Path | None:
 
 
 def mission_slug(objective: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", objective.lower()).strip("-")[:40].rstrip("-")
+    # Redacted first: folding the case of a token would hide it from every later check.
+    return re.sub(r"[^a-z0-9]+", "-", redact_text(objective).lower()).strip("-")[:40].rstrip("-")
 
 
 def _worktree_root(config: dict[str, Any]) -> Path | None:
@@ -276,12 +376,86 @@ def _worktree_root(config: dict[str, Any]) -> Path | None:
     return Path(os.path.abspath(os.path.expanduser(root)))
 
 
-def _start_config_path(given: str | None) -> str | None:
-    """``--config`` made absolute, else ./agentswarm.toml if present, else None (bundled defaults)."""
+def _checked_base_dir(root: Path, mission_id: str) -> tuple[Path, Path]:
+    """Return ``(resolved_root, base_dir)``, refusing a mission directory that is a link or escapes."""
+    resolved_root = root.resolve()
+    mission_root = root / mission_id
+    if mission_root.is_symlink():
+        raise ValueError(f"Mission worktree directory must not be a symlink: {mission_root}")
+    if mission_root.exists() and not mission_root.is_dir():
+        raise ValueError(f"Mission worktree path is not a directory: {mission_root}")
+    resolved_mission = mission_root.resolve()
+    if resolved_mission == resolved_root or not resolved_mission.is_relative_to(resolved_root):
+        raise ValueError(f"Mission worktree directory must be below the worktree root: {mission_root}")
+    base_dir = resolved_mission / "base"
+    if base_dir.exists() or base_dir.is_symlink():
+        raise ValueError(f"Base worktree path already exists: {base_dir}")
+    return resolved_root, base_dir
+
+
+def _base_is_below(root: Path, base_dir: Path) -> bool:
+    resolved = base_dir.resolve()
+    return resolved != root and resolved.is_relative_to(root)
+
+
+def _start_config_path(given: str | None, base_repo: Path | None = None) -> str | None:
+    """``--config`` made absolute, else ./agentswarm.toml, else repo-top agentswarm.toml, else None."""
     if given:
         return str(Path(given).resolve())
     local = Path("agentswarm.toml")
-    return str(local.resolve()) if local.is_file() else None
+    if local.is_file():
+        return str(local.resolve())
+    if base_repo is not None:
+        repo_cfg = base_repo / "agentswarm.toml"
+        if repo_cfg.is_file():
+            return str(repo_cfg.resolve())
+    return None
+
+
+def _resolve_mission_config(
+    args: argparse.Namespace,
+    defaults: Mapping[str, Any] | None = None,
+) -> tuple[str | None, dict[str, Any], EnvPolicy]:
+    """Resolve mission config consistently across subdirectories with explicit invocation-scoped EnvPolicy."""
+    given = getattr(args, "config", None)
+    if given:
+        config_path: str | None = str(Path(given).resolve())
+    elif defaults and defaults.get("config"):
+        config_path = str(defaults["config"])
+    else:
+        local = Path("agentswarm.toml")
+        if local.is_file():
+            config_path = str(local.resolve())
+        else:
+            squad_dir = getattr(args, "squad_dir", None)
+            repo_cfg = Path(squad_dir).resolve().parent / "agentswarm.toml" if squad_dir else None
+            if repo_cfg is not None and repo_cfg.is_file():
+                config_path = str(repo_cfg.resolve())
+            else:
+                top = git_toplevel(Path.cwd())
+                top_cfg = top / "agentswarm.toml" if top else None
+                config_path = str(top_cfg.resolve()) if top_cfg is not None and top_cfg.is_file() else None
+    config = _config(config_path)
+    return config_path, config, env_policy_from_config(config)
+
+
+def _roll_back(store: LedgerStore | None, mission_id: str, bundle: OwnedDirectory | None,
+               base: OwnedDirectory | None, base_repo: Path | None) -> None:
+    """Take back what a failed ``start`` made. Nothing recorded in the ledger is touched, whatever was raised:
+    an interrupt can arrive after the commit. If the ledger cannot be read, everything stays."""
+    defaults: Mapping[str, Any] = {}
+    if store is not None:
+        try:
+            if events := store.events(mission_id):
+                defaults = mission_state(events).defaults
+        except (OSError, ValueError, sqlite3.Error):
+            return
+    if (base is not None and base.created and base_repo is not None
+            and defaults.get("base_dir") != str(base.path) and base.is_ours()):
+        _git(base_repo, "worktree", "remove", "--force", str(base.path), check=False)
+        base.discard()  # git may have made nothing, or only part of it
+    if bundle is not None and defaults.get("held_out_bundle") != str(bundle.path):
+        bundle.discard()
 
 
 def _parse_pairs(values: list[str], config: dict[str, Any]) -> list[dict[str, str]]:
@@ -297,17 +471,16 @@ def _parse_pairs(values: list[str], config: dict[str, Any]) -> list[dict[str, st
     return pairs
 
 
-def _lock_bundle(paths: list[str], root: Path, bundle_dir: Path) -> tuple[Path, str]:
-    lock_held_out_bundle([Path(path) for path in paths], bundle_dir, repo_root=root)
-    bundle = bundle_dir.resolve()
-    return bundle, bundle_digest(bundle)
+def _lock_bundle(paths: list[str], root: Path, bundle_dir: Path) -> tuple[OwnedDirectory, str]:
+    _, digest, owned = publish_held_out_bundle([Path(path) for path in paths], bundle_dir, repo_root=root)
+    return owned, digest
 
 
 def _ensure_squad(squad_dir: str | Path) -> LedgerStore:
     store = LedgerStore.init(squad_dir)
     ignore = Path(squad_dir) / ".gitignore"
     if not ignore.exists():  # keep the ledger out of `git status` and out of G3's head listing
-        ignore.write_text("*\n", encoding="utf-8")
+        write_private_text(ignore, "*\n")
     return store
 
 
@@ -320,6 +493,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         raise ValueError("asw start needs an OBJECTIVE")
     if done is None or not done.strip():
         raise ValueError("asw start needs a non-empty --done")
+    refuse_secret("--mission-id", args.mission_id)
+    refuse_secret("A path given to asw start", args.base, args.config, args.bundle_dir, args.held_out_root,
+                  *(args.held_out or []), *(args.allowed_prefix or []))
     mission_id = args.mission_id or mission_slug(objective)
     try:
         validate_mission_id(mission_id)
@@ -334,21 +510,23 @@ def cmd_start(args: argparse.Namespace) -> int:
         if events and mission_state(events).status == "ACTIVE":
             raise ValueError(f"Mission {current} is still active; finish it, or pass --mission-id to start another")
 
-    config_path = _start_config_path(args.config)
+    if args.base is not None and not Path(args.base).is_dir():
+        raise ValueError(f"--base is not a directory: {args.base}")
+    base_repo = git_toplevel(Path(args.base or ".").resolve())
+    config_path = _start_config_path(args.config, base_repo=base_repo)
     config = _config(config_path)
+    env_policy_from_config(config)
     root = _worktree_root(config)
     pairs = _parse_pairs(args.pair, config)
     budget = validate_budget({name: value for name in BUDGET_FLAGS if (value := getattr(args, name)) is not None})
     checklist = checklist_rows(args.check) if args.check else None
     prefixes = list(_allowed_prefixes(args.allowed_prefix, config_path))
+    refuse_secret_command("--test", args.test)
     g3_cmd = shlex.split(args.test) if args.test is not None else None
     if g3_cmd is not None and not g3_cmd:
         raise ValueError("--test must not be empty")
     if not args.test_timeout > 0:
         raise ValueError("--test-timeout must be positive")
-    if args.base is not None and not Path(args.base).is_dir():
-        raise ValueError(f"--base is not a directory: {args.base}")
-    base_repo = git_toplevel(Path(args.base or ".").resolve())
     held_root = Path(args.held_out_root).resolve() if args.held_out_root else base_repo or Path.cwd().resolve()
     if (squad / DB_NAME).is_file() and LedgerStore(squad).events(mission_id):
         raise ValueError(f"Mission already exists: {mission_id}")
@@ -358,48 +536,65 @@ def cmd_start(args: argparse.Namespace) -> int:
         if root is None:
             raise ValueError("A base worktree needs [runtime].worktree_root in the config")
         base_sha = _git(base_repo, "rev-parse", "HEAD").stdout.strip()
-        base_dir = root / mission_id / "base"
-        if base_dir.exists():
-            raise ValueError(f"Base worktree path already exists: {base_dir}")
-    bundle = given_bundle = pin = None
-    if args.held_out:
-        if args.bundle_dir is None and root is None:
-            raise ValueError("Give --bundle-dir, or set [runtime].worktree_root")
-        given_bundle = args.bundle_dir or str(root / f"{mission_id}-held-out")
-        bundle, pin = _lock_bundle(args.held_out, held_root, Path(given_bundle))
-    if base_dir is not None:
-        base_dir.parent.mkdir(parents=True, exist_ok=True)
-        _git(base_repo, "worktree", "add", "--detach", str(base_dir), base_sha)
-        base_dir = base_dir.resolve()
+        _, base_dir = _checked_base_dir(root, mission_id)
+    given_bundle = pin = store = None
+    bundle: OwnedDirectory | None = None
+    base: OwnedDirectory | None = None
+    try:
+        if args.held_out:
+            if args.bundle_dir is None and root is None:
+                raise ValueError("Give --bundle-dir, or set [runtime].worktree_root")
+            given_bundle = args.bundle_dir or str(root / f"{mission_id}-held-out")
+            if Path(given_bundle).is_symlink():
+                raise ValueError(f"Bundle directory must not be a symlink: {given_bundle}")
+            bundle, pin = _lock_bundle(args.held_out, held_root, Path(given_bundle))
+        if base_dir is not None:
+            resolved_root, base_dir = _checked_base_dir(root, mission_id)  # again: the bundle lock took time
+            with claimed_directory(base_dir) as base:  # the claim keeps another start from filling it too
+                if not _base_is_below(resolved_root, base.path):
+                    raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
+                _git(base_repo, "worktree", "add", "-f", "--detach", str(base_dir), base_sha)
+                if not _base_is_below(resolved_root, base.path):
+                    raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
 
-    defaults = {
-        "config": config_path,
-        "base_repo": str(base_repo) if base_repo else None,
-        "base_sha": base_sha,
-        "base_dir": str(base_dir) if base_dir else None,
-        "held_out_bundle": str(bundle) if bundle else None,
-        "g3_cmd": g3_cmd,
-        "g3_timeout": args.test_timeout,
-        "allowed_prefixes": prefixes,
-        "worktree_root": str(root) if root else None,
-    }
-    plan: dict[str, Any] = {"defaults": defaults}
-    if checklist is not None:
-        plan["checklist"] = checklist
-    if pairs:
-        plan["cross_vendor_pairs"] = pairs
-    if budget:
-        plan["budget"] = budget
-    if pin:
-        plan[BUNDLE_PIN] = pin
-        plan["held_out_bundle_given"] = given_bundle
-    store = _ensure_squad(squad)
-    with store.transaction() as tx:
-        if tx.events(mission_id):
-            raise ValueError(f"Mission already exists: {mission_id}")
-        tx.append(mission_id, EventType.MISSION_INIT,
-                  {"objective": objective, "done_predicate": done, "playbook": args.playbook})
-        tx.append(mission_id, EventType.MISSION_PLAN, plan)
+        defaults = {
+            "config": config_path,
+            "base_repo": str(base_repo) if base_repo else None,
+            "base_sha": base_sha,
+            "base_dir": str(base_dir) if base_dir else None,
+            "held_out_bundle": str(bundle.path) if bundle else None,
+            "g3_cmd": g3_cmd,
+            "g3_timeout": args.test_timeout,
+            "allowed_prefixes": prefixes,
+            "worktree_root": str(root) if root else None,
+        }
+        plan: dict[str, Any] = {"defaults": defaults}
+        if checklist is not None:
+            plan["checklist"] = checklist
+        if pairs:
+            plan["cross_vendor_pairs"] = pairs
+        if budget:
+            plan["budget"] = budget
+        if pin:
+            plan[BUNDLE_PIN] = pin
+            plan["held_out_bundle_given"] = given_bundle
+        store = _ensure_squad(squad)
+        with store.transaction() as tx:
+            if tx.events(mission_id):
+                raise ValueError(f"Mission already exists: {mission_id}")
+            tx.append(
+                mission_id,
+                EventType.MISSION_INIT,
+                {
+                    "objective": redact_text(objective),
+                    "done_predicate": redact_text(done),
+                    "playbook": args.playbook,
+                },
+            )
+            tx.append(mission_id, EventType.MISSION_PLAN, plan)
+    except BaseException:
+        _roll_back(store, mission_id, bundle, base, base_repo)
+        raise
     _write_current(squad, mission_id)
     _emit({"ok": True, "mission_id": mission_id, "squad_dir": squad.resolve(), "ledger": store.db_path.resolve(),
            "defaults": defaults, **({BUNDLE_PIN: pin} if pin else {})})
@@ -410,14 +605,14 @@ def _start_amend(args: argparse.Namespace) -> int:
     """The old ``plan``: checklist, pairs, wave and budgets (which only tighten after a spawn)."""
     if args.objective is not None or args.done is not None:
         raise ValueError("--amend takes no OBJECTIVE or --done")
+    refuse_secret("A path given to asw start", args.bundle_dir, args.held_out_root, *(args.held_out or []))
     mission_id = args.mission_id or read_current(args.squad_dir)
     if mission_id is None:
         raise ValueError(NO_MISSION)
     store = LedgerStore(args.squad_dir)
     with store.transaction() as tx:
         state = _state_in(tx, mission_id)
-    config_path = str(Path(args.config).resolve()) if args.config else state.defaults.get("config")
-    config = _config(config_path)
+    _, config, _ = _resolve_mission_config(args, state.defaults)
     pairs = _parse_pairs(args.pair, config)
     budget = validate_budget({name: value for name in BUDGET_FLAGS if (value := getattr(args, name)) is not None})
     payload: dict[str, Any] = {}
@@ -431,6 +626,7 @@ def _start_amend(args: argparse.Namespace) -> int:
         payload["wave"] = args.wave
     if not payload and not args.held_out:
         raise ValueError("Nothing to amend: give --check, --pair, --wave, a budget, or --held-out")
+    bundle: OwnedDirectory | None = None
     if args.held_out:
         if state.spawns_used or state.workers:
             raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
@@ -444,30 +640,65 @@ def _start_amend(args: argparse.Namespace) -> int:
                      else Path(state.defaults.get("base_repo") or Path.cwd()).resolve())
         bundle, pin = _lock_bundle(args.held_out, held_root, Path(given))
         payload.update({BUNDLE_PIN: pin, "held_out_bundle_given": given,
-                        "defaults": {**state.defaults, "held_out_bundle": str(bundle)}})
-    with store.transaction() as tx:
-        state = _state_in(tx, mission_id)
-        if state.status != "ACTIVE":
-            raise ValueError(f"Mission already finished: {mission_id}")
-        if state.spawns_used:  # budgets may only tighten once workers have run
-            raised = [name for name, value in budget.items() if value > getattr(state.budget, name)]
-            if raised:
-                raise ValueError(f"Cannot raise budgets after the first spawn: {', '.join(raised)}")
-            if args.held_out:
-                raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
-        if args.held_out:  # checked again here: another amend may have pinned, or a worker run, meanwhile
-            if state.workers:
-                raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
-            if _pinned_bundle(tx.events(mission_id)):
-                raise ValueError("This mission already has a pinned held-out bundle: pins never move")
-        if args.wave is not None:
-            limit = budget.get("max_waves", state.budget.max_waves)
-            if not state.wave <= args.wave <= limit:
-                raise ValueError(f"--wave must be between {state.wave} and {limit}")
-        event = tx.append(mission_id, EventType.MISSION_PLAN, payload)
+                        "defaults": {**state.defaults, "held_out_bundle": str(bundle.path)}})
+    noop = False
+    try:
+        with store.transaction() as tx:
+            state = _state_in(tx, mission_id)
+            if state.status != "ACTIVE":
+                raise ValueError(f"Mission already finished: {mission_id}")
+            if state.spawns_used:  # budgets may only tighten once workers have run
+                raised = [name for name, value in budget.items() if value > getattr(state.budget, name)]
+                if raised:
+                    raise ValueError(f"Cannot raise budgets after the first spawn: {', '.join(raised)}")
+                if args.held_out:
+                    raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
+            if args.held_out:  # checked again here: another amend may have pinned, or a worker run, meanwhile
+                if state.workers:
+                    raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
+                if _pinned_bundle(tx.events(mission_id)):
+                    raise ValueError("This mission already has a pinned held-out bundle: pins never move")
+            if args.wave is not None:
+                limit = budget.get("max_waves", state.budget.max_waves)
+                if not state.wave <= args.wave <= limit:
+                    raise ValueError(f"--wave must be between {state.wave} and {limit}")
+            if not args.held_out and _amend_is_noop(state, payload):
+                noop = True
+            else:
+                event = tx.append(mission_id, EventType.MISSION_PLAN, payload)
+    except BaseException:
+        _roll_back(store, mission_id, bundle, None, None)
+        raise
+    if noop:
+        _emit({"ok": True, "mission_id": mission_id, "event": None, "already_applied": True})
+        return EXIT_OK
     _emit({"ok": True, "mission_id": mission_id, "event": event,
            **({BUNDLE_PIN: payload[BUNDLE_PIN]} if BUNDLE_PIN in payload else {})})
     return EXIT_OK
+
+
+def _amend_is_noop(state: MissionState, payload: Mapping[str, Any]) -> bool:
+    if "wave" in payload and payload["wave"] != state.wave:
+        return False
+    if "budget" in payload and any(getattr(state.budget, k) != v for k, v in payload["budget"].items()):
+        return False
+    if "cross_vendor_pairs" in payload:
+        normalized = [(p["author"], p["reviewer"]) for p in payload["cross_vendor_pairs"]]
+        if normalized != state.cross_vendor_pairs:
+            return False
+    if "checklist" in payload:
+        existing = [
+            {
+                "id": row.get("id"),
+                "item": row.get("item"),
+                "required": row.get("required", True),
+                **({"claim_id": row["claim_id"]} if row.get("claim_id") else {}),
+            }
+            for row in state.checklist
+        ]
+        if payload["checklist"] != existing:
+            return False
+    return True
 
 
 INLINE_PER_WORKER, INLINE_PER_WAVE = 2000, 6000
@@ -479,6 +710,7 @@ def _capped_status(state: MissionState, spill_dir: Path) -> dict[str, Any]:
     Overflow goes to ``<spill_dir>/<role>.txt``; the row keeps the SHA-256 of the full text.
     """
     data = json.loads(to_canonical_json(state))
+    data, _ = redact_data(data)
     summaries = {role: worker["summary"] for role, worker in data["workers"].items()
                  if isinstance(worker.get("summary"), str)}
     capped = enforce_inline_caps(
@@ -499,21 +731,40 @@ def cmd_status(args: argparse.Namespace) -> int:
     if args.watch:
         return cmd_watch(args)
     store = LedgerStore(args.squad_dir)
-    mission_id = _resolve_mission(store, args.mission_id)
-    if args.events:
-        _emit(store.events(mission_id))
-        return EXIT_OK
-    if args.write_resume:
-        with store.transaction() as tx:  # lock held so an older snapshot cannot overwrite a newer one
-            state = _state_in(tx, mission_id)
-            write_resume_md(state, _mission_dir(store, mission_id) / "resume.md")
+    mission_id = args.mission_id
+    if args.write_resume and not args.events:
+        _state_in(store, mission_id)  # an unknown mission must not gain a directory
+        state, coverage = publish(store, mission_id)
     else:
-        state = mission_state(store.events(mission_id))
+        events = store.status_events(mission_id)
+        if args.events:
+            _emit(events)
+            return EXIT_OK
+        state = mission_state(events)
+        coverage = claim_coverage(events)
     if args.inline_caps or args.spill_dir:
-        spill_dir = Path(args.spill_dir) if args.spill_dir else _mission_dir(store, mission_id) / "spills"
-        _emit(_capped_status(state, spill_dir))
+        spill_dir = Path(args.spill_dir) if args.spill_dir else _mission_dir(store, mission_id, "spills")
+        data = _capped_status(state, spill_dir)
     else:
-        _emit(state)
+        data, _ = redact_data(to_dict(state))
+    _emit({**data, "evidence_coverage": coverage})
+    return EXIT_OK
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    """Report evidence gaps in every mission of a ledger. Read-only, deterministic, no model, nothing run."""
+    try:
+        report = audit_ledger(
+            Path(args.squad_dir) / DB_NAME, as_of=args.as_of,
+            stale_hours=args.stale_after_hours, abandoned_hours=args.abandoned_after_hours,
+        )
+    except ValueError:
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError(f"Audit failed: {type(exc).__name__}") from exc
+    _emit(report)
+    if args.fail_on_findings and report["findings"]:
+        return EXIT_GATE_BLOCKED
     return EXIT_OK
 
 
@@ -522,6 +773,7 @@ def cmd_scrub(args: argparse.Namespace) -> int:
     if (args.file is None) == (args.text is None):
         raise ValueError("Give exactly one of --file or --text")
     text = Path(args.file).read_text(encoding="utf-8") if args.file is not None else args.text
+    text = redact_text(text)
     scrubbed = strip_vendor_labels(text)
     marker = strip_vendor_labels("OpenAI")
     redactions = scrubbed.count(marker) - text.count(marker)
@@ -531,8 +783,7 @@ def cmd_scrub(args: argparse.Namespace) -> int:
     out = Path(args.out)
     if args.file is not None and out.resolve() == Path(args.file).resolve():
         raise ValueError("--out must not overwrite --file")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(scrubbed, encoding="utf-8")
+    write_private_text(out, scrubbed)
     _emit({"ok": True, "out": out.resolve(), "redactions": redactions})
     return EXIT_OK
 
@@ -556,39 +807,46 @@ def _guarded_result(store: LedgerStore, args: argparse.Namespace) -> tuple[Any, 
     result, flags = guard_worker_result(data)
     if result.role != args.role:
         raise ValueError(f"Result role {result.role!r} does not match role {args.role!r}")
-    return result, flags
+    redacted_result, _ = redact_data(result)
+    return redacted_result, flags
 
 
 def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
-    """Best effort: the completion is already recorded, and G1 still sees a survivor."""
+    """Best effort: the outcome is already recorded, and G1 still sees a survivor. Collecting again retries."""
     details = state.workers.get(role, {}).get("details", {})
     if details.get("dispatch_mode") != "herdr-core" or not details.get("terminal_id"):
         return {}
     try:
-        return {"herdr_cleanup": herdr.kill_and_remove_terminal(details["terminal_id"])}
+        labels = herdr.launch_labels(state.mission_id, role, details.get("spawn_token", ""))
+        return {"herdr_cleanup": herdr.kill_and_remove_terminal(details["terminal_id"], labels=labels)}
     except (herdr.HerdrError, ValueError) as exc:
-        return {"herdr_cleanup": {"terminal_id": details["terminal_id"], "error": str(exc)}}
+        return {"herdr_cleanup": {"terminal_id": details["terminal_id"], "error": redact_text(str(exc))}}
 
 
 def _fail_payload(store: LedgerStore, mission_id: str, role: str, reason: str) -> dict[str, Any]:
     """The failure reason plus any spend the worker's CLI output shows, so failed runs count too."""
     tokens, cost = host_usage(store, mission_id, role)
-    return {"reason": reason, **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost else {})}
+    return {"reason": redact_text(reason), **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost else {})}
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
+    refuse_secret("The role", args.role)
     validate_role(args.role)
     store = LedgerStore(args.squad_dir)
-    payload = {key: getattr(args, key) for key in ("what", "why", "evidence", "result")}
+    payload = {key: redact_text(getattr(args, key)) for key in ("what", "why", "evidence", "result")}
     with store.transaction() as tx:
         # A decision after finish would leave result.json and resume.md stale.
         if _state_in(tx, args.mission_id).status != "ACTIVE":
             raise ValueError(f"Mission already finished: {args.mission_id}")
         event = tx.append(args.mission_id, EventType.DECISION, payload, args.role)
-    path = _mission_dir(store, args.mission_id) / "decisions.tsv"
-    with store.transaction() as tx:  # projection is written only from committed events
-        write_decisions_tsv(_state_in(tx, args.mission_id), path)
-    _emit({"ok": True, "event": event, "decisions_tsv": path})
+    report = {"ok": True, "event": event, "decisions_tsv": _mission_dir(store, args.mission_id) / "decisions.tsv"}
+    try:
+        publish(store, args.mission_id, resume=False)
+    except (OSError, ValueError) as exc:
+        # The decision is recorded: failing here would invite a retry that records it twice.
+        report["projection_error"] = (f"{redact_text(str(exc))}; the decision is recorded, and "
+                                      "`asw status --write-resume` writes the file again")
+    _emit(report)
     return EXIT_OK
 
 
@@ -628,6 +886,8 @@ def _g3_settings(args: argparse.Namespace, defaults: Mapping[str, Any]) -> dict[
     bundle = args.held_out_bundle or defaults.get("held_out_bundle")
     if args.test is not None and args.g3_cmd_json is not None:
         raise ValueError("Give --test or --g3-cmd-json, not both")
+    refuse_secret_command("--test", args.test)
+    refuse_secret_command("--g3-cmd-json", args.g3_cmd_json)
     if bundle is None:
         given = [flag for flag, value in (("--base-repo", args.base_repo), ("--head", args.head_repo),
                                           ("--test", args.test), ("--g3-cmd-json", args.g3_cmd_json))
@@ -639,10 +899,12 @@ def _g3_settings(args: argparse.Namespace, defaults: Mapping[str, Any]) -> dict[
         command = json.loads(args.g3_cmd_json)
         if not (isinstance(command, list) and command and all(isinstance(c, str) for c in command)):
             raise ValueError("--g3-cmd-json must be a non-empty JSON list of strings")
+        refuse_secret_command("--g3-cmd-json", command)
     elif args.test is not None:
         command = shlex.split(args.test)
     else:
         command = defaults.get("g3_cmd")
+        refuse_secret_command("The recorded test command", command)
     base = args.base_repo or defaults.get("base_dir")
     head = args.head_repo or str(git_toplevel(Path.cwd()) or Path.cwd().resolve())
     missing = [name for name, value in (("--base-repo", base), ("--test", command)) if not value]
@@ -668,123 +930,208 @@ def _managed_worktrees(events: list[LedgerEvent], defaults: Mapping[str, Any]) -
     return list(dict.fromkeys(paths))
 
 
-def _prune_worktrees(store: LedgerStore, mission_id: str) -> list[str]:
+_DISPOSABLE_CACHES = frozenset({"__pycache__", ".pytest_cache"})
+
+
+def _worktree_content(path: Path) -> tuple[bool, list[str]]:
+    """Entries in a worktree worth keeping (untracked, ignored or modified); caches are ignored."""
+    done = _git(path, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=traditional",
+                check=False)
+    if done.returncode != 0:
+        return False, []
+    kept: list[str] = []
+    parts = done.stdout.split("\0")
+    index = 0
+    while index < len(parts):
+        entry = parts[index]
+        index += 1
+        if not entry:
+            continue
+        code, name = entry[:2], entry[3:]
+        if not code or len(entry) < 4:
+            continue
+        if "R" in code or "C" in code:
+            index += 1  # the original path of a rename or copy follows
+        if any(part in _DISPOSABLE_CACHES for part in Path(name).parts):
+            continue
+        kept.append(name)
+    return True, kept
+
+
+class _PruneResult:
+    def __init__(self) -> None:
+        self.removed: list[str] = []
+        self.errors: list[dict[str, str]] = []
+        self.skipped: list[dict[str, str]] = []
+
+
+def _prune_worktrees(store: LedgerStore, mission_id: str) -> _PruneResult:
     """Remove the mission's managed worktrees (branches and the held-out bundle are kept)."""
+    result = _PruneResult()
     events = store.events(mission_id)
     defaults = mission_state(events).defaults
     base_repo = defaults.get("base_repo")
     if not base_repo or not Path(base_repo).is_dir():
-        return []
+        return result
     root = defaults.get("worktree_root")
     if not root:
-        return []
-    mission_root = (Path(root) / validate_mission_id(mission_id)).resolve()
+        return result
+    mission_root = Path(root) / validate_mission_id(mission_id)
+    if mission_root.is_symlink():  # asw makes no links there, so what it leads to is not asw's
+        return result
+    mission_root = mission_root.resolve()
+    managed = [path for path in _managed_worktrees(events, defaults) if Path(path).exists()]
+    if not managed:  # nothing left: a repeated finish or abort does no more work
+        return result
     listing = _git(Path(base_repo), "worktree", "list", "--porcelain", check=False).stdout
     registered = {Path(line[len("worktree "):]).resolve() for line in listing.splitlines()
                   if line.startswith("worktree ")}
-    removed = []
-    for path in _managed_worktrees(events, defaults):
+    for path in managed:
         resolved = Path(path).resolve()
         # Only worktrees under <worktree_root>/<mission> that git still knows: never a user's, never a plain dir.
         if not resolved.is_relative_to(mission_root) or resolved == mission_root or resolved not in registered:
             continue
-        if _git(Path(base_repo), "worktree", "remove", "--force", path, check=False).returncode == 0:
-            removed.append(path)
+        try:
+            with _worktree_lock(store, mission_id, resolved.name):
+                latest = store.events(mission_id)  # the role may have been launched again by now
+                state = mission_state(latest)
+                if (state.status == "ACTIVE" and resolved.name in active_workers(state)
+                        or live_processes(latest, resolved.name)):
+                    continue
+                ok, kept = _worktree_content(resolved)
+                if not ok:
+                    result.errors.append({"path": path, "error": "could not check the worktree for changes"})
+                    continue
+                if kept:
+                    result.skipped.append({"path": path, "reason":
+                        f"contains untracked or ignored files ({kept[0]}); remove them or keep the worktree"})
+                    continue
+                done = _git(Path(base_repo), "worktree", "remove", "--force", path, check=False)
+                if done.returncode == 0:
+                    result.removed.append(path)
+                else:
+                    detail = redact_text(one_line(done.stderr or done.stdout) or "git worktree remove failed")
+                    result.errors.append({"path": path, "error": detail})
+        except RuntimeError as exc:  # a spawn is using it at this moment
+            result.errors.append({"path": path, "error": redact_text(str(exc))})
     _git(Path(base_repo), "worktree", "prune", check=False)
-    return removed
+    return result
 
 
-def cmd_finish(args: argparse.Namespace) -> int:
-    store = LedgerStore(args.squad_dir)
+def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionState) -> tuple[int | None, Any]:
+    """Check the gates and append the mission's one ``MISSION_FINISH``.
+
+    Returns ``(None, G3 output)`` once the mission is finished, by this call or by another one that
+    got there first, else ``(exit code, None)`` after reporting why not. Hashing, G3, process and
+    Herdr checks all run outside the write lock, on one snapshot. The event is appended only if the
+    mission's last event is still that snapshot's, so a second finish, or one over a ledger that has
+    moved on, cannot be committed.
+    """
+    defaults = state.defaults
+    _, _, env_policy = _resolve_mission_config(args, defaults)
+    settings = _g3_settings(args, defaults)
+    digest = bundle_digest(Path(settings["bundle"])) if settings is not None else None
     with store.transaction() as tx:
-        defaults = _state_in(tx, args.mission_id).defaults
-        active = _state_in(tx, args.mission_id).status == "ACTIVE"
-    out = _mission_dir(store, args.mission_id)
-    g3_output: dict[str, Any] | None = None
-    if active:
-        settings = _g3_settings(args, defaults)
-        configured = settings is not None
-        # 1. Snapshot under the lock. G3 can run for minutes, so it must not hold it.
-        with store.transaction() as tx:
-            state = _state_in(tx, args.mission_id)
-            pin = _pin_bundle(tx, args.mission_id, settings["bundle"]) if configured else None
-            events = tx.events(args.mission_id)
-            snapshot = events[-1].seq
-        # Herdr is asked outside the lock. Only recorded herdr dispatches (or the flag)
-        # ask, and a failed query raises: G1 never passes on an unanswered question.
-        ask_herdr = args.check_herdr or uses_herdr(events)
+        state = _state_in(tx, args.mission_id)
+        if state.status != "ACTIVE":
+            return None, None
+        pin = _pin_bundle(tx, args.mission_id, digest) if digest is not None else None
+        events = tx.events(args.mission_id)
+    snapshot = events[-1].seq
+    # Only recorded herdr dispatches (or the flag) ask Herdr, and a failed query raises: G1 never
+    # passes on an unanswered question.
+    ask_herdr = args.check_herdr or uses_herdr(events)
 
-        def herdr_roles() -> list[str] | None:
-            return herdr.working_mission_roles(args.mission_id) if ask_herdr else None
+    def herdr_roles() -> list[str] | None:
+        return herdr.working_mission_roles(args.mission_id) if ask_herdr else None
 
+    g3 = None
+    g3_output: dict[str, Any] = {}
+    if settings is not None:
         working = herdr_roles()
         g1 = check_g1_liveness(
             state, processes=recorded_processes(events),
             herdr_working_roles_fn=None if working is None else lambda: working,
         )
-        # 2. Clean-base G3, which itself refuses to run anything unless G1 passed.
-        g3 = None
-        if configured:
-            full = run_clean_base_g3(
-                Path(settings["base"]), Path(settings["head"]), Path(settings["bundle"]), settings["command"],
-                g1_result=g1, timeout_s=settings["timeout"], expected_manifest_sha256=pin,
-                allowed_diff_prefixes=settings["prefixes"],
-            )
-            g3 = {key: full[key] for key in G3_PERSISTED if key in full}
-            g3_output = {  # test output comes from worker code: untrusted
-                name: wrap_untrusted_output(full[name])
-                for name in ("stdout_tail", "stderr_tail") if full.get(name)
-            }
-        elif _pinned_bundle(events):
-            g3 = {"passed": False, "status": "REQUIRED",
-                  "reason": "a held-out bundle is pinned to this mission; pass the G3 flags"}
-        # 3. Gate check and finish event share one write lock, on an unchanged ledger.
-        working = herdr_roles()  # again: G3 may have taken minutes
-        with store.transaction() as tx:
-            state = _state_in(tx, args.mission_id)
-            events = tx.events(args.mission_id)
-            if events[-1].seq != snapshot:
-                _emit({"ok": False, "mission_id": args.mission_id,
-                       "message": "ledger changed while G3 ran; run finish again"})
-                return EXIT_GATE_BLOCKED
-            gates = evaluate_gates(
-                state, recorded_processes(events), replayed=replayed_claims(events), g3_result=g3,
-                herdr_roles=working,
-            )
-            if not all(gate["passed"] for gate in gates.values()):
-                _emit({"ok": False, "mission_id": args.mission_id, "gate_results": gates,
-                       **({"g3_output": g3_output} if g3_output else {})})
-                return EXIT_GATE_BLOCKED
-            # Fail while the mission is still ACTIVE if the artifact directory cannot exist.
-            out.mkdir(parents=True, exist_ok=True)
-            tx.append(args.mission_id, EventType.MISSION_FINISH, {"status": "FINISHED", "gate_results": gates})
-    with store.transaction() as tx:
-        state = _state_in(tx, args.mission_id)
-        write_result_json(state, out / "result.json")
-        write_resume_md(state, out / "resume.md")
-        write_decisions_tsv(state, out / "decisions.tsv")
-    pruned = _prune_worktrees(store, args.mission_id) if state.status == "FINISHED" else []
-    if state.status == "FINISHED":
-        _clear_current(args.squad_dir, args.mission_id)
-    _emit(
-        {
-            "ok": True,
-            "mission_id": args.mission_id,
-            "status": state.status,
-            "gate_results": state.gate_results,
-            "artifacts": [out / "result.json", out / "resume.md", out / "decisions.tsv"],
-            "pruned": pruned,
-            **({"g3_output": g3_output} if g3_output else {}),
-        }
+        # Clean-base G3 itself refuses to run anything unless G1 passed.
+        full = run_clean_base_g3(
+            Path(settings["base"]), Path(settings["head"]), Path(settings["bundle"]), settings["command"],
+            g1_result=g1, timeout_s=settings["timeout"], expected_manifest_sha256=pin,
+            allowed_diff_prefixes=settings["prefixes"], env_policy=env_policy,
+        )
+        g3, _ = redact_data({key: full[key] for key in G3_PERSISTED if key in full})
+        g3_output = {"g3_output": {  # test output comes from worker code: untrusted
+            name: wrap_untrusted_output(redact_text(full[name]))
+            for name in ("stdout_tail", "stderr_tail") if full.get(name)
+        }}
+    elif _pinned_bundle(events):
+        g3 = {"passed": False, "status": "REQUIRED",
+              "reason": "a held-out bundle is pinned to this mission; pass the G3 flags"}
+    gates = evaluate_gates(  # G1 again: G3 may have taken minutes
+        state, recorded_processes(events), replayed=replayed_claims(events), g3_result=g3,
+        herdr_roles=herdr_roles(),
     )
+    passed = all(gate["passed"] for gate in gates.values())
+    if passed:  # fail while the mission is still ACTIVE if the artifact directory cannot exist
+        private_mkdir(_mission_dir(store, args.mission_id))
+    payload = {"status": "FINISHED", "gate_results": gates, "evidence_coverage": claim_coverage(events)}
+    with store.transaction() as tx:
+        current = tx.events(args.mission_id)
+        if any(e.event_type is EventType.MISSION_FINISH for e in current):
+            return None, None
+        changed = current[-1].seq != snapshot
+        if passed and not changed:
+            tx.append(args.mission_id, EventType.MISSION_FINISH, payload)
+    if changed:
+        _emit({"ok": False, "mission_id": args.mission_id,
+               "message": "ledger changed while the gates were checked; run finish again"})
+        return EXIT_GATE_BLOCKED, None
+    if not passed:
+        _emit({"ok": False, "mission_id": args.mission_id, "gate_results": gates, **g3_output})
+        return EXIT_GATE_BLOCKED, None
+    return None, g3_output
+
+
+def cmd_finish(args: argparse.Namespace) -> int:
+    """Finish the mission once. On a finished one, complete what is left and report the same result."""
+    store = LedgerStore(args.squad_dir)
+    state = _state_in(store, args.mission_id)
+    g3_output = None
+    if state.status == "ACTIVE":
+        code, g3_output = _try_finish(args, store, state)
+        if code is not None:
+            return code
+    # The finish is committed. Everything below only follows from it, so a retry can repeat it.
+    state, coverage = publish(store, args.mission_id)
+    prune_result = _prune_worktrees(store, args.mission_id)
+    _clear_current(args.squad_dir, args.mission_id)
+    out = _mission_dir(store, args.mission_id)
+    report: dict[str, Any] = {
+        "ok": True,
+        "mission_id": args.mission_id,
+        "status": state.status,
+        "gate_results": state.gate_results,
+        "evidence_coverage": coverage,
+        "artifacts": [out / "result.json", out / "resume.md", out / "decisions.tsv"],
+        "pruned": prune_result.removed,
+        "prune_errors": prune_result.errors,
+        "prune_skipped": prune_result.skipped,
+        **(g3_output or {}),
+    }
+    _emit(report)
     return EXIT_OK
 
 
 def _verdict_payload(claim_id: str, replay: Any, evidence: EvidenceRecord | None) -> dict[str, Any]:
-    payload: dict[str, Any] = {"claim_id": claim_id, "verdict": replay.verdict, "reason": replay.reason}
+    payload: dict[str, Any] = {
+        "claim_id": claim_id,
+        "verdict": replay.verdict,
+        "reason": replay.reason,
+    }
     if evidence is not None:
         payload["evidence"] = evidence
-    return json.loads(to_canonical_json(payload))
+    redacted, _ = redact_data(to_dict(payload))
+    return redacted
 
 
 CLAIM_SPEC_KEYS = {"role", "claim_id", "command", "base_dir", "head_dir", "artifact", "artifact_hash",
@@ -797,9 +1144,11 @@ def _replay_dirs(state: MissionState, role: str, base_dir: str | None, head_dir:
     return base_dir or state.defaults.get("base_dir"), head_dir or work_dir
 
 
-def _claim_specs(args: argparse.Namespace, state: MissionState) -> list[dict[str, Any]]:
-    """Each ``--claim`` as a full spec; ``--base-dir``, ``--head-dir`` and friends fill what it omits."""
-    specs: list[dict[str, Any]] = []
+def _raw_claim_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """What the command line asks to verify: every ``--claim``, or the one ROLE CLAIM_ID COMMAND."""
+    if not args.claim:
+        return [{"role": args.role, "claim_id": args.claim_id, "command": args.command_line}]
+    specs = []
     for raw in args.claim:
         text = raw.strip()
         if text.startswith("{"):
@@ -811,10 +1160,20 @@ def _claim_specs(args: argparse.Namespace, state: MissionState) -> list[dict[str
             if len(parts) != 3:
                 raise ValueError(f"--claim must be a JSON object or ROLE:CLAIM_ID:COMMAND, got {raw!r}")
             data = dict(zip(("role", "claim_id", "command"), parts))
+        specs.append(data)
+    return specs
+
+
+def _claim_specs(args: argparse.Namespace, state: MissionState) -> list[dict[str, Any]]:
+    """Each requested claim as a full spec; flags and then the ledger fill what it omits."""
+    specs: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for data in _raw_claim_specs(args):
         for key in ("role", "claim_id", "command"):
             if not isinstance(data.get(key), str) or not data[key].strip():
-                raise ValueError(f"--claim needs a non-empty {key}: {raw!r}")
+                raise ValueError(f"A claim to verify needs a non-empty {key}")
         validate_role(data["role"])
+        name = f"{data['role']}:{data['claim_id']}"
         base_dir, head_dir = _replay_dirs(state, data["role"], data.get("base_dir", args.base_dir),
                                           data.get("head_dir", args.head_dir))
         spec = {
@@ -827,167 +1186,134 @@ def _claim_specs(args: argparse.Namespace, state: MissionState) -> list[dict[str
         }
         if not isinstance(spec["timeout"], (int, float)) or isinstance(spec["timeout"], bool) \
                 or not 0 < spec["timeout"] < float("inf"):
-            raise ValueError(f"--claim timeout must be a positive number: {raw!r}")
-        if any((s["role"], s["claim_id"]) == (spec["role"], spec["claim_id"]) for s in specs):
-            raise ValueError(f"Claim given twice: {spec['role']}:{spec['claim_id']}")
+            raise ValueError(f"Claim {name}: timeout must be a positive number")
+        key = (spec["role"], spec["claim_id"])
+        if key in seen:
+            raise ValueError(f"Claim given twice: {name}")
+        seen.add(key)
         specs.append(spec)
     return specs
 
 
-def _verify_claims(args: argparse.Namespace) -> int:
-    """Replay several claims at once; the verdicts are appended in the order given.
+def _claim_basis(
+    args: argparse.Namespace, events: list[LedgerEvent],
+) -> tuple[MissionState, list[dict[str, Any]]]:
+    """Everything each verification relies on, read from one view of the ledger.
 
-    Exit 0 only if every claim is VERIFIED. Runs the commands unsandboxed, like single replay.
+    Two equal bases mean the same claim, reported by the same completion of the same launch, to be
+    checked in the same directories under the same config. A claim that is not active is None.
     """
-    store = LedgerStore(args.squad_dir)
-    with store.transaction() as tx:
-        specs = _claim_specs(args, _state_in(tx, args.mission_id))
-
-    def current_claim(tx: Any, spec: dict[str, Any]) -> Any:
-        state = _state_in(tx, args.mission_id)
-        if state.status != "ACTIVE":
-            raise ValueError(f"Mission already finished: {args.mission_id}")
+    state = _known_state(args.mission_id, events)
+    if state.status != "ACTIVE":
+        raise ValueError(f"Mission already finished: {args.mission_id}")
+    generations = claim_generations(events)
+    basis = []
+    for spec in _claim_specs(args, state):
+        refuse_secret("The role or claim id", spec["role"], spec["claim_id"])
         key = claim_key(spec["role"], spec["claim_id"])
-        if key not in state.claims:
-            raise ValueError(f"No claim {spec['claim_id']!r} from role {spec['role']!r}")
-        return state.claims[key]
+        worker = state.workers.get(spec["role"], {})
+        details = worker.get("details", {})
+        basis.append({
+            "spec": spec, "claim": state.claims.get(key), "generation": generations.get(key),
+            "launch": (worker.get("spawns", 0), details.get("spawn_token"), details.get("work_dir")),
+            "config": state.defaults.get("config"),
+        })
+    return state, basis
 
-    with store.transaction() as tx:
-        claims = [current_claim(tx, spec) for spec in specs]
 
-    tasks = []
-    for spec, claim in zip(specs, claims):
-        if spec["artifact"] is not None:
-            reported = claim.evidence
-            window = (spec["t0"], spec["t1"]) if spec["t0"] or spec["t1"] else (reported and reported.time_window)
-            evidence = EvidenceRecord(
-                command=spec["command"], mode=EvidenceMode.ARTIFACT_VERIFIED, time_window=window,
-                artifact_hash=spec["artifact_hash"] or (reported and reported.artifact_hash),
-            )
-            tasks.append({"claim_id": spec["claim_id"], "role": spec["role"], "evidence": evidence,
-                          "artifact_path": Path(spec["artifact"])})
-        else:
-            for name in ("base_dir", "head_dir"):
-                if spec[name] is None or not Path(spec[name]).is_dir():
-                    raise ValueError(f"Claim {spec['role']}:{spec['claim_id']} needs {name} to be a directory")
-            tasks.append({"claim_id": spec["claim_id"], "role": spec["role"], "command": spec["command"],
-                          "base_dir": Path(spec["base_dir"]), "head_dir": Path(spec["head_dir"]),
-                          "timeout_s": spec["timeout"]})
-    replays = replay_claims_parallel(tasks, max_workers=min(4, len(tasks)))
-
-    payloads = []
-    for spec, replay in zip(specs, replays):
-        evidence = None
-        if spec["artifact"] is None and replay.head_exit_code is not None:
-            evidence = EvidenceRecord(
-                command=spec["command"], mode=EvidenceMode.REPLAY_VERIFIED, exit_code=replay.head_exit_code,
-                base_sha=git_head(Path(spec["base_dir"])), head_sha=git_head(Path(spec["head_dir"])),
-            )
-        payloads.append(_verdict_payload(spec["claim_id"], replay, evidence))
-
-    events = []
-    with store.transaction() as tx:
-        for spec, claim in zip(specs, claims):
-            if current_claim(tx, spec) != claim:  # re-completed meanwhile: that replay is about the old claim
-                raise RuntimeError(f"claim {spec['role']}:{spec['claim_id']} changed during replay; verify again")
-        for spec, payload in zip(specs, payloads):
-            candidate = LedgerEvent(
-                seq=sys.maxsize, mission_id=args.mission_id, event_type=EventType.CLAIM_VERIFIED,
-                timestamp="", payload=payload, role=spec["role"],
-            )
-            mission_state([*tx.events(args.mission_id), candidate])  # never write an event that would not fold
-            events.append(tx.append(args.mission_id, EventType.CLAIM_VERIFIED, payload, spec["role"]))
-    verified = all(replay.verdict is ClaimVerdict.VERIFIED for replay in replays)
-    _emit({"ok": verified, "results": [
-        {"role": spec["role"], "claim_id": spec["claim_id"], "replay": replay, "event": event}
-        for spec, replay, event in zip(specs, replays, events)
-    ]})
-    return EXIT_OK if verified else EXIT_GATE_BLOCKED
+def _replay_task(spec: dict[str, Any], claim: Any) -> dict[str, Any]:
+    """The keyword arguments of ``verify_query_evidence`` or ``replay_code_evidence`` for one claim."""
+    if spec["artifact"] is not None:
+        reported = claim.evidence
+        window = (spec["t0"], spec["t1"]) if spec["t0"] or spec["t1"] else (reported and reported.time_window)
+        evidence = EvidenceRecord(
+            command=spec["command"], mode=EvidenceMode.ARTIFACT_VERIFIED, time_window=window,
+            artifact_hash=spec["artifact_hash"] or (reported and reported.artifact_hash),
+        )
+        return {"claim_id": spec["claim_id"], "role": spec["role"], "evidence": evidence,
+                "artifact_path": Path(spec["artifact"])}
+    for name in ("base_dir", "head_dir"):
+        if spec[name] is None or not Path(spec[name]).is_dir():
+            raise ValueError(f"Claim {spec['role']}:{spec['claim_id']} needs {name} to be a directory: give "
+                             f"--{name.replace('_', '-')}, or --artifact for a query claim")
+    return {"claim_id": spec["claim_id"], "role": spec["role"], "command": spec["command"],
+            "base_dir": Path(spec["base_dir"]), "head_dir": Path(spec["head_dir"]), "timeout_s": spec["timeout"]}
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    """Replay evidence for an existing claim. Exit 0 VERIFIED, 1 not, 2 usage error.
+    """Replay evidence for existing claims. Exit 0 if all are VERIFIED, 1 if not, 2 on a usage error.
 
-    Runs the command unsandboxed in both directories.
+    One claim and a ``--claim`` batch take the same path: read the basis, replay without any lock,
+    then record every verdict in one transaction, or none if any basis changed meanwhile. Commands
+    run unsandboxed in both directories; a batch replays in parallel and is recorded in the order given.
     """
     if args.claim:
         if any(value is not None for value in (args.role, args.claim_id, args.command_line, args.artifact)):
             raise ValueError("--claim cannot be combined with ROLE CLAIM_ID COMMAND or --artifact")
-        return _verify_claims(args)
-    missing = [name for name, value in
-               (("ROLE", args.role), ("CLAIM_ID", args.claim_id), ("COMMAND", args.command_line))
-               if value is None]
-    if missing:
-        raise ValueError(f"Missing {', '.join(missing)}: asw verify ROLE CLAIM_ID COMMAND (or give --claim)")
-    validate_role(args.role)
-    store = LedgerStore(args.squad_dir)
-    artifact_mode = args.artifact is not None
-    if not artifact_mode:
-        with store.transaction() as tx:
-            args.base_dir, args.head_dir = _replay_dirs(
-                _state_in(tx, args.mission_id), args.role, args.base_dir, args.head_dir)
-        if args.base_dir is None or args.head_dir is None:
-            raise ValueError("No recorded base or work directory: give --base-dir and --head-dir, "
-                             "or --artifact for a query claim")
-        for directory in (args.base_dir, args.head_dir):
-            if not Path(directory).is_dir():
-                raise ValueError(f"Not a directory: {directory}")
-    if not args.command_line.strip():
-        raise ValueError("COMMAND must not be empty")
-
-    key = claim_key(args.role, args.claim_id)
-
-    def current_claim(tx: Any) -> Any:
-        state = _state_in(tx, args.mission_id)
-        if state.status != "ACTIVE":
-            raise ValueError(f"Mission already finished: {args.mission_id}")
-        if key not in state.claims:
-            raise ValueError(f"No claim {args.claim_id!r} from role {args.role!r}")
-        return state.claims[key]
-
-    with store.transaction() as tx:
-        claim = current_claim(tx)
-
-    if artifact_mode:
-        reported = claim.evidence
-        window = (args.t0, args.t1) if args.t0 or args.t1 else (reported and reported.time_window)
-        evidence = EvidenceRecord(
-            command=args.command_line,
-            mode=EvidenceMode.ARTIFACT_VERIFIED,
-            time_window=window,
-            artifact_hash=args.artifact_hash or (reported and reported.artifact_hash),
-        )
-        replay = verify_query_evidence(
-            args.claim_id, args.role, evidence, artifact_path=Path(args.artifact)
-        )
     else:
-        replay = replay_code_evidence(
-            args.claim_id, args.role, args.command_line,
-            base_dir=Path(args.base_dir), head_dir=Path(args.head_dir), timeout_s=args.timeout,
-        )
-        evidence = None
-        if replay.head_exit_code is not None:
+        missing = [name for name, value in
+                   (("ROLE", args.role), ("CLAIM_ID", args.claim_id), ("COMMAND", args.command_line))
+                   if value is None]
+        if missing:
+            raise ValueError(f"Missing {', '.join(missing)}: asw verify ROLE CLAIM_ID COMMAND (or give --claim)")
+    store = LedgerStore(args.squad_dir)
+    state, basis = _claim_basis(args, store.events(args.mission_id))
+    for entry in basis:
+        if entry["claim"] is None:
+            raise ValueError(f"No claim {entry['spec']['claim_id']!r} from role {entry['spec']['role']!r}")
+    _, _, env_policy = _resolve_mission_config(args, state.defaults)
+    checkouts = {entry["spec"][name] for entry in basis if entry["spec"]["artifact"] is None
+                 for name in ("base_dir", "head_dir") if entry["spec"][name]}
+    before_replay = {path: git_head(Path(path)) for path in checkouts if Path(path).is_dir()}
+    tasks = [_replay_task(entry["spec"], entry["claim"]) for entry in basis]
+    if args.claim:
+        replays = replay_claims_parallel(tasks, max_workers=min(4, len(tasks)), env_policy=env_policy)
+    elif "evidence" in tasks[0]:
+        replays = [verify_query_evidence(**tasks[0])]
+    else:
+        replays = [replay_code_evidence(**tasks[0], env_policy=env_policy)]
+
+    # Read each checkout once after replay. Never share revisions across invocations.
+    revision = cache(git_head)
+    verdicts = []
+    for entry, task, replay in zip(basis, tasks, replays):
+        spec, evidence = entry["spec"], task.get("evidence")
+        if evidence is None and replay.head_exit_code is not None:
             evidence = EvidenceRecord(
-                command=args.command_line,
-                mode=EvidenceMode.REPLAY_VERIFIED,
-                exit_code=replay.head_exit_code,
-                base_sha=git_head(Path(args.base_dir)),
-                head_sha=git_head(Path(args.head_dir)),
+                command=spec["command"], mode=EvidenceMode.REPLAY_VERIFIED, exit_code=replay.head_exit_code,
+                base_sha=revision(task["base_dir"]), head_sha=revision(task["head_dir"]),
             )
-    payload = _verdict_payload(args.claim_id, replay, evidence)
+        if evidence is not None and command_has_secret(evidence.command):
+            evidence = None
+        verdicts.append((spec["role"], _verdict_payload(spec["claim_id"], replay, evidence)))
+    if moved := sorted(path for path, sha in before_replay.items() if revision(Path(path)) != sha):
+        raise RuntimeError(f"The checkout changed during replay, so nothing was recorded; verify again: {moved}")
 
     with store.transaction() as tx:
-        if current_claim(tx) != claim:  # re-completed meanwhile: this replay is about the old claim
-            raise RuntimeError("claim changed during replay; verify again")
-        # The ledger is append-only: never write an event that would not fold.
-        candidate = LedgerEvent(
-            seq=sys.maxsize, mission_id=args.mission_id, event_type=EventType.CLAIM_VERIFIED,
-            timestamp="", payload=payload, role=args.role,
-        )
-        mission_state([*tx.events(args.mission_id), candidate])
-        event = tx.append(args.mission_id, EventType.CLAIM_VERIFIED, payload, args.role)
-    verified = replay.verdict is ClaimVerdict.VERIFIED
-    _emit({"ok": verified, "replay": replay, "event": event})
+        history = tx.events(args.mission_id)
+        stale = [f"{before['spec']['role']}:{before['spec']['claim_id']}"
+                 for before, now in zip(basis, _claim_basis(args, history)[1]) if before != now]
+        if stale:
+            raise RuntimeError(f"claim changed: {', '.join(stale)} changed during replay; verify again")
+        # The ledger is append-only: check that the whole batch folds before appending any of it.
+        mission_state([*history, *(
+            LedgerEvent(seq=history[-1].seq + offset, mission_id=args.mission_id, timestamp="",
+                        event_type=EventType.CLAIM_VERIFIED, payload=payload, role=role)
+            for offset, (role, payload) in enumerate(verdicts, 1)
+        )])
+        events = [tx.append(args.mission_id, EventType.CLAIM_VERIFIED, payload, role) for role, payload in verdicts]
+        claims = ClaimLedger()
+        for event in (*history, *events):
+            claims.apply(event)
+        verified = all(claims.verified_after(entry["spec"]["claim_id"], entry["spec"]["role"], history[-1].seq)
+                       for entry in basis)
+    if args.claim:
+        _emit({"ok": verified, "results": [
+            {"role": entry["spec"]["role"], "claim_id": entry["spec"]["claim_id"], "replay": replay, "event": event}
+            for entry, replay, event in zip(basis, replays, events)
+        ]})
+    else:
+        _emit({"ok": verified, "replay": replays[0], "event": events[0]})
     return EXIT_OK if verified else EXIT_GATE_BLOCKED
 
 
@@ -1009,7 +1335,7 @@ def render_dashboard(state: MissionState, now: str, replayed: set[str] | None = 
         f"asw  {one_line(state.mission_id)}  [{one_line(state.status)}]  "
         f"{one_line(state.playbook)}  events={state.event_count}",
         f"objective: {one_line(state.objective)[:100]}",
-        f"gates: {marks}  spawns: {state.spawns_used}/{state.budget.max_spawns}",
+        f"gates: {marks}  spawns: {state.spawns_used}/{one_line(state.budget.max_spawns)}",
         f"{'ROLE':<16} {'STATE':<10} {'RESULT':<8} {'HARNESS':<8} {'VENDOR':<10} {'ELAPSED':>8} {'TOKENS':>8}",
     ]
     live = set(active_workers(state))
@@ -1028,20 +1354,33 @@ def render_dashboard(state: MissionState, now: str, replayed: set[str] | None = 
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
-    if not args.interval > 0:
-        raise ValueError("--interval must be positive")
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        raise ValueError("--interval must be positive and finite")
+    path = Path(args.squad_dir) / DB_NAME
+    identity = previous = None
     try:
         while True:
             # The watch pane starts before `asw start`, so a missing ledger is not an error.
             try:
-                if not (Path(args.squad_dir) / DB_NAME).is_file():
-                    raise ValueError("no ledger yet")
-                store = LedgerStore(args.squad_dir)
+                stat = path.stat()
+                # A replacement can reuse sequence numbers. WAL appends can leave
+                # the database file untouched, so still check the tail in SQLite.
+                stamp = (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
+                if identity != stamp:
+                    store = LedgerStore(args.squad_dir)
+                    identity = stamp
+                    previous = None
                 mission_id = args.mission_id or read_current(args.squad_dir)
-                events = store.events(_resolve_mission(store, mission_id))
-                frame = render_dashboard(mission_state(events), utc_now(), replayed_claims(events))
-            except (ValueError, sqlite3.OperationalError) as exc:
-                frame = f"asw watch: waiting ({one_line(exc)})"
+                events = store.status_events(mission_id, previous)
+                if events:
+                    state, replayed = mission_state(events), replayed_claims(events)
+                    previous = (state.mission_id, events[-1].seq)
+                # Elapsed time and process liveness can change without a ledger write.
+                frame = render_dashboard(state, utc_now(), replayed)
+            except (OSError, ValueError, sqlite3.OperationalError) as exc:
+                identity = previous = None
+                reason = "no ledger yet" if isinstance(exc, FileNotFoundError) else one_line(exc)
+                frame = f"asw watch: waiting ({reason})"
             if args.once:
                 print(frame, flush=True)
                 return EXIT_OK
@@ -1093,6 +1432,7 @@ def checklist_rows(items: list[str]) -> list[dict[str, Any]]:
             item, row_id = text, None
         if row_id is None:
             row_id = re.sub(r"[^a-z0-9]+", "-", item.casefold()).strip("-")[:48] or f"item-{position}"
+        refuse_secret("The checklist id or claim id", row_id, claim_id)
         if not _CHECKLIST_ID.match(row_id):
             raise ValueError(f"Invalid checklist id {row_id!r}: use letters, digits, '.', '_' or '-'")
         if any(row["id"] == row_id for row in rows):
@@ -1102,21 +1442,67 @@ def checklist_rows(items: list[str]) -> list[dict[str, Any]]:
 
 
 def cmd_resolve(args: argparse.Namespace) -> int:
-    """Resolve one planned checklist row, so Gate G2 can clear through the CLI."""
+    """Resolve one planned checklist row, so Gate G2 can clear through the CLI.
+
+    Idempotent on identical retries within a transaction. Materially different rationale or
+    evidence requires ``--amend`` and records an explicit amendment linking to the prior row.
+    """
+    refuse_secret("The role or checklist id", args.role, args.item_id)
     role = validate_role(args.role) if args.role else None
+    why = redact_text((args.why or "").strip())
+    if not why:
+        raise ValueError("asw resolve needs --why: the reason this row is done")
+    if args.evidence is not None and not args.evidence.strip():
+        raise ValueError("--evidence must not be empty when provided")
+    evidence = redact_text((args.evidence or "").strip())
     store = LedgerStore(args.squad_dir)
     with store.transaction() as tx:
-        state = _state_in(tx, args.mission_id)
+        events = tx.events(args.mission_id)
+        if not any(e.event_type is EventType.MISSION_INIT for e in events):
+            raise ValueError(f"Unknown mission: {args.mission_id}")
+        state = mission_state(events)
         if state.status != "ACTIVE":
             raise ValueError(f"Mission already finished: {args.mission_id}")
-        known = [row.get("id") for row in state.checklist]
-        if args.item_id not in known:
-            raise ValueError(f"No checklist item {args.item_id!r}; planned: {known}")
-        event = tx.append(
-            args.mission_id, EventType.CHECKLIST_RESOLVED,
-            {"item_id": args.item_id, "resolved_by": role}, role,
-        )
-    _emit({"ok": True, "event": event})
+        rows = {row.get("id"): row for row in state.checklist}
+        if args.item_id not in rows:
+            raise ValueError(f"No checklist item {args.item_id!r}; planned: {list(rows)}")
+        if sum(row["id"] == args.item_id for row in state.checklist) > 1:
+            raise ValueError(f"Ambiguous checklist id: {args.item_id!r}")
+
+        # Only a resolution of the row as it is planned now counts, by the rule the fold and G2 use.
+        latest = checklist_history(events).manual_resolution(args.item_id)
+        payload: dict[str, Any] = {
+            "item_id": args.item_id,
+            "resolved_by": role,
+            "why": why,
+            **({"evidence": evidence} if evidence else {}),
+        }
+        if latest is not None:
+            same = (
+                latest.payload.get("resolved_by") == role
+                and str(latest.payload.get("why") or "").strip() == why
+                and str(latest.payload.get("evidence") or "").strip() == evidence
+            )
+            if same:
+                _emit({
+                    "ok": True,
+                    "event": None,
+                    "already_resolved": True,
+                    "existing_seq": latest.seq,
+                })
+                return EXIT_OK
+            if not args.amend:
+                raise ValueError(
+                    f"Checklist item {args.item_id!r} is already resolved; pass --amend to update rationale or evidence"
+                )
+            payload["amend"] = True
+            payload["amends_seq"] = latest.seq
+        elif rows[args.item_id].get("resolved") is True and not args.amend:
+            raise ValueError(
+                f"Checklist item {args.item_id!r} is already resolved; pass --amend to record a manual resolution"
+            )
+        event = tx.append(args.mission_id, EventType.CHECKLIST_RESOLVED, payload, role)
+    _emit({"ok": True, "event": event, "already_resolved": False})
     return EXIT_OK
 
 
@@ -1265,6 +1651,18 @@ def _branch_tip(repo: Path, ref: str) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def _worktree_lock(store: LedgerStore, mission_id: str, role: str) -> ContextManager[None]:
+    """Held from the last look at a worker's worktree until its launch is recorded, so nobody replaces it."""
+    return exclusive(_mission_dir(store, mission_id) / f".worktree-{role.casefold()}.lock",
+                     f"Another command is preparing the worktree of {role}; try again")
+
+
+def _mission_lock(store: LedgerStore, mission_id: str, *, wait: bool = True) -> ContextManager[None]:
+    """Orders a launch against abort's final check and removal of ``current``."""
+    return _locked(_mission_dir(store, mission_id) / ".worktree-..mission.lock",
+                   f"Another command is changing mission {mission_id}; try again", wait=wait)
+
+
 def _make_worker_worktree(base_repo: Path, path: Path, branch: str, start_ref: str) -> None:
     """A fresh worktree on a new ``branch`` at ``start_ref``; an unused leftover one is replaced."""
     start = _branch_tip(base_repo, start_ref)
@@ -1273,16 +1671,24 @@ def _make_worker_worktree(base_repo: Path, path: Path, branch: str, start_ref: s
     tip = _branch_tip(base_repo, f"refs/heads/{branch}")
     if tip is not None and tip != start:  # refuse before anything is removed
         raise ValueError(f"Branch {branch} already has commits of its own; pass --work-dir or delete it")
+    for made in (path.parent, path):
+        if made.is_symlink():
+            raise ValueError(f"{made} is a symlink, which asw never makes; remove it or pass --work-dir")
     if path.exists():
-        dirty = _git(path, "status", "--porcelain", check=False)
-        if dirty.returncode != 0 or dirty.stdout.strip() or _branch_tip(path, "HEAD") != start:
-            raise ValueError(f"{path} already exists with changes or commits of its own; "
+        if _git(path, "symbolic-ref", "--quiet", "HEAD", check=False).stdout.strip() != f"refs/heads/{branch}":
+            raise ValueError(f"{path} is not the worktree asw made for this role; pass --work-dir or move it")
+        ok, kept = _worktree_content(path)
+        if not ok:
+            raise ValueError(f"{path} could not be checked for changes; pass --work-dir or move it")
+        if kept or _branch_tip(path, "HEAD") != start:
+            detail = f" ({kept[0]})" if kept else ""
+            raise ValueError(f"{path} already exists with changes or commits of its own{detail}; "
                              f"pass --work-dir or clean it up")
         _git(base_repo, "worktree", "remove", "--force", str(path))
     _git(base_repo, "worktree", "prune", check=False)
     if tip is not None:
         _git(base_repo, "branch", "-D", branch)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    private_mkdir(path.parent)
     _git(base_repo, "worktree", "add", "-b", branch, str(path), start)
 
 
@@ -1290,15 +1696,17 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     from asw.policy import prompt_overrides
 
     validate_role(args.role)
+    refuse_secret("The role, --from or --work-dir", args.role, args.from_ref, args.work_dir)
     if (args.slice is None) == (args.slice_file is None):
         raise ValueError("Give exactly one of SLICE or --slice-file")
+    if args.allow_provider_env and not args.command_json:
+        raise ValueError("--allow-provider-env requires --command-json")
     store = LedgerStore(args.squad_dir)
     with store.transaction() as tx:
         state = _state_in(tx, args.mission_id)
         events = tx.events(args.mission_id)
     defaults = state.defaults
-    config_path = args.config or defaults.get("config")
-    config = _config(config_path)
+    config_path, config, env_policy = _resolve_mission_config(args, defaults)
     doctrine_path, include_domains = prompt_overrides(config, Path(config_path) if config_path else None)
     doctrine = (doctrine_path.read_text(encoding="utf-8") if doctrine_path
                 else resources.default_doctrine_text("worker.md"))
@@ -1312,8 +1720,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     command = None
     if args.command_json:
         command = json.loads(args.command_json)
-        if not isinstance(command, list):
-            raise ValueError("--command-json must be a JSON list of strings")
+        if not (isinstance(command, list) and command and all(isinstance(part, str) for part in command)):
+            raise ValueError("--command-json must be a non-empty JSON list of strings")
+        refuse_secret_command("--command-json", args.command_json, command)  # before a worktree is made for it
     domain = args.domain or ("codebase_write" if args.write else "codebase_readonly")
     managed = None
     if args.work_dir is not None:
@@ -1345,38 +1754,48 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         reviewing=args.reviewing,
     )
     limits = _launch_limits(store, args.mission_id, args.wall_timeout, args.pace)
-    with store.transaction() as tx:  # refuse before creating a worktree; spawn_worker checks again
-        _check_spawnable(tx, args.mission_id, args.role)
-    if managed is not None:
-        _make_worker_worktree(Path(defaults["base_repo"]), work_dir, managed["branch"], managed["start"])
-        work_dir = work_dir.resolve()
-        policy = build_worker_policy(
-            args.role, domain, provider, model, config=config, role_profile=role_profile,
-            effort=effort, worktree_path=work_dir,
+    worktree_lock = _worktree_lock(store, args.mission_id, args.role) if managed is not None else nullcontext()
+    with _mission_lock(store, args.mission_id), worktree_lock:
+        with store.transaction() as tx:  # refuse before creating a worktree; spawn_worker checks again
+            _check_spawnable(tx, args.mission_id, args.role)
+            earlier = [e for e in tx.events(args.mission_id) if e.role == args.role]
+        if managed is not None:
+            if live_processes(earlier, args.role):
+                raise RuntimeError(f"An earlier process of {args.role} still runs in its worktree; run "
+                                   f"`asw reap --role {args.role}` first")
+            discard_mission_terminals(args.mission_id, earlier)
+            _make_worker_worktree(Path(defaults["base_repo"]), work_dir, managed["branch"], managed["start"])
+            work_dir = work_dir.resolve()
+            policy = build_worker_policy(
+                args.role, domain, provider, model, config=config, role_profile=role_profile,
+                effort=effort, worktree_path=work_dir,
+            )
+        prefix = build_shared_prefix(
+            doctrine,
+            redact_held_out(state.objective, spellings),
+            redact_held_out(state.done_predicate, spellings),
+            RESULT_CONTRACT,
+            to_canonical_json(config.get("domains", {})) if include_domains else None,
         )
-    prefix = build_shared_prefix(
-        doctrine,
-        redact_held_out(state.objective, spellings),
-        redact_held_out(state.done_predicate, spellings),
-        RESULT_CONTRACT,
-        to_canonical_json(config.get("domains", {})) if include_domains else None,
-    )
-    result_path = (_mission_dir(store, args.mission_id) / "results" / f"{args.role}.json").resolve()
-    result_path.parent.mkdir(parents=True, exist_ok=True)
-    prompt = build_worker_prompt(
-        prefix, policy,
-        f"{redact_held_out(slice_text, spellings)}\n\nPrint your result JSON as your final output. "
-        f"Do not write result files: the host records it as {result_path.name}.",
-        limits,
-    )
-    details: dict[str, Any] = {"work_dir": str(work_dir)}
-    if managed is not None:
-        details.update(managed_worktree=True, branch=managed["branch"])
-    record = spawn_worker(
-        store, args.mission_id, policy, prompt, work_dir,
-        slot_index=args.slot_index if args.slot_index is not None else state.spawns_used,
-        command_override=command, dispatch_mode=dispatch, limits=limits, extra_details=details,
-    )
+        result_path = (_mission_dir(store, args.mission_id, "results") / f"{args.role}.json").resolve()
+        private_mkdir(result_path.parent)
+        prompt = build_worker_prompt(
+            prefix, policy,
+            f"{redact_held_out(slice_text, spellings)}\n\nPrint your result JSON as your final output. "
+            f"Do not write result files: the host records it as {result_path.name}.",
+            limits,
+        )
+        details: dict[str, Any] = {"work_dir": str(work_dir)}
+        if managed is not None:
+            details.update(managed_worktree=True, branch=managed["branch"])
+        record = spawn_worker(
+            store, args.mission_id, policy, prompt, work_dir,
+            slot_index=args.slot_index if args.slot_index is not None else state.spawns_used,
+            command_override=command,
+            allow_provider_env=bool(args.allow_provider_env),
+            env_policy=env_policy,
+            dispatch_mode=dispatch, limits=limits, extra_details=details,
+        )
     _emit({"ok": True, "spawn": record, "result_path": result_path, "work_dir": work_dir})
     return EXIT_OK
 
@@ -1384,9 +1803,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
 def _worker_running(mission_id: str, details: dict[str, Any]) -> bool:
     # Checked against the recorded start time, so a recycled pid is never waited on or killed.
     if details.get("dispatch_mode") == "herdr-core":
-        return any(t["live"] and t["terminal_id"] == details["terminal_id"]
+        return any(t["live"] and t["terminal_id"] == details["terminal_id"] and t["token"] == details["spawn_token"]
                    for t in herdr.list_mission_terminals(mission_id))
-    return owns_group(details["pid"], details["pgid"], details.get("pid_start"))
+    return owns_group(details["pid"], details["pgid"], details.get("pid_start"), details.get("spawn_token"))
 
 
 def _record_if_current(
@@ -1420,6 +1839,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if state.status != "ACTIVE":
         raise ValueError(f"Mission already finished: {args.mission_id}")
     worker = state.workers.get(args.role)
+    if worker is None:
+        refuse_secret("The role", args.role)
     if worker is None and args.result_file is None and args.fail is None:
         raise ValueError(f"No such worker: {args.role}")
     details = (worker or {}).get("details", {})
@@ -1431,7 +1852,46 @@ def cmd_collect(args: argparse.Namespace) -> int:
                "state": current.workers[args.role]["state"], "wait": wait, "event": event, **extra})
         return EXIT_OK if ok else EXIT_GATE_BLOCKED
 
-    def complete(wait: Any = None, token: str | None = None) -> int:
+    def record_explicit(kind: EventType, payload: dict[str, Any]) -> tuple[LedgerEvent | None, MissionState]:
+        """Retry a manual collection only if the worker is unchanged or another caller recorded it."""
+        with store.transaction() as tx:
+            events = tx.events(args.mission_id)
+            # The ledger is append-only, so this suffix covers all changes during file and log reads.
+            added = events[state.event_count:]
+            if any(e.event_type is EventType.MISSION_FINISH for e in added):
+                raise ValueError(f"Mission already finished: {args.mission_id}")
+
+            # An intervening verification makes even an identical re-completion reset G4 evidence.
+            worker_events = {
+                EventType.WORKER_SPAWNING, EventType.WORKER_RUNNING, EventType.WORKER_REAP,
+                EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.CLAIM_VERIFIED,
+            }
+
+            def relevant(e: LedgerEvent) -> bool:
+                return e.role == args.role and e.event_type in worker_events
+
+            changes = [e for e in added if relevant(e)]
+            previous = next((e for e in reversed(events) if relevant(e)), None)
+            # A concurrent retry may have written the same event, but never skip a relaunch.
+            if (len(changes) <= 1 and previous is not None and previous.event_type is kind
+                    and previous.payload == to_dict(payload)):
+                return None, mission_state(events)
+            if changes:
+                raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
+            event = tx.append(args.mission_id, kind, payload, args.role)
+            return event, mission_state([*events, event])
+
+    def herdr_terminal(state: MissionState, role: str) -> bool:
+        details = state.workers.get(role, {}).get("details", {})
+        return details.get("dispatch_mode") == "herdr-core" and bool(details.get("terminal_id"))
+
+    def cleanup_error(cleanup: Mapping[str, Any]) -> str | None:
+        report = cleanup.get("herdr_cleanup")
+        if isinstance(report, Mapping) and report.get("error"):
+            return redact_text(str(report["error"]))
+        return None
+
+    def complete(wait: Any = None, token: str | None = None, *, cleanup_processes: bool = False) -> int:
         """Record the result; with ``token``, only while that launch is still the active one."""
         result, flags = _guarded_result(store, args)
         extra: dict[str, Any] = {"anomaly_flags": flags}
@@ -1440,37 +1900,65 @@ def cmd_collect(args: argparse.Namespace) -> int:
         payload = {"result": result, "anomaly_flags": flags}
         if token is not None:
             event, current = _record_if_current(store, args, token, EventType.WORKER_COMPLETE, payload)
-            if event is None:  # reaped or relaunched meanwhile: that result is stale
+            if event is None:
+                latest = current.workers.get(args.role, {})
+                same_launch = latest.get("details", {}).get("spawn_token") == token
+                if same_launch and latest.get("state") == "COMPLETED":
+                    return emit(True, "complete", None, current, None, wait, **extra)
+                if same_launch and latest.get("state") == "FAILED":
+                    reason = (latest.get("fail_reasons") or ["FAILED"])[-1]
+                    return emit(False, "failed", reason, current, None, wait)
                 return emit(False, "failed", "superseded while collecting", current, None, wait)
         else:
-            with store.transaction() as tx:
-                if _state_in(tx, args.mission_id).status != "ACTIVE":
-                    raise ValueError(f"Mission already finished: {args.mission_id}")
-                event = tx.append(args.mission_id, EventType.WORKER_COMPLETE, payload, args.role)
-                current = _state_in(tx, args.mission_id)
-        extra.update(_discard_worker_terminal(current, args.role))
-        return emit(True, "complete", None, current, event, wait, **extra)
+            event, current = record_explicit(EventType.WORKER_COMPLETE, payload)
+        if event is not None or herdr_terminal(current, args.role):
+            extra.update(_discard_worker_terminal(current, args.role))
+        error = cleanup_error(extra) if cleanup_processes else None
+        if cleanup_processes:
+            try:
+                end_processes(store.events(args.mission_id)[:state.event_count], args.role)
+            except (RuntimeError, OSError, ValueError) as exc:
+                error = error or redact_text(str(exc))
+        if error:
+            extra["cleanup_error"] = error
+        return emit(error is None, "complete", None, current, event, wait, **extra)
 
     if args.fail is not None:  # the lead records a failure itself
         if not args.fail.strip():
             raise ValueError("--fail needs a reason")
-        payload = _fail_payload(store, args.mission_id, args.role, args.fail)
-        with store.transaction() as tx:
-            if _state_in(tx, args.mission_id).status != "ACTIVE":
-                raise ValueError(f"Mission already finished: {args.mission_id}")
-            event = tx.append(args.mission_id, EventType.WORKER_FAIL, payload, args.role)
-            current = _state_in(tx, args.mission_id)
-        _emit({"ok": True, **report, "outcome": "failed", "reason": args.fail,
-               "state": current.workers[args.role]["state"], "wait": None, "event": event})
-        return EXIT_OK
+        safe_fail = redact_text(args.fail)
+        payload = _fail_payload(store, args.mission_id, args.role, safe_fail)
+        event, current = record_explicit(EventType.WORKER_FAIL, payload)
+        error = None
+        try:
+            end_processes(store.events(args.mission_id)[:current.event_count], args.role)
+        except (RuntimeError, OSError, ValueError) as exc:
+            error = redact_text(str(exc))
+        cleanup = (_discard_worker_terminal(current, args.role)
+                   if event is not None or herdr_terminal(current, args.role) else {})
+        error = error or cleanup_error(cleanup)
+        extra = dict(cleanup)
+        if error:
+            extra["cleanup_error"] = error
+        return emit(error is None, "failed", safe_fail, current, event, **extra)
     if args.result_file is not None:
-        return complete()
+        # Recorded by hand, so the launch is over even if its process is not; emit once after cleanup.
+        return complete(cleanup_processes=True)
 
     live = args.role in active_workers(state)
-    if not live:  # already recorded: report it, record nothing more
+    if not live:  # already recorded: report it, record nothing more, finish a cleanup that failed earlier
         done = worker["state"] == "COMPLETED"
-        return emit(done, "complete" if done else "failed",
-                    None if done else (worker.get("fail_reasons") or [worker["state"]])[-1], state)
+        extra = _discard_worker_terminal(state, args.role)
+        error = None
+        try:
+            end_processes(store.events(args.mission_id)[:state.event_count], args.role)
+        except (RuntimeError, OSError, ValueError) as exc:
+            error = redact_text(str(exc))
+        if error:
+            extra["cleanup_error"] = error
+        return emit(done and error is None, "complete" if done else "failed",
+                    None if done else (worker.get("fail_reasons") or [worker["state"]])[-1],
+                    state, **extra)
     in_terminal = details.get("dispatch_mode") == "herdr-core"
     if not (details.get("terminal_id") if in_terminal else details.get("pid")):
         # SPAWNING without a pid: the launcher is mid-launch, or it crashed.
@@ -1502,28 +1990,91 @@ def cmd_collect(args: argparse.Namespace) -> int:
             payload = _fail_payload(store, args.mission_id, args.role, failure)  # read before locking
             event, current = _record_if_current(store, args, details.get("spawn_token"),
                                                 EventType.WORKER_FAIL, payload)
+            if event is None:
+                latest = current.workers.get(args.role, {})
+                same_launch = latest.get("details", {}).get("spawn_token") == details.get("spawn_token")
+                if same_launch and latest.get("state") == "COMPLETED":
+                    return emit(True, "complete", None, current, None, outcome)
             return emit(False, "failed", failure, current, event, outcome)
     try:
         return complete(outcome, details.get("spawn_token"))
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        reason = f"bad_result: {one_line(exc)[:300]}"
+        reason = f"bad_result: {redact_text(one_line(exc))[:300]}"
         payload = _fail_payload(store, args.mission_id, args.role, reason)
         event, current = _record_if_current(store, args, details.get("spawn_token"), EventType.WORKER_FAIL, payload)
+        if event is None:
+            latest = current.workers.get(args.role, {})
+            same_launch = latest.get("details", {}).get("spawn_token") == details.get("spawn_token")
+            if same_launch and latest.get("state") == "COMPLETED":
+                return emit(True, "complete", None, current, None, outcome)
         return emit(False, "failed", reason, current, event, outcome)
 
 
 def _abort_mission(args: argparse.Namespace) -> int:
     """Reap every active worker, remove the mission's worktrees, and forget the current mission."""
     store = LedgerStore(args.squad_dir)
-    with store.transaction() as tx:
-        state = _state_in(tx, args.mission_id)
-    reaped = []
-    for role in active_workers(state):
-        reap_worker(store, args.mission_id, role, "aborted")
-        reaped.append(role)
-    pruned = _prune_worktrees(store, args.mission_id)
-    _clear_current(args.squad_dir, args.mission_id)
-    _emit({"ok": True, "mission_id": args.mission_id, "reaped": reaped, "reason": "aborted", "pruned": pruned})
+    reaped: list[str] = []
+
+    def reap_roles(roles: list[str]) -> None:
+        errors = []
+        for role in roles:
+            try:
+                reap_worker(store, args.mission_id, role, "aborted")
+                reaped.append(role)
+            except (RuntimeError, OSError) as exc:  # HerdrError included: end the others first
+                errors.append(f"{role}: {exc}")
+        if errors:  # the mission stays current, so the same command can be repeated
+            raise RuntimeError(f"Not everything was ended ({'; '.join(errors)}); run reap --abort again")
+
+    max_rounds = 8
+    pruned: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for _ in range(max_rounds):
+        events = store.events(args.mission_id)
+        active = list(active_workers(_known_state(args.mission_id, events)))
+        if active:
+            reap_roles(active)
+            continue  # a worker spawned while the others were being reaped is ended too
+        try:  # left by workers that were recorded as ended
+            end_processes(events)
+            discard_mission_terminals(args.mission_id, events)
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise RuntimeError(f"Not everything was ended ({exc}); run reap --abort again") from exc
+        snapshot = store.events(args.mission_id)
+        snapshot_seq = snapshot[-1].seq if snapshot else 0
+        prune_result = _prune_worktrees(store, args.mission_id)
+        if prune_result.errors:
+            detail = "; ".join(f"{item['path']}: {item['error']}" for item in prune_result.errors)
+            raise RuntimeError(f"Could not remove worktrees ({detail}); run reap --abort again")
+        pruned.extend(prune_result.removed)
+        skipped.extend(prune_result.skipped)
+        with _mission_lock(store, args.mission_id, wait=True):
+            latest = store.events(args.mission_id)
+            state = _known_state(args.mission_id, latest)
+            unsettled = bool(active_workers(state) or live_processes(latest))
+            if not unsettled and uses_herdr(latest):
+                tokens = {e.payload.get("spawn_token") for e in latest
+                          if e.event_type is EventType.WORKER_SPAWNING and e.payload.get("spawn_token")}
+                try:
+                    remaining = herdr.list_mission_terminals(args.mission_id, include_finished=True)
+                except herdr.HerdrError as exc:
+                    raise RuntimeError(f"Not everything was ended ({exc}); run reap --abort again") from exc
+                unsettled = any(terminal["token"] in tokens for terminal in remaining)
+            if not unsettled:
+                unsettled = any(
+                    e.seq > snapshot_seq and e.event_type is EventType.WORKER_SPAWNING
+                    and e.payload.get("managed_worktree") and Path(e.payload["work_dir"]).exists()
+                    for e in latest)
+            if not unsettled:
+                _clear_current(args.squad_dir, args.mission_id)
+                break
+    else:
+        raise RuntimeError(f"Mission {args.mission_id} did not settle after {max_rounds} abort rounds; "
+                           "workers kept appearing; run reap --abort again")
+    report: dict[str, Any] = {"ok": True, "mission_id": args.mission_id, "reaped": reaped,
+                              "reason": "aborted", "pruned": pruned,
+                              "prune_errors": [], "prune_skipped": skipped}
+    _emit(report)
     return EXIT_OK
 
 
@@ -1567,18 +2118,27 @@ def _reap_race_losers(args: argparse.Namespace) -> int:
     if args.winner not in state.workers:
         raise ValueError(f"No such worker: {args.winner}")
     losers = [role for role in active_workers(state) if role != args.winner]
-    records = []
+    terminated, reaped, failed = [], [], []
     for role in losers:
-        record = _spawn_record(args.mission_id, role, state.workers[role])
-        details = state.workers[role].get("details", {})
-        # A recycled pid must never be signalled: only groups whose recorded start time still matches.
-        if record.dispatch_mode == "herdr-core" or owns_group(record.pid, record.pgid, details.get("pid_start")):
-            records.append(record)
-    terminated = terminate_losers(records, args.winner)
-    for role in losers:  # also finishes anything the quick kill missed, and appends WORKER_REAP
-        reap_worker(store, args.mission_id, role, "race_loser")
-    _emit({"ok": True, "mission_id": args.mission_id, "winner": args.winner,
-           "terminated": terminated, "reaped": losers, "reason": "race_loser"})
+        try:
+            record = _spawn_record(args.mission_id, role, state.workers[role])
+            details = state.workers[role].get("details", {})
+            # A recycled pid must never be signalled: only groups whose recorded start time still matches.
+            if record.dispatch_mode == "herdr-core" or owns_group(
+                    record.pid, record.pgid, details.get("pid_start"), record.spawn_token):
+                terminated.extend(terminate_losers([record], args.winner))
+            # Also finishes anything the quick kill missed, and appends WORKER_REAP.
+            reap_worker(store, args.mission_id, role, "race_loser", spawn_token=record.spawn_token)
+            reaped.append(role)
+        except (RuntimeError, OSError, ValueError, sqlite3.Error) as exc:  # one loser must not stop the others
+            failed.append({"role": role, "reason": redact_text(str(exc))})
+    out = {"ok": not failed, "mission_id": args.mission_id, "winner": args.winner,
+           "terminated": terminated, "reaped": reaped, "reason": "race_loser"}
+    if failed:
+        out["failed"] = failed
+        _emit(out)
+        return EXIT_GATE_BLOCKED
+    _emit(out)
     return EXIT_OK
 
 
@@ -1695,8 +2255,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     available = [name for name in AGENT_CLIS if found[name]]
     local_fs, config = _check_local_fs(Path(args.squad_dir)), _check_config(args.config)
     skills = {target: _skill_status(home / relative / SKILL_NAME) for target, relative in SKILL_DIRS.items()}
-    ok = local_fs["ok"] and config["ok"] and len(available) >= 1
+    fixed = fix_permissions(args.squad_dir) if args.fix_permissions else None
+    ok = local_fs["ok"] and config["ok"] and len(available) >= 1 and (fixed is None or fixed["ok"])
+    permissions = scan_permissions(args.squad_dir)
     notes = []
+    if permissions["insecure"]:
+        notes.append(f"{permissions['insecure']} ledger entries can be read by other users: "
+                     "run `asw doctor --fix-permissions` to make them owner-only.")
+    if fixed is not None and not fixed["ok"]:
+        notes.append("The permission fix is incomplete: some ledger entries are still exposed or could not be "
+                     "checked. See failures and skipped in fixed_permissions. Hard-linked and special files are never "
+                     "changed: delete the ones you do not need (often a finished worker's tmp), then run it again.")
+    elif not permissions["complete"]:
+        notes.append("The permission check is incomplete: see failures and skipped in permissions.")
     if not available:
         notes.append("No agent CLI (claude, codex, agy or pi) is on PATH.")
     elif len(available) < 2:
@@ -1714,6 +2285,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "local_fs": local_fs,
         "config": config,
         "skills": skills,
+        "permissions": permissions,
+        **({"fixed_permissions": fixed} if fixed is not None else {}),
         "notes": notes,
     })
     return EXIT_OK if ok else EXIT_GATE_BLOCKED
@@ -1753,11 +2326,11 @@ def cmd_install_skills(args: argparse.Namespace) -> int:
 
 
 VISIBLE_COMMANDS = ("start", "spawn", "collect", "verify", "resolve", "finish", "status", "decide", "reap",
-                    "doctor", "install-skills")
+                    "doctor", "audit", "install-skills")
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="asw", description="agent-swarm control plane")
+    parser = _Parser(prog="asw", description="agent-swarm control plane")
     commands = parser.add_subparsers(dest="command", required=True, metavar="{" + ",".join(VISIBLE_COMMANDS) + "}")
 
     def add(name: str, handler: Any, summary: str | None, *, mission: str = "current",
@@ -1765,8 +2338,8 @@ def _build_parser() -> argparse.ArgumentParser:
         # Only commands added with a help line are listed; watch and scrub stay callable but hidden.
         sub = commands.add_parser(name, help=summary) if summary else commands.add_parser(name)
         sub.set_defaults(handler=handler, mission_policy=mission, squad_policy=squad)
-        sub.add_argument("--squad-dir", help="default: the nearest .squad at or above the cwd")
-        sub.add_argument("--mission-id", help="default: the mission in .squad/current"
+        sub.add_argument("--squad-dir", help="default: the nearest .agent-swarm at or above the cwd")
+        sub.add_argument("--mission-id", help="default: the mission in .agent-swarm/current"
                          if mission != "none" else "accepted and ignored: this command takes no mission")
         return sub
 
@@ -1788,7 +2361,7 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="held-out file or directory to lock and pin (repeatable)")
     start.add_argument("--held-out-root", metavar="DIR", help="what --held-out paths are relative to")
     start.add_argument("--bundle-dir", metavar="DIR", help="where the locked bundle goes")
-    start.add_argument("--test", metavar="CMD", help="the held-out test command G3 runs")
+    start.add_argument("--test", metavar="CMD", help="the held-out test command G3 runs (refused if it contains a credential)")
     start.add_argument("--test-timeout", type=float, default=120.0, metavar="S")
     start.add_argument("--allowed-prefix", action="append", default=[],
                        help="directory prefix or exact file path G3 takes from the head "
@@ -1804,6 +2377,8 @@ def _build_parser() -> argparse.ArgumentParser:
     spawn.add_argument("--from", dest="from_ref", metavar="REF", help="start the --write branch here")
     for flag in ("--provider", "--model", "--effort", "--config", "--command-json"):
         spawn.add_argument(flag)
+    spawn.add_argument("--allow-provider-env", action="store_true",
+                       help="explicitly allow --command-json to receive the worker harness's credentials")
     spawn.add_argument("--role-profile")
     spawn.add_argument("--reviewing", metavar="ROLE",
                        help="the author this worker reviews; its provider must differ (default for "
@@ -1839,6 +2414,10 @@ def _build_parser() -> argparse.ArgumentParser:
     resolve = add("resolve", cmd_resolve, "resolve a checklist row")
     resolve.add_argument("item_id", metavar="ITEM_ID")
     resolve.add_argument("--role")
+    resolve.add_argument("--why", help="why this row is done (required; recorded in the ledger)")
+    resolve.add_argument("--evidence", help="what supports it: a path, commit, or note (text only; never run)")
+    resolve.add_argument("--amend", action="store_true",
+                         help="record an explicit amendment when updating an already-resolved item")
 
     finish = add("finish", cmd_finish, "check the four gates and close the mission")
     finish.add_argument("--base-repo")
@@ -1879,6 +2458,15 @@ def _build_parser() -> argparse.ArgumentParser:
                  squad="lenient")
     doctor.add_argument("--config")
     doctor.add_argument("--home", help="home directory to look for skill links in (default: yours)")
+    doctor.add_argument("--fix-permissions", action="store_true",
+                        help="remove group and other access from the ledger directory and a legacy .squad "
+                             "beside it (never done unless asked; repeating it changes nothing)")
+
+    audit = add("audit", cmd_audit, "report evidence gaps across every mission (read-only)", mission="none")
+    audit.add_argument("--as-of", help="ISO-8601 time to judge staleness against (default: now; echoed back)")
+    audit.add_argument("--stale-after-hours", type=float, default=DEFAULT_STALE_HOURS)
+    audit.add_argument("--abandoned-after-hours", type=float, default=DEFAULT_ABANDONED_HOURS)
+    audit.add_argument("--fail-on-findings", action="store_true", help="exit 1 when any finding is reported, unreadable or damaged events included")
 
     install = add("install-skills", cmd_install_skills, "link the skill into each agent CLI", mission="none",
                   squad="lenient")
@@ -1898,16 +2486,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _prepare(args: argparse.Namespace) -> None:
-    """Fill in ``--squad-dir`` (the nearest ``.squad``) and ``--mission-id`` (``.squad/current``)."""
+    """Fill in ``--squad-dir`` (the nearest ``.agent-swarm``) and ``--mission-id`` (``.agent-swarm/current``)."""
     watching = args.squad_policy == "lenient" or (args.squad_policy == "status" and args.watch)
     if args.squad_dir is None:
         found = find_squad_dir()
         if found is not None:
             args.squad_dir = str(found)
         elif args.squad_policy == "create" or watching:  # watch looks where start will create it
-            args.squad_dir = str((git_toplevel(Path.cwd()) or Path.cwd().resolve()) / SQUAD)
+            args.squad_dir = str(default_squad_dir())
         else:
-            raise ValueError("No .squad directory here or in any parent directory: run asw start")
+            raise ValueError("No .agent-swarm directory here or in any parent directory: run asw start")
     if args.mission_policy in ("current", "status") and args.mission_id is None and not watching:
         args.mission_id = read_current(args.squad_dir)
         if args.mission_id is None:
@@ -1924,10 +2512,10 @@ def main(argv: list[str] | None = None) -> int:
         _prepare(args)
         return args.handler(args)
     except (BudgetExceededError, PremiseStopError) as exc:
-        _emit({"ok": False, "error": type(exc).__name__, "message": str(exc)})
+        _emit({"ok": False, "error": type(exc).__name__, "message": redact_text(str(exc))})
         return EXIT_GATE_BLOCKED
     except (ValueError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError) as exc:
-        _emit({"ok": False, "error": type(exc).__name__, "message": str(exc)})
+        _emit({"ok": False, "error": type(exc).__name__, "message": redact_text(str(exc))})
         return EXIT_ERROR
 
 
@@ -1964,7 +2552,7 @@ def detect_mode(env: Mapping[str, str]) -> str:
 def build_launch_plan(
     prompt: str | None,
     lead: str | None,
-    squad_dir: str,
+    squad_dir: str | None,
     env: Mapping[str, str],
     cwd: Path,
 ) -> dict[str, Any]:
@@ -1987,7 +2575,7 @@ def build_launch_plan(
     lead = lead or runtime["default_lead"]
     mode = detect_mode(env)
     session = runtime["herdr_session"]
-    squad_path = str((cwd / squad_dir).resolve())
+    squad_path = str((cwd / squad_dir).resolve() if squad_dir else default_squad_dir(cwd))
     # The new pane may not inherit this environment, so name the interpreter that has asw installed.
     watch_argv = [
         sys.executable,
@@ -2071,10 +2659,10 @@ def _execute_plan(plan: dict[str, Any]) -> int:
 
 
 def agent_swarm_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="agent-swarm", description="Open a lead + ledger-watch layout")
+    parser = _Parser(prog="agent-swarm", description="Open a lead + ledger-watch layout")
     parser.add_argument("prompt", nargs="?")
     parser.add_argument("--lead", help="lead executable")
-    parser.add_argument("--squad-dir", default=".squad")
+    parser.add_argument("--squad-dir", help="default: the nearest .agent-swarm, else one at the repository top")
     parser.add_argument("--dry-run", action="store_true", help="print the launch plan; change nothing")
     try:
         args = parser.parse_args(argv)
@@ -2087,7 +2675,7 @@ def agent_swarm_main(argv: list[str] | None = None) -> int:
             return EXIT_OK
         return _execute_plan(plan)
     except (ValueError, OSError, EOFError) as exc:
-        _emit({"ok": False, "error": type(exc).__name__, "message": str(exc)})
+        _emit({"ok": False, "error": type(exc).__name__, "message": redact_text(str(exc))})
         return EXIT_ERROR
     except KeyboardInterrupt:
         return EXIT_ERROR

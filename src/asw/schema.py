@@ -170,7 +170,7 @@ def _validated(value: Any, expected: type | tuple[type, ...], name: str) -> Any:
     return value
 
 
-def _evidence_from_dict(data: dict[str, Any]) -> EvidenceRecord:
+def evidence_from_dict(data: dict[str, Any]) -> EvidenceRecord:
     _validated(data, dict, "evidence")
     window = data.get("time_window")
     if window is not None:
@@ -198,7 +198,7 @@ def _claim_from_dict(data: dict[str, Any]) -> ClaimRecord:
         claim_id=_validated(data["claim_id"], str, "claim.claim_id"),
         summary=_validated(data["summary"], str, "claim.summary"),
         verdict=ClaimVerdict(data["verdict"]),
-        evidence=_evidence_from_dict(evidence) if evidence is not None else None,
+        evidence=evidence_from_dict(evidence) if evidence is not None else None,
     )
 
 

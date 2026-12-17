@@ -5,14 +5,17 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import shlex
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Iterable, Mapping
 
+from .fsutil import private_mkdir, write_private_text
+from .redact import KNOWN_CREDENTIAL_ENV_VARS, is_proxy_env_name, is_sensitive_env_name, proxy_url_has_credentials
 from .resources import default_config_text
 from .schema import EnforcementGrade, to_canonical_json
 
@@ -375,7 +378,7 @@ const hook = fileURLToPath(new URL("./pre_tool_use.py", import.meta.url));
 export default function (pi) {
   pi.on("tool_call", (event) => {
     try {
-      const result = spawnSync(python, [hook], {
+      const result = spawnSync(python, ["-I", hook], {
         input: JSON.stringify({ tool_name: String(event.toolName).toLowerCase(), tool_input: event.input }),
         encoding: "utf8",
         timeout: 2000,
@@ -390,19 +393,6 @@ export default function (pi) {
 """
 
 
-def _write_text_atomic(path: Path, contents: str, mode: int) -> Path:
-    with NamedTemporaryFile(dir=path.parent, encoding="utf-8", mode="w", delete=False) as temp:
-        staged = Path(temp.name)
-        try:
-            temp.write(contents)
-            temp.flush()
-            staged.chmod(mode)
-            staged.replace(path)
-        finally:
-            staged.unlink(missing_ok=True)
-    return path
-
-
 def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardArtifact:
     harness = policy.harness
     if harness not in SUPPORTED_HARNESSES:
@@ -412,7 +402,7 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
     directory = out_dir.resolve() / _role_component(policy.role)
     if directory.is_symlink():
         raise ValueError(f"Guard directory is a symlink: {directory}")
-    directory.mkdir(parents=True, exist_ok=True)
+    private_mkdir(directory)
     tools = policy.allowed_tools
     if harness == "claude":
         # Claude's --json-schema returns through a synthetic tool; it only formats the final JSON.
@@ -428,7 +418,7 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
             mode_flag = "auto"
         else:
             mode_flag = "accept-edits"
-        config_path = _write_text_atomic(directory / "settings.json", "{}", 0o444)
+        config_path = write_private_text(directory / "settings.json", "{}", mode=0o400)
         flags = ("--mode", mode_flag, "--sandbox", "--settings", str(config_path))
         return HarnessGuardArtifact(harness, grade, flags, config_path)
 
@@ -441,19 +431,19 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
     if harness == "pi":
         for key in ("allowed_tools", "denied_tools"):
             metadata[key] = tuple(name.casefold() for name in metadata[key])
-    policy_path = _write_text_atomic(directory / "policy.json", to_canonical_json(metadata), 0o444)
-    hook_path = _write_text_atomic(directory / "pre_tool_use.py", _TOOL_HOOK, 0o555)
+    policy_path = write_private_text(directory / "policy.json", to_canonical_json(metadata), mode=0o400)
+    hook_path = write_private_text(directory / "pre_tool_use.py", _TOOL_HOOK, mode=0o500)
     if harness == "pi":
         extension = f"const python = {to_canonical_json(sys.executable)};\n\n{_PI_GUARD}"
-        extension_path = _write_text_atomic(directory / "guard.mjs", extension, 0o444)
+        extension_path = write_private_text(directory / "guard.mjs", extension, mode=0o400)
         return HarnessGuardArtifact(
             harness, grade, ("-e", str(extension_path)), hook_path=extension_path, policy_path=policy_path,
         )
-    command = shlex.join((sys.executable, str(hook_path)))
+    command = shlex.join((sys.executable, "-I", str(hook_path)))
     settings = {"hooks": {"PreToolUse": [{"matcher": "", "hooks": [
         {"type": "command", "command": command},
     ]}]}}
-    config_path = _write_text_atomic(directory / "settings.json", to_canonical_json(settings), 0o444)
+    config_path = write_private_text(directory / "settings.json", to_canonical_json(settings), mode=0o400)
     flags = (
         "--allowedTools", ",".join(tools),
         "--settings", str(config_path),
@@ -570,8 +560,8 @@ def enforce_inline_caps(
         truncated = len(inline) < len(output)
         spill_path = None
         if truncated:
-            spill_dir.mkdir(parents=True, exist_ok=True)
-            path = _write_text_atomic(spill_dir / f"{role}.txt", output, 0o600)
+            private_mkdir(spill_dir)
+            path = write_private_text(spill_dir / f"{role}.txt", output, mode=0o600)
             spill_path = str(path)
         results[role] = {
             "inline": inline,
@@ -583,16 +573,375 @@ def enforce_inline_caps(
     return results
 
 
+# --- worker and verification environment -------------------------------------
+#
+# A child gets an allowlist, never the host environment. Logins kept under HOME (keychain, config
+# files) keep working because HOME passes. Variables are named here, never valued: nothing in this
+# module writes an environment value anywhere.
+
+BASE_ENV_NAMES = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "TZ", "TMPDIR", "LANG", "LANGUAGE",
+    "__CF_USER_TEXT_ENCODING", "DEVELOPER_DIR", "SDKROOT", "GIT_CEILING_DIRECTORIES", "VIRTUAL_ENV",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+    "HOMEBREW_PREFIX", "HOMEBREW_CELLAR", "HOMEBREW_REPOSITORY", "NVM_DIR", "NVM_BIN", "NVM_INC",
+    "PNPM_HOME", "BUN_INSTALL", "PYENV_ROOT", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOROOT", "JAVA_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+})
+BASE_ENV_PREFIXES = ("LC_", "XDG_")  # never enough to admit a credential name such as LC_API_KEY
+PROXY_ENV_NAMES = frozenset({
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+})
+WORKER_ONLY_ENV_NAMES: frozenset[str] = frozenset()
+# Credentials and endpoint settings, forwarded only to the harness that reads them.
+HARNESS_ENV_NAMES: dict[str, frozenset[str]] = {
+    "claude": frozenset({
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
+        "ANTHROPIC_VERTEX_PROJECT_ID", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLOUD_ML_REGION",
+    }),
+    "codex": frozenset({
+        "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_HOME",
+    }),
+    "agy": frozenset({
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION", "GOOGLE_APPLICATION_CREDENTIALS",
+    }),
+    "pi": frozenset({
+        "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "PI_CODING_AGENT_DIR", "PI_API_KEY", "PI_BASE_URL",
+    }),
+}
+# Cloud credentials claude reads only when it is switched to that cloud, so only then do they pass.
+CLAUDE_CLOUD_ENV_NAMES: dict[str, frozenset[str]] = {
+    "CLAUDE_CODE_USE_BEDROCK": frozenset({
+        "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+    }),
+    "CLAUDE_CODE_USE_VERTEX": frozenset({"GOOGLE_APPLICATION_CREDENTIALS"}),
+}
+ALL_HARNESS_ENV_NAMES: frozenset[str] = frozenset().union(
+    *HARNESS_ENV_NAMES.values(), *CLAUDE_CLOUD_ENV_NAMES.values(), KNOWN_CREDENTIAL_ENV_VARS,
+)
+INTERPRETER_STARTUP_ENV_NAMES = frozenset({
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONUSERBASE",
+    "PYTHONEXECUTABLE", "PYTHONWARNINGS",
+    "NODE_OPTIONS", "NODE_PATH",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+    "BASH_ENV", "ENV", "CDPATH", "GLOBIGNORE", "PS4", "PROMPT_COMMAND", "ZDOTDIR", "IFS",
+    "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB",
+    "PYTEST_ADDOPTS", "PYTEST_PLUGINS",
+})
+# Who a sensitive name outside the tables above belongs to, by its prefix: a harness, or no worker at all.
+_CREDENTIAL_PREFIX_OWNERS: dict[str, frozenset[str]] = {
+    "ANTHROPIC_": frozenset({"claude"}), "CLAUDE_": frozenset({"claude"}), "AWS_": frozenset({"claude"}),
+    "OPENAI_": frozenset({"codex"}), "CODEX_": frozenset({"codex"}),
+    "GEMINI_": frozenset({"agy"}), "GOOGLE_": frozenset({"agy"}),
+    "DEEPSEEK_": frozenset({"pi"}), "OPENROUTER_": frozenset({"pi"}), "PI_": frozenset({"pi"}),
+    **dict.fromkeys(("GITHUB_", "GH_", "GITLAB_", "NPM_", "PYPI_", "DOCKER_", "AZURE_", "HF_"), frozenset()),
+}
+_INTERPRETER_RESERVED_PREFIXES = ("PYTHON", "LD_", "DYLD_", "PYTEST_")
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Names the host's own session uses; forwarding one would hand a worker the host's control channel.
+_ENV_RESERVED = ("ASW_", "CLAUDE_CODE_MESSAGING", "HC_TERMINAL", "HERDR_")
+_TRUE_SWITCH_VALUES = frozenset({"1", "true", "yes"})
+
+
+def _is_reserved_or_startup(name: str) -> bool:
+    upper = name.upper()
+    return (
+        upper.startswith(_ENV_RESERVED)
+        or upper in INTERPRETER_STARTUP_ENV_NAMES
+        or upper.startswith(_INTERPRETER_RESERVED_PREFIXES)
+    )
+
+
+def _is_credential(name: str) -> bool:
+    return name.upper() in ALL_HARNESS_ENV_NAMES or is_sensitive_env_name(name)
+
+
+def _credential_owners(name: str) -> frozenset[str] | None:
+    """The harnesses a credential name belongs to; empty for a generic service, ``None`` when unknown."""
+    upper = name.upper()
+    owners = {harness for harness, names in HARNESS_ENV_NAMES.items() if upper in names}
+    if any(upper in extra for extra in CLAUDE_CLOUD_ENV_NAMES.values()):
+        owners.add("claude")
+    if owners or upper in KNOWN_CREDENTIAL_ENV_VARS:
+        return frozenset(owners)
+    return next((own for prefix, own in _CREDENTIAL_PREFIX_OWNERS.items() if upper.startswith(prefix)), None)
+
+
+def _cloud_switch(harness: str, name: str) -> str | None:
+    """The switch that must be on in the child's environment before ``harness`` may see ``name``."""
+    if harness != "claude" or not _is_credential(name):
+        return None
+    upper = name.upper()
+    listed = next((switch for switch, extra in CLAUDE_CLOUD_ENV_NAMES.items() if upper in extra), None)
+    return listed or ("CLAUDE_CODE_USE_BEDROCK" if upper.startswith("AWS_") else None)
+
+
+def _passthrough_problem(name: str, harness: str | None) -> str | None:
+    """Why ``name`` may not be passed to every child (``harness=None``) or to the workers of ``harness``."""
+    if _is_reserved_or_startup(name):
+        return "is a host control or interpreter startup variable and cannot be passed"
+    if not _is_credential(name):
+        return None
+    if harness is None:
+        return "is a credential variable and cannot be set in global passthrough"
+    owners = _credential_owners(name)
+    if owners is not None and harness not in owners:
+        return f"belongs to another harness or service and cannot be passed to {harness}"
+    return None  # its own, or an unknown name the project owner authorized for this harness
+
+
+def validate_env_names(
+    names: Any, where: str, *, allowed_harness: str | None = None,
+) -> tuple[str, ...]:
+    """Variable *names* for a passthrough list. ``NAME=VALUE`` is rejected so no value sits in config."""
+    if names is None:
+        return ()
+    if not isinstance(names, (list, tuple)):
+        raise ValueError(f"{where} must be a list of variable names")
+    for name in names:
+        if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
+            raise ValueError(f"{where} entries must be variable names, not values or patterns")
+        problem = _passthrough_problem(name, allowed_harness)
+        if problem:
+            raise ValueError(f"{where}: {name} {problem}")
+    return tuple(dict.fromkeys(names))
+
+
+@dataclass(frozen=True)
+class EnvPolicy:
+    """Project passthrough: ``[env].passthrough`` for every child, ``[env.harness].<name>`` for one worker CLI.
+
+    Validated here, so every instance is, and read-only afterwards. The filter checks the names again.
+    """
+
+    passthrough: tuple[str, ...] = ()
+    by_harness: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.by_harness, Mapping):
+            raise ValueError("[env.harness] must be a table")
+        unknown = sorted(str(name) for name in self.by_harness if name not in SUPPORTED_HARNESSES)
+        if unknown:
+            raise ValueError(f"[env.harness] has unknown harnesses: {', '.join(unknown)}")
+        by_harness = {
+            name: validate_env_names(names, f"[env.harness].{name}", allowed_harness=name)
+            for name, names in self.by_harness.items()
+        }
+        object.__setattr__(self, "passthrough", validate_env_names(self.passthrough, "[env].passthrough"))
+        object.__setattr__(self, "by_harness", MappingProxyType(by_harness))
+
+
+_NO_PASSTHROUGH = EnvPolicy()
+
+
+def env_policy_from_config(config: dict[str, Any] | None) -> EnvPolicy:
+    section = (config or {}).get("env", {})
+    if not isinstance(section, dict):
+        raise ValueError("[env] must be a table")
+    return EnvPolicy(passthrough=section.get("passthrough"), by_harness=section.get("harness", {}))
+
+
+def _filter_env(
+    source: Mapping[str, str],
+    allowed_names: Iterable[str],
+    allowed_prefixes: tuple[str, ...] = BASE_ENV_PREFIXES,
+    *,
+    credentials: Iterable[str] = (),
+    host_names: frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    """The only place a child's variables are chosen, whoever starts the child.
+
+    A credential passes only when ``credentials`` names it, never by prefix or by ``allowed_names``. Host
+    control and startup names pass only through ``host_names``, and a proxy URL never with userinfo.
+    """
+    names, credentials = set(allowed_names), set(credentials)
+    out: dict[str, str] = {}
+    for key, value in source.items():
+        if key not in host_names:
+            if _is_reserved_or_startup(key):
+                continue
+            if _is_credential(key):
+                if key not in credentials:
+                    continue
+            elif key not in names and not key.startswith(allowed_prefixes):
+                if key.upper() not in PROXY_ENV_NAMES & names:  # Http_Proxy is as good as HTTP_PROXY
+                    continue
+        if is_proxy_env_name(key) and proxy_url_has_credentials(value):
+            continue
+        out[key] = value
+    return out
+
+
+def verification_env(
+    source: Mapping[str, str] | None = None,
+    *,
+    env_policy: EnvPolicy | None = None,
+) -> dict[str, str]:
+    """The environment for replay, G3 and held-out runs: base names and project passthrough, no credentials."""
+    source = os.environ if source is None else source
+    policy = env_policy or _NO_PASSTHROUGH
+    return _filter_env(source, BASE_ENV_NAMES | frozenset(policy.passthrough))
+
+
+def _switched_on(source: Mapping[str, str], conditional: Mapping[str, Iterable[str]]) -> set[str]:
+    """The conditional names whose switch is on in ``source``."""
+    return {
+        name
+        for switch, extra in conditional.items()
+        if source.get(switch, "").strip().lower() in _TRUE_SWITCH_VALUES
+        for name in extra
+    }
+
+
+def worker_env_spec(
+    harness: str,
+    *,
+    env_policy: EnvPolicy | None = None,
+    source: Mapping[str, str] | None = None,
+    include_credentials: bool = True,
+) -> dict[str, Any]:
+    """The names (and prefixes) a worker of ``harness`` may see: no values, so it can sit on a command line.
+
+    Without ``source`` the cloud credentials stay under ``conditional``, for ``env_from_spec`` to decide
+    in the environment the worker really starts in.
+    """
+    policy = env_policy or _NO_PASSTHROUGH
+    names = BASE_ENV_NAMES | WORKER_ONLY_ENV_NAMES
+    names |= {name for name in policy.passthrough if _passthrough_problem(name, None) is None}
+    conditional: dict[str, set[str]] = {}
+    if include_credentials:
+        own = {name for name in policy.by_harness.get(harness, ()) if _passthrough_problem(name, harness) is None}
+        own |= HARNESS_ENV_NAMES.get(harness, frozenset())
+        if harness == "claude":
+            conditional = {switch: set(extra) for switch, extra in CLAUDE_CLOUD_ENV_NAMES.items()}
+        for name in own:
+            switch = _cloud_switch(harness, name)  # naming a cloud credential does not switch that cloud on
+            if switch:
+                conditional[switch].add(name)
+            else:
+                names |= {name}
+    if source is not None:
+        names |= _switched_on(source, conditional)
+        conditional = {}
+    spec: dict[str, Any] = {"names": sorted(names), "prefixes": list(BASE_ENV_PREFIXES)}
+    if conditional:
+        spec["conditional"] = {switch: sorted(extra) for switch, extra in conditional.items()}
+    return spec
+
+
+def env_from_spec(spec: Mapping[str, Any], source: Mapping[str, str]) -> dict[str, str]:
+    """Apply a ``worker_env_spec`` to the environment the worker starts in; its cloud switches count there."""
+    names = {*spec["names"], *_switched_on(source, spec.get("conditional", {}))}
+    return _filter_env(source, names, tuple(spec["prefixes"]), credentials=names)
+
+
+def worker_env(
+    harness: str,
+    source: Mapping[str, str] | None = None,
+    *,
+    env_policy: EnvPolicy | None = None,
+    include_credentials: bool = True,
+) -> dict[str, str]:
+    """The environment of a headless worker: verification set plus its own harness's credentials when authorized."""
+    source = os.environ if source is None else source
+    return env_from_spec(
+        worker_env_spec(harness, env_policy=env_policy, include_credentials=include_credentials), source,
+    )
+
+
+# What a terminal runs: import asw from the directory named in the first argument (on the path only for
+# that import, so nothing beside asw shadows the standard library) and hand over to ``exec_from_spec``.
+ENV_SHIM = (
+    "import sys;sys.path.insert(0,sys.argv[1]);import asw;del sys.path[0];"
+    "from asw.policy import exec_from_spec;exec_from_spec(sys.argv[2],sys.argv[4:])"
+)
+
+
+def exec_from_spec(spec_json: str, command: list[str]) -> None:
+    """Become ``command`` with this process's environment filtered by the spec, plus its isolation values."""
+    spec = json.loads(spec_json)
+    os.execvpe(command[0], command, {**env_from_spec(spec, os.environ), **spec["set"]})
+
+
+def terminal_command(
+    harness: str,
+    isolation: Mapping[str, str],
+    command: list[str],
+    *,
+    env_policy: EnvPolicy | None = None,
+    include_credentials: bool = True,
+) -> list[str]:
+    """``command`` wrapped so a herdr-core terminal gives the worker the same allowlist as a headless spawn.
+
+    The command line holds names and asw's own isolation values, never a value from the environment.
+    """
+    spec = {
+        **worker_env_spec(harness, env_policy=env_policy, include_credentials=include_credentials),
+        "set": dict(isolation),
+    }
+    package_parent = str(Path(__file__).resolve().parents[1])
+    return [sys.executable, "-I", "-c", ENV_SHIM, package_parent, json.dumps(spec, sort_keys=True), "--", *command]
+
+
+_HELPER_BASE_NAMES = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TZ", "LANG", "LANGUAGE",
+    "DEVELOPER_DIR", "SDKROOT", "SYSTEMROOT", "COMSPEC",
+})
+
+
+def system_helper_env(
+    source: Mapping[str, str] | None = None,
+    *,
+    extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Minimal environment for system utilities like ``ps`` and ``mount`` (no credentials)."""
+    source = os.environ if source is None else source
+    env = _filter_env(source, _HELPER_BASE_NAMES, ("LC_",))
+    if extra:
+        env.update(extra)
+    return env
+
+
+def git_helper_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Minimal environment for git helper subprocesses (no credentials, no prompt, no startup hijacks)."""
+    source = os.environ if source is None else source
+    # SSH_AUTH_SOCK is a live signing capability, kept on purpose: git may need it for SSH remotes and signed
+    # commits. These are asw's own git calls; no worker, replay or G3 child gets it by default.
+    git_names = _HELPER_BASE_NAMES | {
+        "GIT_CEILING_DIRECTORIES", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+        "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "SSH_AUTH_SOCK",
+    }
+    env = _filter_env(source, git_names, ("LC_",))
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    return env
+
+
+def herdr_helper_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Minimal environment for ``herdr-core`` control calls (control socket only, no provider credentials)."""
+    source = os.environ if source is None else source
+    return _filter_env(
+        source, _HELPER_BASE_NAMES | {"TERM", "COLORTERM"},
+        host_names=frozenset({"HC_TERMINAL_SOCKET", "HC_TERMINAL_ID", "HERDR_ENV"}),
+    )
+
+
 def build_isolated_env(
     mission_id: str, role: str, spawn_token: str, slot_index: int, tmp_root: Path,
 ) -> dict[str, str]:
     directory = tmp_root.resolve() / _role_component(role)
-    directory.parent.mkdir(parents=True, exist_ok=True)
+    private_mkdir(directory.parent)
     for existing in directory.parent.iterdir():
         _reject_case_collision(role, existing.name)
     if directory.is_symlink():
         raise ValueError(f"Worker temporary directory is a symlink: {directory}")
-    directory.mkdir(exist_ok=True)
+    private_mkdir(directory)
     for existing in directory.parent.iterdir():
         _reject_case_collision(role, existing.name)
     return {

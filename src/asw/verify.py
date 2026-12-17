@@ -2,7 +2,9 @@
 
 Everything here that runs a command runs it unsandboxed. G3 isolates *files* (a clean
 base tree, immutable held-out tests, a scrubbed environment); it does not contain code
-under test, which could still fake success by exiting 0 on import.
+under test, which could still fake success by exiting 0 on import. Because ``HOME``
+remains in the base allowlist so language toolchains work, files on disk under ``HOME``
+(such as SSH keys or cloud config files) are not isolated without an OS filesystem sandbox.
 """
 
 from __future__ import annotations
@@ -10,23 +12,31 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 
-from asw.schema import ClaimVerdict, EventType, EvidenceMode, EvidenceRecord, LedgerEvent, MissionState
+from asw.evidence import (
+    evaluate_g4_evidence,
+    replayed_claims,  # noqa: F401  (part of this module's interface)
+    unusable_command,
+    validate_evidence,
+)
+from asw.policy import EnvPolicy, git_helper_env, verification_env
+from asw.logfilter import sanitized_tail
+from asw.ownership import OwnedDirectory, publish, staged_directory
+from asw.redact import command_has_secret, redact_text
+from asw.schema import ClaimVerdict, EvidenceMode, EvidenceRecord, MissionState
 from asw.spawn import check_g1_liveness, is_group_alive
-from asw.store import claim_key, inconclusive_claims, unfilled_checklist
+from asw.store import inconclusive_claims, unfilled_checklist
 
 TAIL_CHARS = 4000
-SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 NOISE_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv"})
 # Files that configure the runner or run at interpreter start, wherever they sit.
 RUNNER_FILES = frozenset(
@@ -52,23 +62,30 @@ class ReplayResult:
 # --- running commands -------------------------------------------------------
 
 
-def _clean_env() -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if key not in SCRUBBED_ENV}
+def _clean_env(env_policy: EnvPolicy | None = None) -> dict[str, str]:
+    """Base allowlist plus the project's passthrough: no worker credential reaches a replay or G3 run."""
+    env = {
+        key: value
+        for key, value in verification_env(env_policy=env_policy).items()
+        if key not in SCRUBBED_ENV
+    }
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
-def _run(command: list[str] | str, cwd: Path, timeout_s: float) -> tuple[int | None, str, str]:
+def _run(
+    command: list[str] | str,
+    cwd: Path,
+    timeout_s: float,
+    *,
+    env_policy: EnvPolicy | None = None,
+) -> tuple[int | None, str, str]:
     """``(exit code or None on timeout, stdout tail, stderr tail)``; no process survives."""
-
-    def tail(stream: Any) -> str:
-        stream.seek(max(0, stream.seek(0, os.SEEK_END) - TAIL_CHARS))
-        return stream.read().decode("utf-8", errors="replace")
 
     # Files, not pipes: a leftover grandchild holding a pipe would block the read.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(
-            command, shell=isinstance(command, str), cwd=cwd, env=_clean_env(),
+            command, shell=isinstance(command, str), cwd=cwd, env=_clean_env(env_policy),
             stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
         )
         try:
@@ -82,7 +99,7 @@ def _run(command: list[str] | str, cwd: Path, timeout_s: float) -> tuple[int | N
                 except (ProcessLookupError, PermissionError):
                     pass
                 proc.wait()
-        return code, tail(out), tail(err)
+        return code, sanitized_tail(out, TAIL_CHARS), sanitized_tail(err, TAIL_CHARS)
 
 
 # --- I6: evidence replay ----------------------------------------------------
@@ -96,14 +113,22 @@ def replay_code_evidence(
     base_dir: Path,
     head_dir: Path,
     timeout_s: float = 60.0,
+    env_policy: EnvPolicy | None = None,
 ) -> ReplayResult:
     """VERIFIED only when the command fails on base and passes on head."""
 
     def result(verdict: ClaimVerdict, reason: str, base: int | None = None, head: int | None = None):
-        return ReplayResult(claim_id, role, verdict, EvidenceMode.REPLAY_VERIFIED, base, head, None, reason)
+        return ReplayResult(
+            claim_id, role, verdict, EvidenceMode.REPLAY_VERIFIED, base, head, None, redact_text(reason),
+        )
 
     if not (command and (command.strip() if isinstance(command, str) else True)):
         return result(ClaimVerdict.NOT_VERIFIED, "empty command")
+    cmd_text = command if isinstance(command, str) else " ".join(command)
+    if command_has_secret(command):
+        return result(ClaimVerdict.NOT_VERIFIED, "command contains sensitive credential material")
+    if reason := unusable_command(cmd_text):
+        return result(ClaimVerdict.NOT_VERIFIED, reason)
     base_dir, head_dir = Path(base_dir), Path(head_dir)
     # A missing directory must not look like "fails on base".
     if not (base_dir.is_dir() and head_dir.is_dir()):
@@ -111,8 +136,8 @@ def replay_code_evidence(
     if base_dir.resolve() == head_dir.resolve():
         return result(ClaimVerdict.NOT_VERIFIED, "base and head are the same directory")
     try:
-        base_code = _run(command, base_dir, timeout_s)[0]
-        head_code = _run(command, head_dir, timeout_s)[0]
+        base_code = _run(command, base_dir, timeout_s, env_policy=env_policy)[0]
+        head_code = _run(command, head_dir, timeout_s, env_policy=env_policy)[0]
     except OSError as exc:
         return result(ClaimVerdict.INCONCLUSIVE, f"command could not start: {exc}")
     if base_code is None or head_code is None:
@@ -127,16 +152,6 @@ def replay_code_evidence(
     return result(ClaimVerdict.VERIFIED, "base-vs-head contrast verified", base_code, head_code)
 
 
-def _instant(value: str) -> datetime:
-    """An absolute ISO-8601 instant: date, time, and UTC offset. Rolling forms fail."""
-    if not isinstance(value, str) or "T" not in value:
-        raise ValueError(f"not an absolute ISO-8601 instant: {value!r}")
-    parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-    if parsed.tzinfo is None:
-        raise ValueError(f"instant has no UTC offset: {value!r}")
-    return parsed
-
-
 def verify_query_evidence(
     claim_id: str,
     role: str,
@@ -147,25 +162,29 @@ def verify_query_evidence(
     """A query result counts only with a pinned window and a matching artifact snapshot."""
 
     def result(verdict: ClaimVerdict, reason: str, digest: str | None = None):
-        return ReplayResult(claim_id, role, verdict, EvidenceMode.ARTIFACT_VERIFIED, None, None, digest, reason)
+        return ReplayResult(
+            claim_id, role, verdict, EvidenceMode.ARTIFACT_VERIFIED, None, None, digest, redact_text(reason),
+        )
 
-    if not evidence.time_window or len(evidence.time_window) != 2:
-        return result(ClaimVerdict.NOT_VERIFIED, "missing pinned time window")
-    try:
-        start, end = (_instant(value) for value in evidence.time_window)
-    except ValueError as exc:
-        return result(ClaimVerdict.NOT_VERIFIED, f"time window is not pinned: {exc}")
-    if start >= end:
-        return result(ClaimVerdict.NOT_VERIFIED, "time window start is not before its end")
+    if command_has_secret(evidence.command or ""):
+        return result(ClaimVerdict.NOT_VERIFIED, "evidence command contains sensitive credential material")
     if artifact_path is None or not Path(artifact_path).is_file():
         return result(ClaimVerdict.NOT_VERIFIED, "artifact file is missing")
     digest = hashlib.sha256(Path(artifact_path).read_bytes()).hexdigest()
-    if not evidence.artifact_hash or digest != evidence.artifact_hash.lower():
+    ok, reason = validate_evidence(evidence, ClaimVerdict.VERIFIED)  # the rule G4, status and audit apply
+    if not ok:
+        return result(ClaimVerdict.NOT_VERIFIED, str(reason), digest)
+    if digest != evidence.artifact_hash.lower():
         return result(ClaimVerdict.NOT_VERIFIED, "artifact hash does not match", digest)
     return result(ClaimVerdict.VERIFIED, "pinned window and artifact hash verified", digest)
 
 
-def replay_claims_parallel(tasks: list[dict[str, Any]], *, max_workers: int = 4) -> list[ReplayResult]:
+def replay_claims_parallel(
+    tasks: list[dict[str, Any]],
+    *,
+    max_workers: int = 4,
+    env_policy: EnvPolicy | None = None,
+) -> list[ReplayResult]:
     """Run tasks concurrently; results come back in input order.
 
     A task holds the keyword arguments of ``verify_query_evidence`` (when it has
@@ -175,12 +194,15 @@ def replay_claims_parallel(tasks: list[dict[str, Any]], *, max_workers: int = 4)
     def one(task: dict[str, Any]) -> ReplayResult:
         query = "evidence" in task
         try:
-            return (verify_query_evidence if query else replay_code_evidence)(**task)
+            if query:
+                return verify_query_evidence(**task)
+            kw = task if "env_policy" in task or env_policy is None else {**task, "env_policy": env_policy}
+            return replay_code_evidence(**kw)
         except Exception as exc:  # one bad task must not hide the other results
             mode = EvidenceMode.ARTIFACT_VERIFIED if query else EvidenceMode.REPLAY_VERIFIED
             return ReplayResult(
                 str(task.get("claim_id", "")), str(task.get("role", "")), ClaimVerdict.INCONCLUSIVE,
-                mode, None, None, None, f"replay error: {type(exc).__name__}: {exc}",
+                mode, None, None, None, redact_text(f"replay error: {type(exc).__name__}: {exc}"),
             )
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -195,10 +217,31 @@ def _inside(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
 
 
+def _write_member(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "xb") as stream:
+        stream.write(data)
+    path.chmod(0o444)
+
+
 def lock_held_out_bundle(source_paths: list[Path], bundle_dir: Path, *, repo_root: Path) -> dict[str, Any]:
-    """Copy held-out files outside the repo, hash them, and make the bundle read-only."""
-    root, bundle = Path(repo_root).resolve(), Path(bundle_dir).resolve()
-    if _inside(bundle, root):
+    """Copy held-out files outside the repo, hash them, and make the bundle read-only. Returns the manifest."""
+    return publish_held_out_bundle(source_paths, bundle_dir, repo_root=repo_root)[0]
+
+
+def publish_held_out_bundle(
+    source_paths: list[Path], bundle_dir: Path, *, repo_root: Path,
+) -> tuple[dict[str, Any], str, OwnedDirectory]:
+    """``(manifest, its digest, the directory to discard if the bundle is not used after all)``.
+
+    The bundle is built and checked in a private staging directory, then renamed into place: it is complete
+    the moment it exists, and an existing bundle is never written to.
+    """
+    root, bundle = Path(repo_root).resolve(), Path(bundle_dir)
+    bundle = bundle.parent.resolve() / bundle.name
+    if bundle.is_symlink():
+        raise ValueError(f"Bundle path is a symlink: {bundle}")
+    if bundle == root or root in bundle.parents:
         raise ValueError("The held-out bundle must live outside the repository")
     if bundle.exists() and any(bundle.iterdir()):
         raise ValueError(f"Bundle directory is not empty: {bundle}")
@@ -216,28 +259,59 @@ def lock_held_out_bundle(source_paths: list[Path], bundle_dir: Path, *, repo_roo
     if not files:
         raise ValueError("No held-out files to lock")
 
-    hashes = {}
-    for relative, path in sorted(files.items()):
-        data = path.read_bytes()
-        target = bundle / "files" / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        hashes[relative] = hashlib.sha256(data).hexdigest()
-    manifest = {"files": hashes}
-    (bundle / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=1), encoding="utf-8")
+    with staged_directory(bundle) as staging:
+        hashes = {}
+        for relative, path in sorted(files.items()):
+            data = path.read_bytes()
+            _write_member(staging / "files" / relative, data)
+            hashes[relative] = hashlib.sha256(data).hexdigest()
+        manifest = {"files": hashes}
+        encoded = json.dumps(manifest, sort_keys=True, indent=1).encode("utf-8")
+        _write_member(staging / "manifest.json", encoded)
+        for directory, _, _ in os.walk(staging, topdown=False):
+            os.chmod(directory, 0o555)
+        digest = bundle_digest(staging)  # read back: what is published is what was hashed
+        if digest != hashlib.sha256(encoded).hexdigest():
+            raise ValueError("The held-out bundle changed while it was written")
+        return manifest, digest, publish(staging, bundle)
 
-    for directory, _, names in os.walk(bundle, topdown=False):
-        for name in names:
-            os.chmod(Path(directory) / name, 0o444)
-        os.chmod(directory, 0o555)
-    return manifest
+
+_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+def _open_regular_file(
+    name: Path | str, dir_fd: int | None = None, *, single_link: bool = False
+) -> tuple[BinaryIO, int]:
+    stream = os.fdopen(os.open(name, _READ, dir_fd=dir_fd), "rb")
+    try:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"not a regular file: {name}")
+        if single_link and info.st_nlink != 1:
+            raise ValueError(f"not a regular single-link file: {name}")
+        return stream, info.st_mode
+    except BaseException:
+        stream.close()
+        raise
 
 
 def _load_bundle(bundle_dir: Path) -> tuple[list[str], dict[str, bytes], str | None]:
     """``(problems, {relative path: the bytes that were hashed}, manifest digest)``."""
-    bundle = Path(bundle_dir)
     try:
-        raw = (bundle / "manifest.json").read_bytes()
+        fd = os.open(bundle_dir, _READ | os.O_DIRECTORY)
+    except OSError as exc:
+        return [f"bundle unreadable: {exc}"], {}, None
+    try:
+        return _load_bundle_at(fd)
+    finally:
+        os.close(fd)
+
+
+def _load_bundle_at(fd: int) -> tuple[list[str], dict[str, bytes], str | None]:
+    try:
+        stream, _ = _open_regular_file("manifest.json", fd, single_link=True)
+        with stream:
+            raw = stream.read()
         expected = json.loads(raw)["files"]
         if not isinstance(expected, dict) or not expected:
             raise ValueError("manifest lists no files")
@@ -249,21 +323,41 @@ def _load_bundle(bundle_dir: Path) -> tuple[list[str], dict[str, bytes], str | N
         return [f"manifest unreadable: {exc}"], {}, None
 
     problems, contents, found = [], {}, set()
-    root = bundle / "files"
-    for directory, directories, names in os.walk(root):
-        for name in [*directories, *names]:
-            path = Path(directory) / name
-            relative = path.relative_to(root).as_posix()
-            if path.is_symlink():
-                problems.append(f"symlink: {relative}")
-            elif path.is_file():
-                found.add(relative)
-                if relative not in expected:
-                    problems.append(f"extra: {relative}")
-                    continue
-                contents[relative] = path.read_bytes()
-                if hashlib.sha256(contents[relative]).hexdigest() != expected[relative]:
-                    problems.append(f"modified: {relative}")
+    def walk(directory: PurePosixPath, child_fd: int) -> None:
+        for name in os.listdir(child_fd):
+            path = directory / name
+            relative = path.as_posix()
+            try:
+                info = os.stat(name, dir_fd=child_fd, follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    problems.append(f"symlink: {relative}")
+                elif stat.S_ISDIR(info.st_mode):
+                    nested = os.open(name, _READ | os.O_DIRECTORY, dir_fd=child_fd)
+                    try:
+                        walk(path, nested)
+                    finally:
+                        os.close(nested)
+                else:
+                    found.add(relative)
+                    if relative not in expected:
+                        problems.append(f"extra: {relative}")
+                        continue
+                    stream, _ = _open_regular_file(name, child_fd, single_link=True)
+                    with stream:
+                        contents[relative] = stream.read()
+                    if hashlib.sha256(contents[relative]).hexdigest() != expected[relative]:
+                        problems.append(f"modified: {relative}")
+            except (OSError, ValueError) as exc:
+                problems.append(f"unreadable: {relative}: {exc}")
+
+    try:
+        files = os.open("files", _READ | os.O_DIRECTORY, dir_fd=fd)
+        try:
+            walk(PurePosixPath(), files)
+        finally:
+            os.close(files)
+    except (OSError, RecursionError) as exc:
+        problems.append(f"bundle files unreadable: {exc}")
     problems += [f"missing: {relative}" for relative in set(expected) - found]
     return sorted(problems), contents, hashlib.sha256(raw).hexdigest()
 
@@ -297,7 +391,7 @@ def git_head(directory: Path) -> str | None:
     """The commit checked out in ``directory``; uncommitted changes are not captured."""
     if not (Path(directory) / ".git").exists():
         return None
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env = {k: v for k, v in git_helper_env().items() if not k.startswith("GIT_") or k == "GIT_CEILING_DIRECTORIES"}
     try:
         done = subprocess.run(
             ["git", "-C", str(directory), "rev-parse", "HEAD"],
@@ -312,7 +406,7 @@ def _list_tree(root: Path) -> dict[str, tuple[str, str]]:
     """``{path: (kind, fingerprint)}``; one listing rule for both base and head."""
     root = Path(root)
     if (root / ".git").exists():
-        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env = {k: v for k, v in git_helper_env().items() if not k.startswith("GIT_") or k == "GIT_CEILING_DIRECTORIES"}
         output = subprocess.run(
             ["git", "-C", str(root), "-c", "core.fsmonitor=false", "ls-files", "-z", "-co",
              "--exclude-standard"],
@@ -335,9 +429,24 @@ def _list_tree(root: Path) -> dict[str, tuple[str, str]]:
         if path.is_symlink():
             entries[name] = ("link", os.readlink(path))
         elif path.is_file():
-            executable = "x" if path.stat().st_mode & 0o111 else "-"
-            entries[name] = ("file", executable + hashlib.sha256(path.read_bytes()).hexdigest())
+            entries[name] = ("file", _file_fingerprint(path))
     return entries
+
+
+def _file_fingerprint(path: Path) -> str:
+    stream, mode = _open_regular_file(path)
+    with stream:
+        executable = "x" if mode & 0o111 else "-"
+        return executable + hashlib.sha256(stream.read()).hexdigest()
+
+
+def _copy_listed_file(source: Path, target: Path, fingerprint: str) -> None:
+    stream, mode = _open_regular_file(source)
+    with stream, target.open("xb") as out:
+        shutil.copyfileobj(stream, out)
+    target.chmod(0o755 if mode & 0o111 else 0o644)
+    if _file_fingerprint(target) != fingerprint:
+        raise ValueError("repository file changed while being copied")
 
 
 def _clear_for(tree: Path, relative: str) -> Path:
@@ -396,6 +505,7 @@ def run_clean_base_g3(
     allowed_diff_prefixes: tuple[str, ...] = ("src/",),
     timeout_s: float = 120.0,
     expected_manifest_sha256: str | None = None,
+    env_policy: EnvPolicy | None = None,
 ) -> dict[str, Any]:
     """Run the held-out tests on base + the allowed part of head's diff + the bundle.
 
@@ -404,9 +514,14 @@ def run_clean_base_g3(
     shas: dict[str, str | None] = {}
 
     def refused(reason: str, *, manifest_ok: bool | None = None) -> dict[str, Any]:
-        verdict = {"passed": False, "reason": reason, "tamper_detected": [], "exit_code": None, **shas}
+        verdict = {"passed": False, "reason": redact_text(reason), "tamper_detected": [], "exit_code": None, **shas}
         return verdict if manifest_ok is None else {**verdict, "manifest_ok": manifest_ok}
 
+    # Also for a command recorded by an earlier version: it is never run.
+    if command_has_secret(test_command):
+        return refused("the G3 command contains credential material")
+    if reason := unusable_command(" ".join(test_command)):
+        return refused(f"the G3 command cannot be used: {reason}")
     if g1_result is not None and not g1_result.get("passed", False):
         return refused("G1 must pass before G3")
     base, head, bundle = Path(base_repo), Path(head_repo), Path(held_out_bundle)
@@ -428,18 +543,20 @@ def run_clean_base_g3(
 
     try:
         base_files, head_files = _list_tree(base), _list_tree(head)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return refused(f"cannot list repository files: {exc}", manifest_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="asw-g3-") as scratch:
         clean = Path(scratch)
-        for name, (kind, fingerprint) in sorted(base_files.items()):
-            target = _clear_for(clean, name)
-            if kind == "link":
-                os.symlink(fingerprint, target)
-            else:
-                shutil.copyfile(base / name, target)
-                target.chmod(0o755 if fingerprint.startswith("x") else 0o644)
+        try:
+            for name, (kind, fingerprint) in sorted(base_files.items()):
+                target = _clear_for(clean, name)
+                if kind == "link":
+                    os.symlink(fingerprint, target)
+                else:
+                    _copy_listed_file(base / name, target, fingerprint)
+        except (OSError, ValueError) as exc:
+            return refused(f"cannot copy listed base files: {exc}", manifest_ok=True)
 
         admitted = _allowed_paths(prefixes, base_files, head_files)
         tampered, apply, delete = [], [], []
@@ -461,15 +578,20 @@ def run_clean_base_g3(
                 apply.append(name)
         for name in delete:  # deletions first, so a file can become a directory
             _clear_for(clean, name)
-        for name in apply:
-            target = _clear_for(clean, name)
-            shutil.copyfile(head / name, target)
-            target.chmod(0o755 if head_files[name][1].startswith("x") else 0o644)
+        try:
+            for name in apply:
+                target = _clear_for(clean, name)
+                _copy_listed_file(head / name, target, head_files[name][1])
+            if (_list_tree(base) != base_files or _list_tree(head) != head_files
+                    or git_head(base) != shas["base_sha"] or git_head(head) != shas["head_sha"]):
+                return refused("base or head changed while preparing G3", manifest_ok=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return refused(f"cannot verify copied repository files: {exc}", manifest_ok=True)
         for name, data in sorted(held_out.items()):
             _clear_for(clean, name).write_bytes(data)
 
         try:
-            code, stdout, stderr = _run(test_command, clean, timeout_s)
+            code, stdout, stderr = _run(test_command, clean, timeout_s, env_policy=env_policy)
         except OSError as exc:
             return {**refused(f"test command could not start: {exc}", manifest_ok=True),
                     "tamper_detected": tampered}
@@ -494,44 +616,6 @@ def run_clean_base_g3(
 
 
 # --- gates ------------------------------------------------------------------
-
-
-def replayed_claims(events: list[LedgerEvent]) -> set[str]:
-    """Claim keys whose current VERIFIED verdict was produced by a replay, not self-reported."""
-    replayed: set[str] = set()
-    for event in sorted(events, key=lambda e: e.seq):
-        if event.event_type is EventType.WORKER_COMPLETE:
-            for claim in event.payload["result"].get("claims", []):
-                replayed.discard(claim_key(event.role, claim["claim_id"]))
-        elif event.event_type is EventType.CLAIM_VERIFIED:
-            key = claim_key(event.role, event.payload["claim_id"])
-            if event.payload["verdict"] == ClaimVerdict.VERIFIED.value and event.payload.get("evidence"):
-                replayed.add(key)
-            else:
-                replayed.discard(key)
-    return replayed
-
-
-def evaluate_g4_evidence(state: MissionState, *, replayed: set[str] | None = None) -> dict[str, Any]:
-    """Every VERIFIED claim needs well-formed evidence.
-
-    With ``replayed`` (see ``replayed_claims``) the evidence must also have come from a
-    replay: a worker's own report of it is not enough.
-    """
-    unverified = []
-    for key, claim in state.claims.items():
-        if claim.verdict is not ClaimVerdict.VERIFIED:
-            continue
-        evidence = claim.evidence
-        if evidence is None:
-            ok = False
-        elif evidence.mode is EvidenceMode.REPLAY_VERIFIED:
-            ok = evidence.exit_code == 0 and bool(evidence.command.strip())
-        else:
-            ok = bool(SHA256_RE.fullmatch(evidence.artifact_hash or ""))
-        if not ok or (replayed is not None and key not in replayed):
-            unverified.append(key)
-    return {"passed": not unverified, "unverified_claims": sorted(unverified)}
 
 
 def evaluate_all_gates(

@@ -271,9 +271,9 @@ def test_cli_has_no_checkout_relative_lookups_or_pythonpath_injection():
 
 
 def test_launcher_runs_watch_with_the_current_interpreter_only(tmp_path):
-    plan = cli.build_launch_plan(None, None, ".squad", {}, tmp_path)
+    plan = cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)
     assert plan["watch_argv"] == [sys.executable, "-m", "asw.cli", "watch", "--squad-dir",
-                                  str((tmp_path / ".squad").resolve())]
+                                  str((tmp_path / ".agent-swarm").resolve())]
 
 
 @pytest.mark.parametrize(("lead", "provider", "model", "flags"), [
@@ -291,7 +291,7 @@ def test_launch_plan_model_flags(tmp_path, lead, provider, model, flags):
         routing + f'[roles.lead]\nprovider_family = "{provider}"\nmodel = "base"\neffort = "low"\n'
         f'[roles.lead.models.{provider}]\nmodel = "{model}"\neffort = "xhigh"\n'
     )
-    plan = cli.build_launch_plan("test", lead, ".squad", {"HERDR_ENV": "1"}, tmp_path)
+    plan = cli.build_launch_plan("test", lead, ".agent-swarm", {"HERDR_ENV": "1"}, tmp_path)
     assert plan["lead_argv"][:-1] == [lead, *flags]
     assert plan["lead_argv"][-1].endswith("Objective: test")
     assert plan["steps"][-1]["argv"] == plan["lead_argv"]
@@ -300,7 +300,7 @@ def test_launch_plan_model_flags(tmp_path, lead, provider, model, flags):
 def test_launch_plan_model_config_reports_broken_toml(tmp_path):
     (tmp_path / "agentswarm.toml").write_text("[roles.lead")
     with pytest.raises(ValueError):
-        cli.build_launch_plan(None, None, ".squad", {}, tmp_path)
+        cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)
 
 
 @pytest.mark.parametrize(("routing", "role_harness", "lead", "model"), [
@@ -314,7 +314,7 @@ def test_launch_plan_prefers_lead_provider_when_harness_matches(tmp_path, routin
         routing + '[roles.lead]\nprovider_family = "anthropic"\nmodel = "anthropic-lead"\n'
         + role_harness + '[roles.lead.models.openai]\nmodel = "openai-lead"\n'
     )
-    argv = cli.build_launch_plan(None, lead, ".squad", {}, tmp_path)["lead_argv"]
+    argv = cli.build_launch_plan(None, lead, ".agent-swarm", {}, tmp_path)["lead_argv"]
     assert argv[argv.index("--model") + 1] == model
 
 
@@ -327,7 +327,7 @@ def test_launch_plan_prefers_lead_provider_when_harness_matches(tmp_path, routin
 def test_launch_plan_reports_malformed_config_tables(tmp_path, monkeypatch, capsys, contents, section):
     (tmp_path / "agentswarm.toml").write_text(contents)
     with pytest.raises(ValueError) as exc:
-        cli.build_launch_plan(None, None, ".squad", {}, tmp_path)
+        cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)
     assert section in str(exc.value)
 
     monkeypatch.chdir(tmp_path)
@@ -343,7 +343,7 @@ def test_spawn_forwards_role_profile_to_worker_policy(tmp_path, capsys, monkeypa
         '[roles.worker]\nprovider_family = "openai"\nmodel = "m"\nharness = "agy"\n'
         '[domains.codebase_write]\nread_only = false\n'
     )
-    flags = ["--mission-id", "m1", "--squad-dir", tmp_path / ".squad"]
+    flags = ["--mission-id", "m1", "--squad-dir", tmp_path / ".agent-swarm"]
     monkeypatch.chdir(tmp_path)
     assert asw(capsys, "start", "o", *flags, "--done", "d")[0] == 0
 
@@ -362,7 +362,7 @@ def test_runtime_config_reads_the_file_without_tomllib(tmp_path, monkeypatch):
     (tmp_path / "agentswarm.toml").write_text(
         '[runtime]\nherdr_session = "custom"\ndefault_lead = "codex"\nworktree_root = "/x"\n')
     assert cli._runtime_config(tmp_path) == {"herdr_session": "custom", "default_lead": "codex"}
-    assert cli.build_launch_plan(None, None, ".squad", {}, tmp_path)["lead"] == "codex"
+    assert cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)["lead"] == "codex"
 
 
 def test_runtime_config_falls_back_to_bundled_defaults_and_survives_a_broken_file(tmp_path, monkeypatch):
@@ -385,7 +385,7 @@ def test_spawn_needs_no_checkout_or_config_file(tmp_path, capsys, monkeypatch):
     work = tmp_path / "project"
     work.mkdir()
     monkeypatch.chdir(work)
-    flags = ["--mission-id", "m1", "--squad-dir", str(work / ".squad")]
+    flags = ["--mission-id", "m1", "--squad-dir", str(work / ".agent-swarm")]
     assert asw(capsys, "start", "o", *flags, "--done", "d", "--base", work)[0] == 0
     command = json.dumps([sys.executable, "-c", "pass"])
     code, out = asw(capsys, "spawn", *flags, "scout", "look", "--work-dir", work, "--command-json", command)
@@ -393,7 +393,7 @@ def test_spawn_needs_no_checkout_or_config_file(tmp_path, capsys, monkeypatch):
     brief = Path(out["spawn"]["prompt_path"]).read_text()
     from asw.resources import default_doctrine_text
     assert brief.startswith(default_doctrine_text("worker.md")) and "## Mission\no" in brief
-    assert LedgerStore(work / ".squad").events("m1")[2].event_type.value == "worker_spawning"
+    assert LedgerStore(work / ".agent-swarm").events("m1")[2].event_type.value == "worker_spawning"
 
 
 # --- a built wheel, with the checkout out of reach ---------------------------
@@ -443,7 +443,7 @@ def test_installed_wheel_runs_a_mission_without_the_checkout(wheel_env, tmp_path
         cwd=project, env=env, capture_output=True, text=True, check=True).stdout.strip()
     assert "site-packages" in package and not package.startswith(str(REPO))
 
-    flags = ["--mission-id", "m1", "--squad-dir", str(project / ".squad")]
+    flags = ["--mission-id", "m1", "--squad-dir", str(project / ".agent-swarm")]
     held = project / "held"
     held.mkdir()
     (held / "test_ok.py").write_text("def test_ok():\n    pass\n")
@@ -458,7 +458,7 @@ def test_installed_wheel_runs_a_mission_without_the_checkout(wheel_env, tmp_path
     assert "## Mission\no" in Path(spawned["spawn"]["prompt_path"]).read_text()
     collected = run(asw_bin, "collect", *flags, "scout")
     assert collected["outcome"] == "complete" and collected["state"] == "COMPLETED", collected
-    run(asw_bin, "resolve", *flags, "docs")
+    run(asw_bin, "resolve", *flags, "docs", "--why", "w")
     base, head = tmp_path / "base", tmp_path / "head"
     for tree in (base, head):
         shutil.copytree(project / "held", tree / "held")
@@ -480,7 +480,7 @@ def test_installed_wheel_runs_a_mission_without_the_checkout(wheel_env, tmp_path
     for relative in SKILL_DIRS.values():
         link = home / relative / "agent-swarm-skill"
         assert (link / "SKILL.md").is_file() and (link / "playbooks" / "implement.md").is_file()
-    doctor = subprocess.run([asw_bin, "doctor", "--squad-dir", str(project / ".squad")], cwd=project, env=env,
+    doctor = subprocess.run([asw_bin, "doctor", "--squad-dir", str(project / ".agent-swarm")], cwd=project, env=env,
                             capture_output=True, text=True, timeout=60)
     report = json.loads(doctor.stdout)
     assert report["config"]["ok"] and report["config"]["source"] == "bundled"

@@ -14,22 +14,39 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
-import tempfile
+import sys
 import time
 import uuid
+import weakref
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from asw import herdr
+from asw.fsutil import ledger_path, open_private_exclusive, private_mkdir, write_private_text
+from asw.logfilter import filter_command, start_filtered
 from asw.policy import (
+    EnvPolicy,
     HarnessGuardArtifact,
     WorkerPolicy,
     build_isolated_env,
     compile_harness_guard,
     streams_output,
+    system_helper_env,
+    terminal_command,
+    worker_env,
+)
+from asw.redact import (
+    redact_data,
+    redact_screen,
+    redact_text,
+    refuse_secret,
+    refuse_secret_command,
+    sensitive_env_values,
 )
 from asw.schema import (
     BudgetConfig,
@@ -44,6 +61,7 @@ from asw.store import (
     LedgerStore,
     Transaction,
     active_workers,
+    effective_spend,
     fold_events,
     validate_mission_id,
     validate_role,
@@ -96,6 +114,7 @@ class WaitOutcome:
 
 # Children of this process, kept so that exited ones can be reaped (a zombie looks alive).
 _CHILDREN: dict[int, subprocess.Popen] = {}
+_CHILD_STARTS: weakref.WeakKeyDictionary[subprocess.Popen, str] = weakref.WeakKeyDictionary()
 
 
 # --- ledger views -----------------------------------------------------------
@@ -129,6 +148,7 @@ def recorded_processes(events: Iterable[LedgerEvent]) -> list[dict[str, Any]]:
             "pid": event.payload["pid"],
             "pgid": event.payload.get("pgid", event.payload["pid"]),
             "pid_start": event.payload.get("pid_start"),
+            "spawn_token": event.payload.get("spawn_token"),
         }
         for event in events
         if event.event_type is EventType.WORKER_RUNNING and event.payload.get("pid")
@@ -146,20 +166,13 @@ def uses_herdr(events: Iterable[LedgerEvent], role: str | None = None) -> bool:
 
 
 def _spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
-    """Total host-observed cost and tokens over every completion and failure, retries included.
+    """Total host-observed ``(cost_usd, tokens)``: the rule ``fold_events`` and ``asw audit`` also use.
 
     A failed worker (timeout, stall, no parseable result) can have spent too: ``asw collect``
     and ``asw collect --fail`` record what its CLI output showed on the ``WORKER_FAIL`` event.
+    Each launch counts once (see ``effective_spend_by_launch``); retries are separate launches.
     """
-    results = [
-        e.payload["result"] if e.event_type is EventType.WORKER_COMPLETE else e.payload
-        for e in events
-        if e.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL)
-    ]
-    return (
-        sum(max(0.0, float(r.get("cost_usd", 0.0))) for r in results),
-        sum(max(0, int(r.get("tokens_used", 0))) for r in results),
-    )
+    return effective_spend(events)
 
 
 # --- processes --------------------------------------------------------------
@@ -201,7 +214,7 @@ def _process_info(pid: int) -> tuple[str, str] | None:
     try:
         done = subprocess.run(
             ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5, env={**os.environ, "LC_ALL": "C"},
+            capture_output=True, text=True, timeout=5, env=system_helper_env(extra={"LC_ALL": "C"}),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -209,23 +222,165 @@ def _process_info(pid: int) -> tuple[str, str] | None:
     return (parts[0], parts[1].strip()) if done.returncode == 0 and len(parts) == 2 else None
 
 
-def owns_group(pid: int, pgid: int, pid_start: str | None) -> bool:
-    """True while the process group we launched still has members.
+class _UnknownOwner(RuntimeError):
+    """The group may still be live, but signalling it would be unsafe."""
 
-    A pid cannot be recycled while a group still uses it as its id. So if the leader
-    pid now belongs to a process with another start time or group, our group is gone.
-    """
+
+class GroupOwnership(str, Enum):
+    OWNED = "owned"
+    FOREIGN = "foreign"
+    UNKNOWN = "unknown"
+
+
+def _group_member_pids(pgid: int) -> list[int] | None:
+    try:
+        done = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "pgid="], capture_output=True, text=True, timeout=5,
+                              env=system_helper_env(extra={"LC_ALL": "C"}))
+        if done.returncode != 0:
+            return None
+        members = []
+        for line in done.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and int(parts[1]) == pgid:
+                members.append(int(parts[0]))
+        return members
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _member_env(pid: int) -> tuple[bool, str]:
+    try:
+        if sys.platform.startswith("linux"):
+            text = Path(f"/proc/{pid}/environ").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+            return True, text
+        done = subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True,
+                              text=True, errors="replace", timeout=5, env=system_helper_env(extra={"LC_ALL": "C"}))
+        if done.returncode != 0:
+            return False, ""
+        text = done.stdout
+        return " PATH=" in f" {text}", text
+    except (OSError, subprocess.SubprocessError):
+        return False, ""
+
+
+def _spawn_tokens_in(text: str) -> list[str]:
+    return re.findall(r"(?:^|\s)ASW_SPAWN_TOKEN=([^\s]*)", text)
+
+
+def _members_ownership(pgid: int, token: str | None, *, leader_pid: int | None, leader_alive: bool) -> GroupOwnership:
     if not is_group_alive(pgid):
-        return False
+        return GroupOwnership.FOREIGN
+    members = _group_member_pids(pgid)
+    if members is None:
+        return GroupOwnership.UNKNOWN  # failed inspection
+    if not members:
+        return GroupOwnership.FOREIGN  # the group disappeared during the lookup
+    saw_other, leader_lacks, live_member = False, False, False
+    for member in members:
+        info = _process_info(member)
+        if info is not None and info[0].startswith("Z"):
+            continue  # a zombie is not a live member
+        if info is None and not is_pid_alive(member):
+            continue
+        live_member = True
+        readable, text = _member_env(member)
+        if not readable:
+            continue
+        tokens = _spawn_tokens_in(text)
+        if token is not None and token in tokens:
+            return GroupOwnership.OWNED
+        if token is not None and any(value and value != token for value in tokens):
+            saw_other = True
+        if leader_alive and member == leader_pid and token is not None and token not in tokens:
+            leader_lacks = True
+    if not live_member:
+        return GroupOwnership.FOREIGN  # only zombies remain in the group
+    if saw_other or leader_lacks:
+        return GroupOwnership.FOREIGN
+    return GroupOwnership.FOREIGN if not is_group_alive(pgid) else GroupOwnership.UNKNOWN
+
+
+def group_ownership(pid: int, pgid: int, pid_start: str | None, token: str | None = None) -> GroupOwnership:
+    """Owned, foreign, or unknown; unknown and no-group-leader are never signalled."""
+    pid_start = pid_start or None
+    token = token or None
+    if not is_group_alive(pgid):
+        return GroupOwnership.FOREIGN
+    if pid != pgid:
+        return GroupOwnership.UNKNOWN
     if is_pid_alive(pid):
         info = _process_info(pid)
-        if info and pid_start and info[1] != pid_start:
-            return False
-        try:
-            return os.getpgid(pid) == pgid
-        except ProcessLookupError:  # exited leader not yet reaped; members may remain
-            return True
-    return True
+        if info is not None and info[0].startswith("Z"):
+            pass  # the leader is a zombie; any live member still decides below
+        elif info is not None:
+            start = info[1]
+            if pid_start is not None and start != pid_start:
+                return GroupOwnership.FOREIGN
+            try:
+                if os.getpgid(pid) != pgid:
+                    return GroupOwnership.FOREIGN
+            except ProcessLookupError:  # the leader exited during ps; children may remain
+                pass
+            except OSError:
+                return GroupOwnership.UNKNOWN
+            else:
+                if pid_start is not None:
+                    return GroupOwnership.OWNED
+                if token is None:
+                    return GroupOwnership.OWNED  # an old row with neither start time nor token
+                return _members_ownership(pgid, token, leader_pid=pid, leader_alive=True)
+        else:
+            if not is_pid_alive(pid):
+                pass  # exited during the lookup
+            elif pid_start is None:
+                if token is None:
+                    return GroupOwnership.OWNED  # an old row with neither start time nor token
+                return GroupOwnership.UNKNOWN  # inspection failed
+            else:
+                child = _CHILDREN.get(pid)
+                if child is not None and child.poll() is None and _CHILD_STARTS.get(child) == pid_start:
+                    return GroupOwnership.OWNED
+                return GroupOwnership.UNKNOWN
+    if pid_start is None and token is None:
+        return GroupOwnership.OWNED if is_group_alive(pgid) else GroupOwnership.FOREIGN
+    return _members_ownership(pgid, token, leader_pid=None, leader_alive=False)
+
+
+def owns_group(pid: int, pgid: int, pid_start: str | None, token: str | None = None) -> bool:
+    """True only while the group is provably ours; unknown identity raises rather than signalling."""
+    state = group_ownership(pid, pgid, pid_start, token)
+    if state is GroupOwnership.OWNED:
+        return True
+    if state is GroupOwnership.FOREIGN:
+        return False
+    if pid != pgid:
+        raise _UnknownOwner(
+            f"PID {pid} is not the recorded group leader for {pgid}; cannot confirm identity of "
+            f"process group {pgid}; inspect and end it by hand")
+    raise _UnknownOwner(f"Cannot confirm identity of process group {pgid}; inspect and end it by hand")
+
+
+def live_processes(events: list[LedgerEvent], role: str | None = None) -> list[dict[str, Any]]:
+    """The recorded processes (of ``role``) whose groups still run, or may: an unknown owner counts."""
+    live = []
+    for process in recorded_processes(events):
+        if role in (None, process["role"]):
+            try:
+                if owns_group(process["pid"], process["pgid"], process["pid_start"], process["spawn_token"]):
+                    live.append(process)
+            except _UnknownOwner:
+                live.append(process)
+    return live
+
+
+def end_processes(events: list[LedgerEvent], role: str | None = None) -> None:
+    """Kill every process group these launches left. Raises if one survives or cannot be identified."""
+    for process in recorded_processes(events):
+        identity = (process["pid"], process["pgid"], process["pid_start"], process["spawn_token"])
+        if role in (None, process["role"]) and owns_group(*identity):
+            kill_process_group(process["pgid"])
+            if owns_group(*identity):
+                raise RuntimeError(f"Process group {process['pgid']} survived SIGKILL; not reaped")
 
 
 def _signal_group(pgid: int, signum: int) -> bool:
@@ -310,7 +465,7 @@ PI_READ_ONLY_TOOLS = {  # policy tool name (casefolded) -> pi's own tool name
     "grep": "grep", "ls": "ls", "list_dir": "ls",
 }
 _EFFORT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-STDIN_PROMPT_HARNESSES = ("codex", "pi")  # read the brief from stdin: zero .squad access for the worker
+STDIN_PROMPT_HARNESSES = ("codex", "pi")  # read the brief from stdin: zero .agent-swarm access for the worker
 SCHEMA_FILE = "result_schema.json"
 
 
@@ -319,24 +474,20 @@ def codex_output_path_for(log_path: Path) -> Path:
     return log_path.with_name(f"{log_path.stem}.last-message.json")
 
 
-def _write_file_atomic(path: Path, text: str, mode: int) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-    return path
+def codex_capture_path_for(log_path: Path) -> Path:
+    """The path ``codex exec -o`` is given: a FIFO the output filter reads, alone in a directory of its own."""
+    return log_path.with_name(f"{log_path.stem}.capture") / "last-message"
+
+
+def _discard_capture(log_path: Path) -> None:
+    """Remove the raw ``-o`` capture of a worker whose filter was killed before it could. It is never read."""
+    shutil.rmtree(codex_capture_path_for(log_path).parent, ignore_errors=True)
 
 
 def write_result_schema(directory: Path) -> Path:
     """Write the strict worker-result JSON schema, read-only, under a spawn's guard directory."""
     text = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
-    return _write_file_atomic(Path(directory) / SCHEMA_FILE, text, 0o444)
+    return write_private_text(Path(directory) / SCHEMA_FILE, text, mode=0o400)
 
 
 def _effort_flags(harness: str, effort: str | None, role: str | None = None) -> list[str]:
@@ -394,12 +545,12 @@ def build_headless_command(
     """The headless command for ``policy.harness``.
 
     The worker prints its ``WorkerResult`` as structured output and the host collects it:
-    nothing is written under ``.squad``. ``codex`` and ``pi`` read the brief from stdin, so
+    nothing is written under ``.agent-swarm``. ``codex`` and ``pi`` read the brief from stdin, so
     ``spawn_worker`` pipes ``prompt_path`` into them. ``claude`` reads it from ``briefs_dir``,
     given with ``--add-dir`` before ``--model`` so the variadic flag cannot swallow the prompt.
     ``agy`` has no stdin prompt and ``-p`` takes the prompt as its value (so ``-p`` goes last,
     never before another flag); with ``prompt_text`` the brief is inlined and nothing under
-    ``.squad`` is added to its workspace.
+    ``.agent-swarm`` is added to its workspace.
     """
     harness = policy.harness
     model_flag = _model_flag(policy.model)
@@ -608,6 +759,47 @@ def extract_host_result_and_usage(
     return {**result, "tokens_used": tokens, "cost_usd": cost}, tokens, cost
 
 
+# Pi repeats large snapshots in its compact JSONL progress events. Only completed
+# assistant messages count toward spend. turn_end is a fallback for older streams.
+_PI_PROGRESS = (
+    b'{"type":"message_update",', b'{"type":"message_start",',
+    b'{"type":"tool_execution_', b'{"type":"agent_end",', b'{"type":"turn_end",',
+    b'{"type":"message_end","message":{"role":"toolResult",',
+)
+
+
+def _pi_messages(path: Path) -> list[dict[str, Any]]:
+    """Stream compact Pi logs. An empty list delegates to the general decoder."""
+    messages = []
+    with path.open("rb", buffering=256 * 1024) as stream:
+        for line in stream:
+            if line.startswith(_PI_PROGRESS) or b"{" not in line:
+                continue
+            try:
+                event = json.loads(line.decode("utf-8", errors="replace"), parse_constant=_reject_constant)
+            except ValueError:
+                return []  # wrapped terminal output or pretty-printed JSON
+            if not isinstance(event, dict) or _result_dict(event) is not None:
+                return []  # raw result from a command override
+            if event.get("type") == "message_end":
+                message = event.get("message")
+                if isinstance(message, dict) and message.get("role", "assistant") == "assistant":
+                    messages.append(event)
+    return messages
+
+
+def _read_host_output(harness: str, path: Path) -> tuple[dict[str, Any] | None, int, float]:
+    if harness == "pi" and (messages := _pi_messages(path)):
+        result, tokens, cost = _pi_result(messages)
+        if result is not None:
+            result = {**result, "tokens_used": tokens, "cost_usd": cost}
+        return result, tokens, cost
+    return extract_host_result_and_usage(
+        harness, path.read_text(encoding="utf-8", errors="replace"),
+        codex_output_path=codex_output_path_for(path),
+    )
+
+
 def collect_worker_result(
     store: LedgerStore, mission_id: str, role: str, *, squad_dir: Path | None = None
 ) -> tuple[Path, dict[str, Any], int, float]:
@@ -626,18 +818,19 @@ def collect_worker_result(
         raise ValueError(f"{role} has no recorded output; pass --result-file")
     log_path, harness = Path(log), details.get("harness", "")
     codex_file = codex_output_path_for(log_path)
+    _discard_capture(log_path)
     try:
-        raw = log_path.read_text(encoding="utf-8", errors="replace")
+        result, tokens, cost = _read_host_output(harness, log_path)
     except OSError as exc:
         # codex leaves its final message in the -o file even when the log is missing or empty.
         if harness != "codex" or not codex_file.is_file():
             raise ValueError(f"Cannot read output of {role}: {exc}; pass --result-file") from exc
-        raw = ""
-    result, tokens, cost = extract_host_result_and_usage(harness, raw, codex_output_path=codex_file)
+        result, tokens, cost = extract_host_result_and_usage(harness, "", codex_output_path=codex_file)
     if result is None:
         raise ValueError(f"No WorkerResult JSON found in the output of {role}; pass --result-file")
-    path = Path(squad_dir or store.squad_dir) / mission_id / "results" / f"{role}.json"
-    _write_file_atomic(path, json.dumps(result, sort_keys=True, indent=1), 0o644)
+    result, _ = redact_data(result)
+    path = ledger_path(squad_dir or store.squad_dir, mission_id, "results") / f"{role}.json"
+    write_private_text(path, json.dumps(result, sort_keys=True, indent=1), mode=0o600)
     return path, result, tokens, cost
 
 
@@ -646,10 +839,7 @@ def host_usage(store: LedgerStore, mission_id: str, role: str) -> tuple[int, flo
     try:
         details = mission_state(store.events(mission_id)).workers[role].get("details", {})
         log_path = Path(details["log_path"])
-        _, tokens, cost = extract_host_result_and_usage(
-            details["harness"], log_path.read_text(encoding="utf-8", errors="replace"),
-            codex_output_path=codex_output_path_for(log_path),
-        )
+        _, tokens, cost = _read_host_output(details["harness"], log_path)
     except (KeyError, OSError, ValueError):
         return 0, 0.0
     return tokens, cost
@@ -682,9 +872,13 @@ def _is_current_launch(state: MissionState, role: str, token: str) -> bool:
 
 
 def _fail_launch(store: LedgerStore, mission_id: str, role: str, token: str, reason: str) -> None:
+    safe_reason = redact_text(reason)
     with store.transaction() as tx:
-        if _is_current_launch(mission_state(tx.events(mission_id)), role, token):
-            tx.append(mission_id, EventType.WORKER_FAIL, {"reason": reason, "spawn_token": token}, role)
+        state = mission_state(tx.events(mission_id))
+        worker = state.workers.get(role, {})
+        if (state.status == "ACTIVE" and worker.get("details", {}).get("spawn_token") == token
+                and worker.get("state") in (WorkerRunState.SPAWNING.value, WorkerRunState.RUNNING.value)):
+            tx.append(mission_id, EventType.WORKER_FAIL, {"reason": safe_reason, "spawn_token": token}, role)
 
 
 def spawn_worker(
@@ -697,6 +891,8 @@ def spawn_worker(
     squad_dir: Path | None = None,
     slot_index: int = 0,
     command_override: list[str] | None = None,
+    allow_provider_env: bool = False,
+    env_policy: EnvPolicy | None = None,
     inject_crash_before_exec: bool = False,
     dispatch_mode: str = "headless",
     herdr_runner: herdr.Runner | None = None,
@@ -706,47 +902,69 @@ def spawn_worker(
     """Commit the intent to spawn, launch in a new process group, then record the pid.
 
     Per-spawn files live under ``<squad_dir>/<mission_id>/``. With ``command_override``
-    the compiled guard is not on the command line, so the grade is recorded ADVISORY.
+    the compiled guard is not on the command line, so the grade is recorded ADVISORY
+    and provider credentials are withheld unless ``allow_provider_env=True``.
     ``limits`` (the brief's deadline and budget numbers) and ``extra_details`` (the work
     directory) are recorded with the spawn.
     """
     role = validate_role(policy.role)
     validate_mission_id(mission_id)
+    refuse_secret("The role", role)
     if dispatch_mode not in DISPATCH_MODES:
         raise ValueError(f"Unknown dispatch mode: {dispatch_mode!r}")
     if command_override is not None and not (
         command_override and all(isinstance(part, str) for part in command_override)
     ):
         raise ValueError("command_override must be a non-empty list of strings")
+    refuse_secret_command("The worker command", command_override)
 
     # Refuse before writing anything; re-checked authoritatively under the write lock.
     with store.transaction() as tx:
         _check_spawnable(tx, mission_id, role)
+        earlier = [e for e in tx.events(mission_id) if e.role == role]
+    if live_processes(earlier, role):
+        raise RuntimeError(f"An earlier process of {role} still runs; run `asw reap --role {role}` first")
 
     token = uuid.uuid4().hex
-    base = (Path(squad_dir or store.squad_dir) / mission_id).resolve()
+    for name in ("guards", "briefs", "logs", "results", "tmp"):
+        ledger_path(squad_dir or store.squad_dir, mission_id, name)
+    base = ledger_path(squad_dir or store.squad_dir, mission_id).resolve()
+    # These paths are recorded and read back, so they cannot be redacted.
+    refuse_secret("The path of the ledger or the work directory", base, work_dir)
     guard = compile_harness_guard(policy, base / "guards" / token)
     schema_path = write_result_schema(base / "guards" / token)
     prompt_path = base / "briefs" / f"{role}.md"
     log_path = base / "logs" / f"{role}-{token}.log"
+    safe_prompt = redact_text(prompt_text)  # before any command is built: agy takes the brief as an argument
     command = list(
         command_override
         or build_headless_command(
             policy, guard, prompt_path,
-            schema_path=schema_path, codex_output_path=codex_output_path_for(log_path),
-            briefs_dir=prompt_path.parent, prompt_text=prompt_text,
+            schema_path=schema_path, codex_output_path=codex_capture_path_for(log_path),
+            briefs_dir=prompt_path.parent, prompt_text=safe_prompt,
         )
     )
+    sidecar = ((codex_capture_path_for(log_path), codex_output_path_for(log_path))
+               if command_override is None and policy.harness == "codex" else None)
     # The brief goes to the process on stdin only where the CLI reads it there.
     stdin_prompt = command_override is None and policy.harness in STDIN_PROMPT_HARNESSES
+    include_credentials = command_override is None or allow_provider_env
     grade = EnforcementGrade.ADVISORY if command_override else guard.enforcement_grade
     streams = streams_output(policy.harness)
     effective_effort = None if command_override is not None else policy.effort
 
+    safe_details, _ = redact_data(extra_details or {})
+    safe_command, _ = redact_data(tuple(command))  # what callers print
     with store.transaction() as tx:
         _check_spawnable(tx, mission_id, role)
-        prompt_path.parent.mkdir(parents=True, exist_ok=True)
-        prompt_path.write_text(prompt_text, encoding="utf-8")
+        earlier = [e for e in tx.events(mission_id) if e.role == role]
+    if live_processes(earlier, role):
+        raise RuntimeError(f"An earlier process of {role} still runs; run `asw reap --role {role}` first")
+    with store.transaction() as tx:
+        _check_spawnable(tx, mission_id, role)
+        if [e for e in tx.events(mission_id) if e.role == role] != earlier:
+            raise RuntimeError(f"Launches of {role} changed while spawning; retry")
+        write_private_text(prompt_path, safe_prompt, mode=0o600)
         tx.append(
             mission_id,
             EventType.WORKER_SPAWNING,
@@ -762,7 +980,7 @@ def spawn_worker(
                 "dispatch_mode": dispatch_mode,
                 "streams_output": streams,
                 **({"limits": limits} if limits is not None else {}),
-                **(extra_details or {}),
+                **safe_details,
             },
             role,
         )
@@ -774,7 +992,8 @@ def spawn_worker(
         pid, terminal_id = _launch_in_terminal(
             store, mission_id, role, token, command, work_dir,
             slot_index=slot_index, base=base, log_path=log_path, runner=herdr_runner,
-            stdin_path=prompt_path if stdin_prompt else None,
+            stdin_path=prompt_path if stdin_prompt else None, harness=policy.harness,
+            env_policy=env_policy, include_credentials=include_credentials, sidecar=sidecar,
         )
         return SpawnRecord(
             mission_id=mission_id,
@@ -784,7 +1003,7 @@ def spawn_worker(
             provider_family=policy.provider_family,
             pid=pid or 0,
             pgid=pid or 0,
-            command=tuple(command),
+            command=safe_command,
             log_path=log_path,
             prompt_path=prompt_path,
             terminal_id=terminal_id,
@@ -793,49 +1012,52 @@ def spawn_worker(
             effort=effective_effort,
         )
 
-    try:
-        env = {**os.environ, **build_isolated_env(mission_id, role, token, slot_index, base / "tmp")}
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        stdin = open(prompt_path, "rb") if stdin_prompt else None
-        try:
-            with open(log_path, "wb") as log:  # the child keeps its own descriptor
-                proc = subprocess.Popen(
-                    command,
-                    cwd=work_dir,
-                    env=env,
-                    stdin=stdin or subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-        finally:
-            if stdin:
-                stdin.close()
-    except Exception as exc:
-        _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
-        raise
+    pid_start: str | None = None
 
-    _CHILDREN[proc.pid] = proc
-    try:
-        info = _process_info(proc.pid)
+    def record_running(started: subprocess.Popen[Any]) -> None:
+        """Commit the process while it still waits to start the worker."""
+        nonlocal pid_start
+        _CHILDREN[started.pid] = started
+        info = _process_info(started.pid)
+        if info:
+            _CHILD_STARTS[started] = pid_start = info[1]
         with store.transaction() as tx:
             if not _is_current_launch(mission_state(tx.events(mission_id)), role, token):
-                raise RuntimeError(f"{role} was reaped or closed during launch; process killed")
+                raise RuntimeError(f"{role} was reaped or closed during launch; the worker was not started")
             tx.append(
                 mission_id,
                 EventType.WORKER_RUNNING,
                 {
-                    "pid": proc.pid,
-                    "pgid": proc.pid,
-                    "pid_start": info[1] if info else None,
+                    "pid": started.pid,
+                    "pgid": started.pid,
+                    "pid_start": pid_start,
                     "spawn_token": token,
                     "log_path": str(log_path),
                 },
                 role,
             )
-    except BaseException as exc:
-        # An unrecorded process must not survive.
-        kill_process_group(proc.pid)
+
+    try:
+        env = {
+            **worker_env(policy.harness, env_policy=env_policy, include_credentials=include_credentials),
+            **build_isolated_env(mission_id, role, token, slot_index, base / "tmp"),
+        }
+        private_mkdir(log_path.parent)
+        stdin = open(prompt_path, "rb") if stdin_prompt else None
+        try:
+            # Create the token-specific log privately, refusing any existing file or symlink.
+            log_fd = open_private_exclusive(log_path, 0o600)
+            with os.fdopen(log_fd, "wb") as log:
+                # The filter leads the new group and runs the worker in it, so it outlives this process.
+                proc = start_filtered(
+                    command, secrets=sensitive_env_values(), sidecar=sidecar, popen=subprocess.Popen,
+                    before_start=record_running, cwd=work_dir, env=env, stdin=stdin or subprocess.DEVNULL,
+                    stdout=log, start_new_session=True,
+                )
+        finally:
+            if stdin:
+                stdin.close()
+    except Exception as exc:
         _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
         raise
 
@@ -847,11 +1069,11 @@ def spawn_worker(
         provider_family=policy.provider_family,
         pid=proc.pid,
         pgid=proc.pid,
-        command=tuple(command),
+        command=safe_command,
         log_path=log_path,
         prompt_path=prompt_path,
         streams_output=streams,
-        pid_start=info[1] if info else None,
+        pid_start=pid_start,
         effort=effective_effort,
     )
 
@@ -867,10 +1089,40 @@ def _group_leader_start(pid: int | None) -> str | None:
         return None
 
 
+def _launch_tokens(events: list[LedgerEvent], role: str | None = None) -> set[str]:
+    return {e.payload["spawn_token"] for e in events
+            if e.event_type is EventType.WORKER_SPAWNING and e.payload.get("spawn_token")
+            and role in (None, e.role)}
+
+
 def _kill_terminals_by_token(mission_id: str, tokens: set[str], runner: herdr.Runner | None) -> None:
+    """Discard every terminal of these launches, found by label. Each is looked up again just before it is
+    killed: an earlier kill can take seconds, and herdr may give an address out again meanwhile. One failure
+    does not stop the others; it is raised at the end."""
+    errors = []
     for terminal in herdr.list_mission_terminals(mission_id, include_finished=True, runner=runner):
         if terminal["token"] in tokens:
-            herdr.kill_and_remove_terminal(terminal["terminal_id"], runner=runner)
+            try:
+                herdr.kill_and_remove_terminal(
+                    terminal["terminal_id"], labels={"asw.mission": mission_id, "asw.token": terminal["token"]},
+                    runner=runner)
+            except herdr.HerdrError as exc:
+                errors.append(str(exc))
+    if errors:
+        raise herdr.HerdrError("; ".join(errors))
+
+
+def discard_mission_terminals(
+    mission_id: str, events: list[LedgerEvent], *, herdr_runner: herdr.Runner | None = None,
+) -> None:
+    """Discard the terminals of every launch in ``events``, including those whose cleanup failed earlier.
+    A launch made since ``events`` was read is not among them."""
+    if uses_herdr(events):
+        _kill_terminals_by_token(mission_id, _launch_tokens(events), herdr_runner)
+
+
+def record_labels(record: SpawnRecord) -> dict[str, str]:
+    return herdr.launch_labels(record.mission_id, record.role, record.spawn_token)
 
 
 def _launch_in_terminal(
@@ -886,14 +1138,24 @@ def _launch_in_terminal(
     log_path: Path,
     runner: herdr.Runner | None,
     stdin_path: Path | None = None,
+    harness: str,
+    env_policy: EnvPolicy | None = None,
+    include_credentials: bool = True,
+    sidecar: tuple[Path, Path] | None = None,
 ) -> tuple[int | None, str]:
     """Start the worker terminal and commit ``WORKER_RUNNING``; leave nothing unrecorded."""
     try:
         env = build_isolated_env(mission_id, role, token, slot_index, base / "tmp")
+        if sidecar is not None:
+            private_mkdir(log_path.parent)
+            command = filter_command(command, sidecar=sidecar, capture_output=False)
         if stdin_path is not None:  # a terminal has no stdin to give: redirect the brief in
             command = ["/bin/sh", "-c", 'exec "$@" < "$0"', str(stdin_path), *command]
-        # The terminal does not inherit our environment, so pass the isolation on the command.
-        argv = ["/usr/bin/env", *(f"{key}={value}" for key, value in env.items()), *command]
+        # The terminal starts with herdr's environment, not ours: filter it to this harness's allowlist and add
+        # the isolation values. Only names travel on the command line, never a credential value.
+        argv = terminal_command(
+            harness, env, command, env_policy=env_policy, include_credentials=include_credentials,
+        )
         started = herdr.run_worker_terminal(
             argv, cwd=Path(work_dir), mission_id=mission_id, role=role, spawn_token=token,
             auto_rm=True, runner=runner,
@@ -931,7 +1193,7 @@ def _launch_in_terminal(
                 role,
             )
     except BaseException as exc:
-        herdr.kill_and_remove_terminal(terminal_id, runner=runner)
+        herdr.kill_and_remove_terminal(terminal_id, labels=herdr.launch_labels(mission_id, role, token), runner=runner)
         _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
         raise
     return pid, terminal_id
@@ -976,21 +1238,27 @@ def _wait_terminal_worker(
     if not record.streams_output:  # silent until the end by design: only the wall timeout applies
         no_output_stall_s = math.inf
     start = time.monotonic()
-    exit_code, timed_out, stalled = None, False, False
+    exit_code, timed_out, stalled, gone = None, False, False, False
     last_text: str | None = None
     last_change = start
 
     def capture() -> None:
-        nonlocal last_text, last_change
+        nonlocal last_text, last_change, gone
         try:
-            text = herdr.read_terminal(record.terminal_id, lines=SCREEN_LINES, runner=runner)
-        except herdr.HerdrError:
+            text = herdr.read_terminal(record.terminal_id, lines=SCREEN_LINES, runner=runner,
+                                       labels=record_labels(record))
+        except herdr.HerdrError as exc:
+            if exc.kind == "not_found":
+                gone = True  # the terminal exited or its address now belongs to someone else
+                return
             last_change = time.monotonic()
             return
         if text != last_text:
             last_text, last_change = text, time.monotonic()
-            record.log_path.parent.mkdir(parents=True, exist_ok=True)
-            _write_file_atomic(record.log_path, text, 0o644)
+            # Sanitized before it is written: the raw screen is never on disk.
+            if text.count("\n") >= SCREEN_LINES:  # the oldest line may be the rest of a wrapped one
+                text = text.partition("\n")[2]
+            write_private_text(record.log_path, redact_screen(text), mode=0o600)
 
     while True:
         now = time.monotonic()
@@ -1014,16 +1282,23 @@ def _wait_terminal_worker(
                 raise  # still within budget; the ledger keeps the worker active
             timed_out = True
             break
-        capture()
         if result["reason"] in ("exit", "not_found"):
             exit_code = result.get("exit_code")
+        capture()
+        if gone or result["reason"] in ("exit", "not_found"):
             break
         remaining = wall_timeout_s - (time.monotonic() - start)
         # "status" (stopped working, still running) and "message" (one waiting for the
         # caller) can both return at once, so do not re-ask immediately.
         pause = max(poll_interval_s, 1.0) if result["reason"] in ("status", "message") else poll_interval_s
         time.sleep(max(0.0, min(pause, remaining)))
-    herdr.kill_and_remove_terminal(record.terminal_id, runner=runner)  # raises if it may live
+    try:
+        herdr.kill_and_remove_terminal(record.terminal_id, labels=record_labels(record), runner=runner)
+    except herdr.HerdrError:
+        if timed_out or stalled:  # it may still run, so it may not be recorded as ended
+            raise
+        # The program has ended: that its terminal is still there must not hide the result. Collecting retries.
+    _discard_capture(record.log_path)
     return WaitOutcome(
         role=record.role,
         exit_code=exit_code,
@@ -1078,7 +1353,7 @@ def wait_worker(
     timed_out = stalled = False
     while True:
         if exited():
-            if owns_group(record.pid, record.pgid, pid_start):
+            if owns_group(record.pid, record.pgid, pid_start, record.spawn_token):
                 kill_process_group(record.pgid)  # children the worker left behind
             break
         now = time.monotonic()
@@ -1088,13 +1363,14 @@ def wait_worker(
         timed_out = now - start >= wall_timeout_s
         stalled = not timed_out and now - last_output >= no_output_stall_s
         if timed_out or stalled:
-            if proc or owns_group(record.pid, record.pgid, pid_start):  # never a recycled group
+            if owns_group(record.pid, record.pgid, pid_start, record.spawn_token):
                 kill_process_group(record.pgid)
-            if proc:
-                proc.wait(timeout=5)
+                if proc:
+                    proc.wait(timeout=5)
             break
         time.sleep(poll_interval_s)
 
+    _discard_capture(record.log_path)
     return WaitOutcome(
         role=record.role,
         exit_code=proc.poll() if proc else None,
@@ -1122,10 +1398,11 @@ def terminate_losers(
         if record.terminal_id or record.dispatch_mode == "herdr-core":
             if record.terminal_id:
                 try:
-                    killed = herdr.kill_and_remove_terminal(record.terminal_id, runner=herdr_runner)["killed"]
+                    killed = herdr.kill_and_remove_terminal(
+                        record.terminal_id, labels=record_labels(record), runner=herdr_runner)["killed"]
                 except herdr.HerdrError as exc:
                     errors.append(f"{record.role}: {exc}")
-        elif is_group_alive(record.pgid):
+        elif owns_group(record.pid, record.pgid, record.pid_start, record.spawn_token):
             kill_process_group(record.pgid)
             killed = True
         if killed:
@@ -1133,6 +1410,9 @@ def terminate_losers(
     if errors:
         raise herdr.HerdrError("; ".join(errors))
     return terminated
+
+
+_KEEP_LAUNCH = object()
 
 
 def reap_worker(
@@ -1143,8 +1423,14 @@ def reap_worker(
     *,
     pgid: int | None = None,
     herdr_runner: herdr.Runner | None = None,
+    spawn_token: Any = _KEEP_LAUNCH,
 ) -> None:
-    """Kill every process and terminal of ``role``, then record ``WORKER_REAP``."""
+    """Kill every process and terminal of ``role``, then record ``WORKER_REAP``.
+
+    Repeating it is safe: what is already gone is skipped, only launches recorded before the call are
+    touched, and the event is appended once per launch. A completed worker stays completed: the event
+    then records the cleanup.
+    """
     validate_role(role)
     events = store.events(mission_id)
     if not any(e.event_type is EventType.MISSION_INIT for e in events):
@@ -1154,37 +1440,46 @@ def reap_worker(
         raise ValueError(f"Mission already finished: {mission_id}")
     if role not in state.workers:
         raise ValueError(f"No such worker: {role}")
+    launch_token = state.workers[role].get("details", {}).get("spawn_token") or None
+    if spawn_token is not _KEEP_LAUNCH:
+        incoming = spawn_token or None
+        if launch_token != incoming:
+            raise RuntimeError(f"{role} was respawned during reap; reap again")
+        launch_token = incoming
 
     if uses_herdr(events, role):
-        # Recorded addresses, then the token labels: a crash between ``run`` and the
-        # RUNNING commit leaves a terminal that only its label identifies.
-        for event in events:
-            if event.role == role and event.event_type is EventType.WORKER_RUNNING:
-                if terminal_id := event.payload.get("terminal_id"):
-                    herdr.kill_and_remove_terminal(terminal_id, runner=herdr_runner)
-        tokens = {
-            e.payload["spawn_token"] for e in events
-            if e.role == role and e.event_type is EventType.WORKER_SPAWNING and e.payload.get("spawn_token")
-        }
-        _kill_terminals_by_token(mission_id, tokens, herdr_runner)
+        # By label, not by recorded address: a crash between ``run`` and the RUNNING commit leaves a
+        # terminal with no recorded address, and an address may belong to someone else by now.
+        _kill_terminals_by_token(mission_id, _launch_tokens(events, role), herdr_runner)
 
+    end_processes(events, role)
     mine = [p for p in recorded_processes(events) if p["role"] == role]
-    for process in mine:
-        if owns_group(process["pid"], process["pgid"], process["pid_start"]):
-            kill_process_group(process["pgid"])
-            if owns_group(process["pid"], process["pgid"], process["pid_start"]):
-                raise RuntimeError(f"Process group {process['pgid']} survived SIGKILL; not reaped")
     if pgid is not None and pgid not in {p["pgid"] for p in mine} and is_group_alive(pgid):
         kill_process_group(pgid)
 
+    for event in events:
+        if event.role == role and event.event_type is EventType.WORKER_RUNNING and event.payload.get("log_path"):
+            _discard_capture(Path(event.payload["log_path"]))
+
     with store.transaction() as tx:
-        current = mission_state(tx.events(mission_id))
+        recorded = tx.events(mission_id)
+        current = mission_state(recorded)
         if current.status != "ACTIVE":
             raise ValueError(f"Mission already finished: {mission_id}")
         # A new attempt started while we were killing the old one must not be marked reaped.
         if current.workers[role]["spawns"] != state.workers[role]["spawns"]:
             raise RuntimeError(f"{role} was respawned during reap; reap again")
-        tx.append(mission_id, EventType.WORKER_REAP, {"reason": reason}, role)
+        started = any(
+            e.event_type is EventType.WORKER_RUNNING and e.role == role for e in recorded[len(events):])
+        latest = next((e.event_type for e in reversed(recorded) if e.role == role and e.event_type in (
+            EventType.WORKER_SPAWNING, EventType.WORKER_REAP)), None)
+        if not started:
+            if latest is not EventType.WORKER_REAP:
+                tx.append(mission_id, EventType.WORKER_REAP, {"reason": redact_text(reason)}, role)
+            return
+    # The launch was recorded as running after this call had looked: end it, too.
+    reap_worker(store, mission_id, role, reason, pgid=pgid, herdr_runner=herdr_runner,
+                spawn_token=launch_token)
 
 
 # --- G1 ---------------------------------------------------------------------
@@ -1209,6 +1504,7 @@ def check_g1_liveness(
             "pid": details["pid"],
             "pgid": details.get("pgid", details["pid"]),
             "pid_start": details.get("pid_start"),
+            "spawn_token": details.get("spawn_token"),
         }
         for role, worker in state.workers.items()
         if (details := worker.get("details", {})).get("pid")
@@ -1219,7 +1515,10 @@ def check_g1_liveness(
         pid = process["pid"]
         if real:
             if is_group_alive(process["pgid"]):
-                alive = owns_group(pid, process["pgid"], process["pid_start"])
+                try:
+                    alive = owns_group(pid, process["pgid"], process["pid_start"], process.get("spawn_token"))
+                except _UnknownOwner:
+                    alive = True
             else:
                 alive = is_pid_alive(pid) and (
                     not process["pid_start"]

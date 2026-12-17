@@ -105,7 +105,7 @@ def test_build_worker_policy_resolves_configured_model_and_effort():
         "openai", "codex", "gpt-6.2-sol", "low",
     )
     policy = build_worker_policy("coder", "codebase_write", "google", role_profile="worker", effort="max")
-    assert (policy.role, policy.model, policy.effort) == ("coder", "gemini-4-hydrogen-high", "max")
+    assert (policy.role, policy.model, policy.effort) == ("coder", "claude-sonnet-5-5-high", "max")
 
 
 def test_strip_vendor_labels_redacts_configured_models():
@@ -158,9 +158,9 @@ def test_claude_hook_blocks_disallowed_tools_and_commands(tmp_path):
         "--settings", str(artifact.config_path),
         "--permission-mode", "dontAsk",
     )
-    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o555
+    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o500
     for path in (artifact.config_path, artifact.policy_path):
-        assert stat.S_IMODE(path.stat().st_mode) == 0o444
+        assert stat.S_IMODE(path.stat().st_mode) == 0o400
 
     settings = json.loads(artifact.config_path.read_text())
     command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -229,7 +229,7 @@ def test_agy_read_only_uses_plan_mode_and_sandbox_without_invented_settings(tmp_
     assert agy.cli_flags == ("--mode", "plan", "--sandbox", "--settings", str(agy.config_path))
     assert agy.enforcement_grade is EnforcementGrade.HOOK
     assert json.loads(agy.config_path.read_text()) == {}
-    assert stat.S_IMODE(agy.config_path.stat().st_mode) == 0o444
+    assert stat.S_IMODE(agy.config_path.stat().st_mode) == 0o400
 
 
 def test_agy_write_is_sandboxed_but_not_os_isolated(tmp_path):
@@ -261,7 +261,7 @@ def test_pi_emits_tool_call_extension(tmp_path):
     assert artifact.hook_path.name == "guard.mjs"
     assert artifact.cli_flags == ("-e", str(artifact.hook_path))
     assert artifact.enforcement_grade is EnforcementGrade.HOOK
-    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o444
+    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o400
     assert 'pi.on("tool_call", ' in artifact.hook_path.read_text()
 
 

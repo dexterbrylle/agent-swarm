@@ -159,18 +159,19 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
     defaults = {
         "lead": ("anthropic", "claude-opus-5-5", "high"),
         "scout": ("anthropic", "claude-sonnet-5-5", "medium"),
-        "worker": ("anthropic", "claude-sonnet-5-5", "high"),
+        "worker": ("anthropic", "gpt-6.2-sol", "medium"),
         "challenger": ("google", "gemini-4-neon-high", "high"),
-        "judge": ("openai", "gpt-6.2-sol", "low"),
+        "judge": ("google", "gemini-4-neon-high", "high"),
     }
     installed_models = {
         "anthropic": {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
         "openai": {"gpt-6.2-sol", "gpt-6.1-terra"},
         "google": {"gemini-4-neon-medium", "gemini-4-neon-high",
-                   "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high"},
+                   "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
+                   "claude-sonnet-5-5-high"},
         "deepseek": {"default"},
     }
-    assert config["roles"]["worker"]["models"]["google"]["model"] == "gemini-4-hydrogen-high"
+    assert config["roles"]["worker"]["models"]["google"]["model"] == "claude-sonnet-5-5-high"
     assert config["panels"]["arena_judge"] == ["google", "anthropic", "openai"]
     for role, (provider, model, effort) in defaults.items():
         role_config = config["roles"][role]
@@ -295,7 +296,7 @@ def test_pyproject_bundles_defaults_and_limits_the_sdist():
     }
     only = set(targets["sdist"]["only-include"])
     assert {"pyproject.toml", "agentswarm.toml", "doctrine", "skills", "src", "tests"} <= only
-    assert not only & {"venv", ".venv", ".squad", "dist"}
+    assert not only & {"venv", ".venv", ".squad", ".agent-swarm", "dist"}
 
 
 def test_pyproject_has_zero_runtime_dependencies():

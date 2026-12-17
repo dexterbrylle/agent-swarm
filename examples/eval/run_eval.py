@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -101,7 +102,7 @@ def git(repo: Path, env: dict[str, str], *args: str) -> str:
 
 def asw(repo: Path, row: Path, env: dict[str, str], *args: str, allow_blocked: bool = False) -> dict:
     proc = subprocess.run(
-        [sys.executable, "-m", "asw.cli", *args, "--squad-dir", str(row / ".squad")],
+        [sys.executable, "-m", "asw.cli", *args, "--squad-dir", str(row / ".agent-swarm")],
         cwd=repo, env=env, capture_output=True, text=True, timeout=WALL_TIMEOUT + 180,
     )
     if proc.returncode not in ((0, 1) if allow_blocked else (0,)):
@@ -244,8 +245,13 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="run-", dir=out))
     loaded = [load_task(HERE / "tasks" / name) for name in selected]
-    rows = [run_row(task, provider, variant, run, args.fake)
-            for task, provider, variant in itertools.product(loaded, providers, variants)]
+    grid = itertools.product(loaded, providers, variants)
+    if args.fake:
+        # Rows own separate repositories and homes. map preserves grid order.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rows = list(pool.map(lambda row: run_row(*row, run, fake=True), grid))
+    else:
+        rows = [run_row(*row, run, fake=False) for row in grid]
     (out / "results.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
     table = [COLUMNS, ("---",) * len(COLUMNS), *([str(row[key]) for key in COLUMNS] for row in rows)]
     (out / "results.md").write_text(

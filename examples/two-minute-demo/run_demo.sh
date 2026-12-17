@@ -107,7 +107,7 @@ START="$(now)"
 echo "Mode: $MODE   Author: $AUTHOR_CLI ($AUTHOR)   Reviewer: $REVIEWER_CLI ($REVIEWER)   Work directory: $WORK" >&2
 setup create "$WORK" >/dev/null
 BASE="$WORK/base" HEAD="$WORK/head" HELD="$WORK/held_src" BUNDLE="$WORK/bundle"
-F=(--squad-dir "$WORK/.squad")
+F=(--squad-dir "$WORK/.agent-swarm")
 # The work directory is not part of any repository around it (a --dir inside your checkout included):
 # asw records no base worktree for it, and git looks no higher.
 export GIT_CEILING_DIRECTORIES="${WORK%/*}"
@@ -148,7 +148,7 @@ call spawn "${F[@]}" challenger "$RSLICE" --provider "$REVIEWER" --reviewing cod
 call collect "${F[@]}" challenger ${WAIT[@]+"${WAIT[@]}"}
 
 step "4/7 asw resolve: the reviewer has read the diff"
-call resolve "${F[@]}" reviewed --role challenger
+call resolve "${F[@]}" reviewed --role challenger --why "read the diff and found no issue"
 
 step "5/7 asw verify: replay both claims on base and on the coder's directory (fail on base, pass on head)"
 C1="$(setup replay-command c1 --python "$PY")" C2="$(setup replay-command c2 --python "$PY")"
