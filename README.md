@@ -5,6 +5,9 @@
 # <img src="site/scout.svg" width="32" height="32" alt=""> agent-swarm
 
 Run parallel coding, investigation, arena, and review missions across Claude Code, Codex, Antigravity, and Pi, and finish only when four gates pass.
+[![CI](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml)
+
+`agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs: Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, and it runs no background daemons.
 
 - **Two commands.** `asw` drives a mission one step at a time and prints JSON. `agent-swarm` opens a two-pane Herdr workspace: a lead agent plus a live `asw status --watch` dashboard.
 - **Zero runtime dependencies.** Python standard library and an append-only SQLite WAL ledger at `.agent-swarm/ledger.db`. No daemons.
