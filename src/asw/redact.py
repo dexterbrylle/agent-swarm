@@ -282,6 +282,16 @@ _ENV_ASSIGNMENTS = tuple(
                  "CREDENTIAL", "CREDENTIALS", "SECRET_KEY_BASE")
 )
 _ENV_NAME_END = re.compile(r"[A-Z][A-Z0-9_]*\Z")
+# A quoted key and its quoted string value, as in JSON, a Python dict or a pretty-printed document: any case,
+# ``-`` for ``_``. Only the value is replaced, so the document stays valid. Cheap words first: most text has none.
+_QUOTED_HINT = re.compile(r"(?i)pass|secret|token|key|cred|pwd|pat\b|dsn|connection|database_url|mongo|redis")
+_QUOTED_ASSIGNMENTS = (
+    *(re.compile(rf"{quote}([A-Za-z0-9_.-]{{2,64}}){quote}[ \t]{{0,8}}:[ \t]{{0,8}}{quote}"
+                 rf"((?:[^{quote}\\\r\n]|\\.){{6,}}){quote}")
+      for quote in ('"', "'")),
+    # The same document one level down, inside a JSON string: \"password\": \"value\"
+    re.compile(r'\\"([A-Za-z0-9_.-]{2,64})\\"[ \t]{0,8}:[ \t]{0,8}\\"((?:[^"\\\r\n]|\\[^"\\\r\n]){6,}?)\\"'),
+)
 # What stands where a secret would: a reference to a variable, a type, or an obvious stand-in.
 _NOT_A_VALUE = re.compile(
     r"(?i)[$<%({\[]|os\.|process\.|env[.\[(]|getenv|config[.\[]|settings\.|self\.|secrets\.|import\.meta"
@@ -296,7 +306,7 @@ def is_sensitive_env_name(name: str) -> bool:
     """True when ``name`` denotes an environment variable that holds a credential or secret."""
     if not isinstance(name, str):
         return False
-    upper = name.strip().upper()
+    upper = name.strip().upper().replace("-", "_")
     if upper in _NON_SECRET_ENV_VARS:
         return False
     if upper in KNOWN_CREDENTIAL_ENV_VARS:
@@ -437,6 +447,11 @@ def _assigned_spans(text: str, lowered: str) -> Iterator[tuple[int, int]]:
             if name in lowered:
                 yield from (m.span(2) for m in pattern.finditer(text)
                             if _literal('"' if name == "x-api-key" else m[1], m[2]))
+    if ('"' in text or "'" in text) and _QUOTED_HINT.search(text):
+        for pattern in _QUOTED_ASSIGNMENTS:
+            for m in pattern.finditer(text):
+                if is_sensitive_env_name(m[1]) and _literal('"', m[2]):
+                    yield m.span(2)
     for word, pattern in _ENV_ASSIGNMENTS:
         if word in text:
             for m in pattern.finditer(text):
@@ -664,6 +679,22 @@ def redact_screen(text: str, *, env: Mapping[str, str] | None = None) -> str:
 _COMMAND_ASSIGNMENT = re.compile(r"-*([A-Za-z_][A-Za-z0-9_-]*)(=|:\s*)(.+)", re.DOTALL)
 
 
+_CURL_USER_OPTIONS = ("--user", "--proxy-user")
+_CURL_SHORT_USER = re.compile(r"-[sSLkvfiIgGOq#]*[uU]")
+
+
+def _curl_password(part: str, following: str) -> str:
+    """The password of a curl or wget ``user:password`` option, in any of its spellings; "" if ``part`` is none."""
+    for option in _CURL_USER_OPTIONS:
+        if part == option:
+            return following.partition(":")[2]
+        if part.startswith(option + "="):
+            return part[len(option) + 1:].partition(":")[2]
+    if not part.startswith("--") and (short := _CURL_SHORT_USER.match(part)):
+        return (part[short.end():] or following).partition(":")[2]
+    return ""
+
+
 def command_has_secret(command: str | list[str], *, env: Mapping[str, str] | None = None, _depth: int = 2) -> bool:
     """True when a command line holds credential material, as text or in any argument a shell would parse.
 
@@ -690,8 +721,7 @@ def command_has_secret(command: str | list[str], *, env: Mapping[str, str] | Non
         if (part.startswith("--") and is_sensitive_env_name(part[2:].replace("-", "_")) and following
                 and not following.startswith("-") and not _NOT_A_VALUE.match(following)):
             return True
-        if curl and part in ("-u", "--user") and (password := following.partition(":")[2]) \
-                and not _NOT_A_VALUE.match(password):
+        if curl and (password := _curl_password(part, following)) and not _NOT_A_VALUE.match(password):
             return True
         # ``sh -c 'TOKEN=x cmd'``: an argument can be a command line of its own.
         if _depth and part != text and any(c.isspace() for c in part) and command_has_secret(part, env=env, _depth=_depth - 1):
