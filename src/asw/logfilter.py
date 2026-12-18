@@ -354,7 +354,10 @@ class _Sidecar:
         from asw.fsutil import remove_tree
         if remove_tree(self.raw.parent):
             return True
-        print(f"asw logfilter: raw capture cleanup failed: {self.raw.parent}", file=sys.stderr, flush=True)
+        try:
+            print(f"asw logfilter: raw capture cleanup failed: {self.raw.parent}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # a broken stderr must not hide the sanitized output
         return False
 
 
