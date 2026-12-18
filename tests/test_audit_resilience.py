@@ -230,8 +230,12 @@ def test_the_whole_command_starts_no_process_and_changes_no_file(repository, tmp
 
 
 def test_the_guard_itself_works(repository, tmp_path):
-    """Doctor runs programs: without this, a guard that never fires would prove nothing."""
-    assert guarded(repository, tmp_path, "doctor").returncode in (98, 99)
+    """Start writes the ledger: without this, a guard that never fires would prove nothing.
+
+    Not doctor: it runs `mount` on macOS but only reads /proc/mounts on Linux, so it trips the guard on one
+    platform only."""
+    done = guarded(repository, tmp_path, "start", "objective", "--done", "d", "--mission-id", "guard")
+    assert done.returncode in (98, 99), done.stderr
 
 
 @pytest.mark.parametrize("marker", ["directory", "file"])
