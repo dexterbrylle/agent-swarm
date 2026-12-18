@@ -259,18 +259,21 @@ _PEM_LONG_RUN = re.compile(r"[^\r\n\\\"']{0,300}?[A-Za-z0-9+/=]{40,}")
 # A header names itself; on its own, "bearer" needs a value with a digit and "basic" one that decodes.
 # An explicit Basic/Bearer Authorization header establishes credential context at any value length;
 # Token and ApiKey headers keep the minimum length.
+_HWS_Q = r"(?:\\?[ \t]|\\*[\"'])*"
+_HWS_ONE = r"(?:\\?[ \t])+"
 _AUTH_HEADER_PREFIX = (
-    r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(?:Proxy-)?Authorization"
-    r"\s{0,8}(?:\\*[\"'])?\s{0,8}[:=]\s{0,8}(?:\\*[\"'])?\s{0,8}"
+    r"(?i)(?:(?<![a-z0-9_])(?:-[a-z]*H)?|(?<=\\[nrtbf]))(?:Proxy-)?Authorization"
+    + _HWS_Q + r"\\*[:=]" + _HWS_Q
 )
 _AUTH_BASIC_BEARER_HEADER_RE = re.compile(
-    _AUTH_HEADER_PREFIX + r"(?:Bearer|Basic)\s{1,8}([a-z0-9._~+/=-]+)"
+    _AUTH_HEADER_PREFIX + r"(?:Bearer|Basic)" + _HWS_ONE + r"(?:\\*[\"'])?([^ \t\r\n\"']+)"
 )
 _AUTH_OTHER_HEADER_RE = re.compile(
-    _AUTH_HEADER_PREFIX + r"(?:Token|ApiKey)\s{1,8}([a-z0-9._~+/=-]{12,})"
+    _AUTH_HEADER_PREFIX + r"(?:Token|ApiKey)" + _HWS_ONE + r"([a-z0-9._~+/=-]{12,})"
 )
 _AUTH_STANDALONE_RE = re.compile(
-    r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(Bearer|Basic)\s{1,8}(?=[a-z._~+/-]*[0-9=])([a-z0-9._~+/=-]{12,})"
+    r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(Bearer|Basic)" + _HWS_ONE
+    + r"(?:\\*[\"'])?(?=[^ \t\r\n\"']*[0-9=])([^ \t\r\n\"']{12,})"
 )
 # Not a port in a list, as in ``http://localhost:3000,admin@example.com``.
 _URL_USERINFO_RE = re.compile(r"://(?![^:\s/@]*:[0-9]+,)([^:\s/@\"'<>\\]*:[^@\s/\"'<>]+"
@@ -322,7 +325,8 @@ _QUOTED_ASSIGNMENTS = (
 )
 # Any word a credential-bearing name can contain. Text without one needs no structured look at all.
 _CREDENTIAL_HINT = re.compile(
-    r"(?i)pass|secret|token|key|cred|pwd|pat\b|dsn|connection|database.url|mongo|redis|netrc|auth.config|webhook")
+    r"(?i)pass|secret|token|key|cred|pwd|pat\b|dsn|connection|database.url|mongo|redis|netrc|auth.config|webhook"
+    r"|authorization")
 # A quoted key and its quoted string value, with any whitespace (newlines too) around the colon and any value
 # length: the pieces of a document that is not parsed whole, such as a few lines of a pretty-printed one.
 _FRAGMENTS = (
@@ -809,9 +813,10 @@ def _redact_fragments(text: str) -> str:
         return text
 
     def value(match: re.Match[str]) -> str:
-        if _credential_item(_decoded_key(match[1]), match[2], ()) != REDACTED_SECRET:
+        redacted = _credential_item(_decoded_key(match[1]), match[2], ())
+        if redacted == match[2]:
             return match[0]
-        return match[0][:match.start(2) - match.start()] + REDACTED_SECRET + match[0][match.end(2) - match.start():]
+        return match[0][:match.start(2) - match.start()] + redacted + match[0][match.end(2) - match.start():]
 
     for pattern in _FRAGMENTS:
         text = pattern.sub(value, text)
@@ -823,16 +828,23 @@ def credential_value_state(text: str, state: str | None) -> tuple[str, str | Non
     ``"key"`` after a credential-named key, ``"colon"`` after its colon, else None. Returns ``text`` with the
     string value redacted if it starts here, and where ``text`` stops."""
     token_state = state is not None and state.startswith(_SPAWN_TOKEN_KEY + ":")
+    auth_state = state is not None and state.startswith("authorization:")
     if state:
-        phase = state.split(":", 1)[1] if token_state else state
-        match = _PENDING_VALUE.match(text) if phase == "colon" else _PENDING_COLON_VALUE.match(text)
+        phase = state.split(":", 1)[1] if token_state or auth_state else state
+        match = _PENDING_COLON_VALUE.match(text) if phase == "key" else _PENDING_VALUE.match(text)
         if match is not None:
-            key = _SPAWN_TOKEN_KEY if token_state else "password"
-            if _credential_item(key, match[2], ()) == REDACTED_SECRET:
-                text = text[:match.start(2)] + REDACTED_SECRET + text[match.end(2):]
+            if auth_state:
+                redacted = _credential_item("Authorization", match[2], ())
+                if redacted != match[2]:
+                    text = text[:match.start(2)] + redacted + text[match.end(2):]
+            else:
+                key = _SPAWN_TOKEN_KEY if token_state else "password"
+                if _credential_item(key, match[2], ()) == REDACTED_SECRET:
+                    text = text[:match.start(2)] + REDACTED_SECRET + text[match.end(2):]
             state = None
         elif phase == "key" and re.fullmatch(r"\s*:\s*", text):
-            return text, (f"{_SPAWN_TOKEN_KEY}:colon" if token_state else "colon")
+            prefix = f"{_SPAWN_TOKEN_KEY}:" if token_state else "authorization:" if auth_state else ""
+            return text, (f"{prefix}colon" if prefix else "colon")
         elif not text or text.isspace():
             return text, state
         else:
@@ -840,8 +852,11 @@ def credential_value_state(text: str, state: str | None) -> tuple[str, str | Non
     match = _DANGLING_KEY.search(text[-160:])
     if match is not None:
         key = _decoded_key(match[2])
-        if _key_kind(key) == "credential":
+        kind = _key_kind(key)
+        if kind:
             phase = "colon" if match[3] else "key"
+            if kind == "authorization":
+                return text, f"authorization:{phase}"
             return text, (f"{_SPAWN_TOKEN_KEY}:{phase}" if _is_spawn_token_key(key) else phase)
     return text, None
 
@@ -1042,7 +1057,9 @@ def command_has_secret(command: str | list[str], *, env: Mapping[str, str] | Non
             parts = command.split()
     else:
         parts = list(command)
-    if any(contains_secret(piece, env=env) for piece in (text, " ".join(parts), *parts)):
+    if any(contains_secret(piece, env=env) for piece in (
+            (text, *parts) if isinstance(command, str) and ("\n" in text or "\r" in text)
+            else (text, " ".join(parts), *parts))):
         return True
     curl = any(os.path.basename(part) in ("curl", "wget") for part in parts)
     for index, part in enumerate(parts):
