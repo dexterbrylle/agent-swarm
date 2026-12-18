@@ -197,6 +197,65 @@ def test_rb_prune_does_not_force_remove_after_content_snapshot(tmp_path, capsys,
     assert str(tree.resolve()) in git(repo, "worktree", "list", "--porcelain")
 
 
+def test_rb_prune_removes_disposable_bytecode_worktree(tmp_path, capsys):
+    repo = make_repo(tmp_path / "repo")
+    trees = tmp_path / "trees"
+    config = write_config(tmp_path, trees)
+    squad = start_mission(capsys, tmp_path, repo, config)
+    code, spawned = run(capsys, "spawn", "coder", "do it", "--write", "--provider", "anthropic",
+                        "--model", "m", "--command-json", quick(), "--squad-dir", squad,
+                        "--mission-id", "m1", "--config", config)
+    assert code == 0, spawned
+    tree = Path(spawned["work_dir"])
+    code, collected = run(capsys, "collect", "coder", "--fail", "done", "--squad-dir", squad,
+                          "--mission-id", "m1")
+    assert code == 0, collected
+
+    cache = tree / "pkg" / "__pycache__"
+    cache.mkdir(parents=True)
+    (cache / "generated.pyc").write_text("disposable\n", encoding="utf-8")
+    pytest_cache = tree / ".pytest_cache" / "v" / "cache"
+    pytest_cache.mkdir(parents=True)
+    (pytest_cache / "nodeids").write_text("[]\n", encoding="utf-8")
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "keep.txt").write_text("safe\n", encoding="utf-8")
+    (tree / "__pycache__").symlink_to(external, target_is_directory=True)
+    assert cli._worktree_content(tree) == (True, [])
+
+    code, aborted = run(capsys, "reap", "--abort", "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0, aborted
+    assert str(tree) in aborted["pruned"], aborted
+    assert aborted["prune_skipped"] == []
+    assert aborted["prune_errors"] == []
+    assert not tree.exists()
+    assert str(tree.resolve()) not in git(repo, "worktree", "list", "--porcelain")
+    assert (external / "keep.txt").read_text(encoding="utf-8") == "safe\n"
+
+
+def test_rb_rollback_removes_disposable_bytecode_worktree(tmp_path, capsys):
+    repo = make_repo(tmp_path / "repo")
+    trees = tmp_path / "trees"
+    config = write_config(tmp_path, trees)
+    squad = start_mission(capsys, tmp_path, repo, config)
+    tree = trees / "m1" / "coder"
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text(
+        f"#!/bin/sh\nmkdir -p {str(tree / '__pycache__')!r}\n"
+        f"printf 'disposable\\n' > {str(tree / '__pycache__' / 'generated.pyc')!r}\nexit 1\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+    code, out = run(capsys, "spawn", "coder", "do it", "--write", "--provider", "anthropic",
+                    "--model", "m", "--command-json", quick(), "--squad-dir", squad,
+                    "--mission-id", "m1", "--config", config)
+    assert code != 0, out
+    assert out["ok"] is False
+    assert not tree.exists()
+    assert str(tree.resolve()) not in git(repo, "worktree", "list", "--porcelain")
+
+
 # --- RP: reap reports raw-capture cleanup failures ----------------------------------------------
 
 

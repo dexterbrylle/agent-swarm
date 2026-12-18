@@ -261,3 +261,59 @@ def test_bare_quote_adjacent_outside_curl_header_stays_unredacted():
     ):
         for entry, out in filters(text):
             assert out == text, (text, entry, out)
+
+
+def test_truncated_quoted_basic_and_bearer_values_are_redacted():
+    import json
+
+    short = "ab" + "c"
+    long_tok = synthetic()
+    cases = [
+        (f'Proxy-Authorization: Basic "{short}', short),
+        (f'Authorization: Bearer "{short}', short),
+        (f"Authorization: Basic '{short}", short),
+        (f"Proxy-Authorization: Bearer '{long_tok}", long_tok),
+        (f'Authorization: Bearer \\"{short}', short),
+        (f'Proxy-Authorization: Basic "{short}\nnext line', short),
+        (f'Authorization: Bearer "{long_tok}\r\nnext line', long_tok),
+    ]
+    for text, secret in cases:
+        assert command_has_secret(text, env={}), text
+        for entry, out in filters(text):
+            assert secret not in out, (text, entry, out)
+            assert REDACTED_SECRET in out, (text, entry, out)
+        # Also verify StreamSanitizer without a trailing newline (EOF truncation).
+        raw = text.encode()
+        for size in (1, 7):
+            sanitizer = logfilter.StreamSanitizer(())
+            out = (b"".join(sanitizer.feed(raw[i:i + size]) for i in range(0, len(raw), size))
+                   + sanitizer.finish()).decode()
+            assert secret not in out, (text, f"stream_eof_{size}", out)
+            assert REDACTED_SECRET in out, (text, f"stream_eof_{size}", out)
+
+    wrapped = json.dumps({"line": f'Proxy-Authorization: Basic "{short}'})
+    for entry, out in filters(wrapped):
+        assert short not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)
+        json.loads(out)
+
+    fragment = f'  "line": "Proxy-Authorization: Basic \\"{short}",\n'
+    for entry, out in filters(fragment):
+        assert short not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)
+
+    for standin in (
+        'Proxy-Authorization: Basic "$TOKEN',
+        'Authorization: Bearer "<token>',
+        "Authorization: Basic '***",
+    ):
+        assert not command_has_secret(standin, env={}), standin
+        for entry, out in filters(standin):
+            assert out == standin, (standin, entry, out)
+
+    for non_cred in (
+        'header = "Authorization: Bearer\x0c"if flag else ""',
+        "msg = 'see Authorization: Bearer 'if flag else ''",
+    ):
+        for entry, out in filters(non_cred):
+            assert out == non_cred, (non_cred, entry, out)
