@@ -264,12 +264,14 @@ _CURL_SHORT_FLAG_OPTIONS = frozenset("aBfgGiIjJklLMnNOpqRsSvVZ012346#:")
 _CURL_SHORT_FLAG_CLASS = "".join(re.escape(option) for option in sorted(_CURL_SHORT_FLAG_OPTIONS))
 _HWS_Q = r"(?:\\?[ \t]|\\*[\"'])*"
 _HWS_ONE = r"(?:\\?[ \t]|\\t)+"
-# A header value is not empty, does not start with a quote or , ; ) ] } + . :, and ends at whitespace, a quote, a
-# JSON escape, or before trailing , ; ) ] }. After a name and scheme that end a literal, those characters are code
-# or JSON around it (``"Authorization: Bearer "+token``, ``"Authorization: Bearer ".strip()``, a key before its
-# colon), not a credential.
-_HEADER_VALUE = (r"(?P<value>(?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"',;)\]}+.:])"
-                 r"(?:(?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"'])*(?<![,;)\]}]))?)")
+# A header value is not empty, does not start with a quote or , ; ) ] } . :, and ends at whitespace, a quote, a
+# JSON escape, before trailing , ; ) ] }, or before the next Authorization header. A leading + is a credential only
+# when no quote directly precedes it and it still has the old 12-character run: ``"Authorization: Bearer "+token``
+# is code concatenation, not a value.
+_HEADER_VALUE = (r"(?P<value>(?:(?<![\"'])\+(?=[^ \t\r\n\"']{11})|(?!\\[\"\\nrtbfu])[^ \t\r\n\"',;)\]}+.:])"
+                 r"(?:(?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"',;]"
+                 r"|[,;](?![ \t]*(?i:(?:Proxy-)?Authorization)[ \t]*[:=]))*"
+                 r"(?<![,;)\]}]))?)")
 # Only the header name and scheme ignore case; the curl option letters before ``H`` do not.
 _AUTH_HEADER_PREFIX = (
     rf"(?:(?<![A-Za-z0-9_])(?:-[{_CURL_SHORT_FLAG_CLASS}]*H)?|(?i:(?<=\\[nrtbf])))"
@@ -279,7 +281,7 @@ _ESCAPED_SPACE = re.compile(r"\\[ \t]")
 _JOINED_HEADER_VALUE = re.compile(r"[A-Za-z0-9._~+/=-]{12}")
 _BARE_AUTH_HEADER = re.compile(_AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)[ \t]*")
 _AUTH_BASIC_BEARER_HEADER_RE = re.compile(
-    _AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)(?P<gap>" + _HWS_ONE + r")(?:\\*[\"'])?" + _HEADER_VALUE
+    _AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)(?P<gap>" + _HWS_ONE + r")(?:\\*[\"'])*" + _HEADER_VALUE
 )
 _AUTH_OTHER_HEADER_RE = re.compile(
     _AUTH_HEADER_PREFIX + r"(?i:Token|ApiKey)(?P<gap>" + _HWS_ONE + r")(?P<value>[A-Za-z0-9._~+/=-]{12,})"
@@ -611,15 +613,21 @@ def _raw_secret_spans(text: str, secrets: tuple[str, ...], headers: bool = True)
             # In joined arguments a short value may be the next argument, so only a 12-character run counts.
             if not _is_stand_in(m["value"]) and (headers or _JOINED_HEADER_VALUE.match(m["value"])):
                 spans.append(m.span("value"))
-        for m in _AUTH_OTHER_HEADER_RE.finditer(text):
-            if _header_word_ends(m):
-                continue
-            header_ranges.append(m.span())
-            if not _is_stand_in(m["value"]):
-                spans.append(m.span("value"))
+        if "token" in lowered or "apikey" in lowered:
+            for m in _AUTH_OTHER_HEADER_RE.finditer(text):
+                if _header_word_ends(m):
+                    continue
+                header_ranges.append(m.span())
+                if not _is_stand_in(m["value"]):
+                    spans.append(m.span("value"))
     if "bearer" in lowered or "basic" in lowered:
+        header_ranges.sort()
+        cursor = 0
         for m in _AUTH_STANDALONE_RE.finditer(text):
-            if any(start <= m.start(1) < end for start, end in header_ranges):
+            position = m.start(1)
+            while cursor < len(header_ranges) and header_ranges[cursor][1] <= position:
+                cursor += 1
+            if cursor < len(header_ranges) and header_ranges[cursor][0] <= position:
                 continue
             if (m[1] or "").lower() != "basic" or _is_credentials(m[2]):
                 spans.append(m.span(2))
