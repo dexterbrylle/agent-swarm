@@ -316,12 +316,9 @@ def _identify(root_fd: int, dedicated: bool) -> _Ledger:
                 if database is not None:
                     return _Ledger(database, _read_missions(Path(scratch) / LEDGER_DB))
         raise _refuse("ledger.db kept changing while it was read; stop its workers and retry")
-    if not dedicated:
-        raise _refuse("the target is not a recognized ledger directory (no ledger.db)")
-    for name in names:
-        if not (_LEFTOVER.fullmatch(name) or name in _CONTENT_CHECKED and _has_content(root_fd, name, None)):
-            raise _refuse("the target has no ledger.db and holds other content, so it is not a recognized ledger")
-    return _Ledger()
+    # No database: nothing proves the directory is asw's, whatever it is called or holds. A name and a
+    # `current` file anyone could have written are not an identity, so it is never changed.
+    raise _refuse("the target is not a recognized ledger directory (no ledger.db)")
 
 
 def _protected_directories() -> set[tuple[int, int]]:

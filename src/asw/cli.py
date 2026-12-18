@@ -952,7 +952,9 @@ def _worktree_content(path: Path) -> tuple[bool, list[str]]:
             continue
         if "R" in code or "C" in code:
             index += 1  # the original path of a rename or copy follows
-        if any(part in _DISPOSABLE_CACHES for part in Path(name).parts):
+        # A cache directory is disposable only for what git calls untracked or ignored: a tracked,
+        # modified, staged, deleted or renamed file there is work.
+        if code in ("??", "!!") and any(part in _DISPOSABLE_CACHES for part in Path(name).parts):
             continue
         kept.append(name)
     return True, kept
@@ -1195,6 +1197,12 @@ def _claim_specs(args: argparse.Namespace, state: MissionState) -> list[dict[str
     return specs
 
 
+_LIFECYCLE_EVENTS = frozenset({
+    EventType.WORKER_SPAWNING, EventType.WORKER_RUNNING, EventType.WORKER_COMPLETE,
+    EventType.WORKER_FAIL, EventType.WORKER_REAP,
+})
+
+
 def _claim_basis(
     args: argparse.Namespace, events: list[LedgerEvent],
 ) -> tuple[MissionState, list[dict[str, Any]]]:
@@ -1207,6 +1215,10 @@ def _claim_basis(
     if state.status != "ACTIVE":
         raise ValueError(f"Mission already finished: {args.mission_id}")
     generations = claim_generations(events)
+    lifecycle: dict[str, int] = {}  # the latest lifecycle event of each role
+    for event in events:
+        if event.role is not None and event.event_type in _LIFECYCLE_EVENTS:
+            lifecycle[event.role] = event.seq
     basis = []
     for spec in _claim_specs(args, state):
         refuse_secret("The role or claim id", spec["role"], spec["claim_id"])
@@ -1216,6 +1228,7 @@ def _claim_basis(
         basis.append({
             "spec": spec, "claim": state.claims.get(key), "generation": generations.get(key),
             "launch": (worker.get("spawns", 0), details.get("spawn_token"), details.get("work_dir")),
+            "lifecycle_seq": lifecycle.get(spec["role"]),
             "config": state.defaults.get("config"),
         })
     return state, basis
@@ -1291,10 +1304,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     with store.transaction() as tx:
         history = tx.events(args.mission_id)
-        stale = [f"{before['spec']['role']}:{before['spec']['claim_id']}"
-                 for before, now in zip(basis, _claim_basis(args, history)[1]) if before != now]
+        stale, worker_moved = [], False
+        for before, now in zip(basis, _claim_basis(args, history)[1]):
+            if before != now:
+                stale.append(f"{before['spec']['role']}:{before['spec']['claim_id']}")
+                worker_moved |= (before["lifecycle_seq"], before["launch"]) != (now["lifecycle_seq"], now["launch"])
         if stale:
-            raise RuntimeError(f"claim changed: {', '.join(stale)} changed during replay; verify again")
+            raise RuntimeError(f"claim changed: {', '.join(stale)} changed during replay"
+                               f"{' (the worker changed)' if worker_moved else ''}; verify again")
         # The ledger is append-only: check that the whole batch folds before appending any of it.
         mission_state([*history, *(
             LedgerEvent(seq=history[-1].seq + offset, mission_id=args.mission_id, timestamp="",
@@ -1748,17 +1765,20 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     )
     slice_text = args.slice if args.slice is not None else Path(args.slice_file).read_text(encoding="utf-8")
     spellings = held_out_redactions(state, events)
-    check_cross_vendor_spawn(
-        state, args.role, policy.provider_family,
-        role_profile=role_profile,
-        reviewing=args.reviewing,
-    )
     limits = _launch_limits(store, args.mission_id, args.wall_timeout, args.pace)
     worktree_lock = _worktree_lock(store, args.mission_id, args.role) if managed is not None else nullcontext()
     with _mission_lock(store, args.mission_id), worktree_lock:
         with store.transaction() as tx:  # refuse before creating a worktree; spawn_worker checks again
             _check_spawnable(tx, args.mission_id, args.role)
-            earlier = [e for e in tx.events(args.mission_id) if e.role == args.role]
+            locked_events = tx.events(args.mission_id)
+        # Decided on the ledger as the lock holder sees it: a spawn that finished while this one waited counts.
+        locked_state = _known_state(args.mission_id, locked_events)
+        check_cross_vendor_spawn(
+            locked_state, args.role, policy.provider_family,
+            role_profile=role_profile,
+            reviewing=args.reviewing,
+        )
+        earlier = [e for e in locked_events if e.role == args.role]
         if managed is not None:
             if live_processes(earlier, args.role):
                 raise RuntimeError(f"An earlier process of {args.role} still runs in its worktree; run "
@@ -1790,7 +1810,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             details.update(managed_worktree=True, branch=managed["branch"])
         record = spawn_worker(
             store, args.mission_id, policy, prompt, work_dir,
-            slot_index=args.slot_index if args.slot_index is not None else state.spawns_used,
+            slot_index=args.slot_index if args.slot_index is not None else locked_state.spawns_used,
             command_override=command,
             allow_provider_env=bool(args.allow_provider_env),
             env_policy=env_policy,

@@ -213,18 +213,20 @@ def test_a_directory_that_is_not_a_ledger_is_refused_and_untouched(tmp_path, nam
     assert scan["findings"] == [] and scan["ok"] is False and scan["complete"] is False and scan["failures"]
 
 
-def test_a_dedicated_directory_without_a_database_needs_only_recognizable_content(tmp_path):
+def test_a_dedicated_directory_without_a_database_is_never_fixed(tmp_path):
+    # Reversed for PR #1 (P2P): the README promises that only a directory holding a real ledger.db is changed.
     root = tmp_path / ".agent-swarm"
     root.mkdir()
     expose(root)
-    assert fix_permissions(root)["changed"] == 1
+    with pytest.raises(ValueError, match="ledger"):
+        fix_permissions(root)
+    assert modes(root) == {".": 0o755}
     (root / ".gitignore").write_text("*\n")
     (root / "current").write_text("m1\n")
     expose(root)
-    assert fix_permissions(root)["changed"] == 3
-    (root / ".gitignore").write_text("*.pyc\n")
     with pytest.raises(ValueError, match="ledger"):
         fix_permissions(root)
+    assert all(mode & 0o077 for mode in modes(root).values())
 
 
 def test_a_custom_named_ledger_is_recognized_without_optional_indexes(tmp_path):
