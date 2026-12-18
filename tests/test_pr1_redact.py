@@ -378,3 +378,188 @@ def test_stream_sanitizer_keeps_stand_ins_and_other_lines(size):
     text = '{\n  "password":\n    "changeme",\n  "token": "${TOKEN}",\n  "n":\n    3\n}\n'
     out = stream(logfilter.StreamSanitizer(()), text.encode(), size)
     assert json.loads(out) == json.loads(text)
+
+
+# --- the matrix: keys x spellings x layouts x entry points ---------------------------------------
+# A key is a credential by what it decodes to, so every spelling of it must be caught in every layout.
+
+def spell(key: str, how: str) -> str:
+    """``key`` as JSON text may write it: plain, one character escaped, every character escaped (lower, upper hex)."""
+    if how == "plain":
+        return key
+    if how == "one":
+        return key[:2] + "\\u%04x" % ord(key[2]) + key[3:]
+    template = "\\u%04x" if how == "all" else "\\u%04X"
+    return "".join(template % ord(char) for char in key)
+
+
+SPELLINGS = ["plain", "one", "all", "ALL"]
+STREAM_SIZES = [1, 7, 4096]
+
+
+def outputs(text: str):
+    """``(entry point, redacted text)`` for every way asw redacts text, the stream filter at three chunk sizes too."""
+    yield "redact_output", redact_output(text, ())
+    yield "redact_secrets", redact_secrets(text)[0]
+    yield "redact_text", redact_text(text)
+    yield "redact_data", redact_data(text)[0]
+    yield "redact_data_nested", redact_data({"a": [{"stdout": text}]})[0]["a"][0]["stdout"]
+    for size in STREAM_SIZES:
+        yield f"stream_{size}", stream(logfilter.StreamSanitizer(()), (text + "\n").encode(), size).decode().rstrip("\n")
+
+
+def json_layouts(raw_key: str, plain_key: str, value: str) -> dict[str, str]:
+    """JSON documents holding ``value`` under a key written as ``raw_key``, some with a repeated key."""
+    q = json.dumps(value)
+    return {
+        **layouts(raw_key, value),
+        "compact": '{"%s":%s}' % (raw_key, q),
+        "pretty": '{\n  "user": "alice",\n  "%s": %s,\n  "n": 1\n}' % (raw_key, q),
+        "nested": '{"a":[{"b":{"%s":%s}}],"n":1}' % (raw_key, q),
+        "dup_escaped_first": '{"%s":%s,"%s":null}' % (raw_key, q, plain_key),
+        "dup_escaped_last": '{"%s":null,"%s":%s}' % (plain_key, raw_key, q),
+        "dup_same_spelling": '{"%s":%s,"%s":"other-Xq9zLm4Vw"}' % (raw_key, q, raw_key),
+        "embedded": json.dumps({"stdout": '{"%s":%s}' % (raw_key, q)}),
+    }
+
+
+JSON_LAYOUT_NAMES = list(json_layouts("password", "password", "x"))
+
+
+@pytest.mark.parametrize("layout", JSON_LAYOUT_NAMES)
+@pytest.mark.parametrize("how", SPELLINGS)
+@pytest.mark.parametrize("key", KEYS)
+def test_matrix_json_credential_is_redacted_in_every_spelling_layout_and_entry_point(key, how, layout):
+    secret = synthetic()
+    text = json_layouts(spell(key, how), key, secret)[layout]
+    for entry, out in outputs(text):
+        assert secret not in out, (entry, out)
+        assert "other-Xq9zLm4Vw" not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)
+        if not entry.startswith("stream"):
+            json.loads(out)  # still a document
+
+
+@pytest.mark.parametrize("how", SPELLINGS)
+@pytest.mark.parametrize("key", KEYS)
+def test_matrix_one_json_line_among_plain_text_with_an_escaped_key(key, how):
+    secret = synthetic()
+    line = '{"%s": "%s", "u": 1}' % (spell(key, how), secret)
+    text = f"starting\n{line}\ndone"
+    for entry, out in outputs(text):
+        assert secret not in out, (entry, out)
+        lines = out.split("\n")
+        assert lines[0] == "starting" and lines[-1] == "done", (entry, out)
+        json.loads(lines[1])
+
+
+@pytest.mark.parametrize("how", SPELLINGS)
+@pytest.mark.parametrize("key", KEYS)
+def test_matrix_pretty_printed_document_one_line_at_a_time(key, how):
+    """The stream filter sees one line of a pretty-printed document at a time; a value may sit on the next line."""
+    secret = synthetic()
+    for sep in (": ", ":\n    ", ":\n\n  "):
+        text = '{\n  "user": "alice",\n  "%s"%s"%s",\n  "n": 1\n}' % (spell(key, how), sep, secret)
+        for entry, out in outputs(text):
+            assert secret not in out, (entry, out)
+            assert "alice" in out, (entry, out)
+
+
+def test_escaped_duplicate_key_reproduction():
+    secret = synthetic()
+    for text in ('{"pass\\u0077ord":"%s","password":null}' % secret,
+                 '{"pass\\u0077ord":"%s","password":"%s"}' % (secret, secret + "2")):
+        for entry, out in outputs(text):
+            assert secret not in out, (entry, out)
+
+
+@pytest.mark.parametrize("value", ["", "$DB_PASSWORD", "${API_KEY}", "dummy-key", "changeme", "<redacted>",
+                                    REDACTED_SECRET, "***"])
+@pytest.mark.parametrize("how", SPELLINGS)
+def test_matrix_stand_ins_stay_under_escaped_keys(how, value):
+    for layout, text in json_layouts(spell("password", how), "password", value).items():
+        if layout.startswith("dup_same") or layout == "embedded":
+            continue
+        for entry, out in outputs(text):
+            if not entry.startswith("stream"):
+                assert json.loads(out) == json.loads(text), (entry, layout, out)
+
+
+# --- key: value text, any case --------------------------------------------------------------------
+
+TEXT_KEYS = ["password", "db_password", "api_key", "access_token", "PASSWORD", "Api-Key", "client_secret",
+             "refresh_token", "secret", "token", "auth_token", "private_key", "DB_PASSWORD", "API_KEY", "Token"]
+
+
+def text_layouts(key: str, value: str) -> dict[str, str]:
+    return {
+        "colon": f"{key}: {value}",
+        "colon_quoted": f'{key}: "{value}"',
+        "colon_single": f"{key}: '{value}'",
+        "colon_tight": f"{key}:{value}",
+        "equals": f"{key} = {value}",
+        "equals_tight": f"{key}={value}",
+        "equals_quoted": f'{key} = "{value}"',
+        "indented": f"    {key}: {value}",
+        "tabbed": f"{key}\t=\t{value}",
+        "export": f"export {key}={value}",
+        "trailing_comment": f"{key}: {value}  # set by ops",
+        "in_sentence": f"login failed, {key}: {value}",
+    }
+
+
+TEXT_LAYOUT_NAMES = list(text_layouts("password", "x"))
+
+
+@pytest.mark.parametrize("value", [synthetic(), "p@ss1", "abc12"])
+@pytest.mark.parametrize("layout", TEXT_LAYOUT_NAMES)
+@pytest.mark.parametrize("key", TEXT_KEYS)
+def test_matrix_key_value_lines_are_redacted_in_every_layout_and_entry_point(key, layout, value):
+    text = "starting\n" + text_layouts(key, value)[layout] + "\ndone"
+    for entry, out in outputs(text):
+        assert value not in out, (entry, out)
+        lines = out.split("\n")
+        assert lines[0] == "starting" and lines[-1] == "done", (entry, out)
+        assert REDACTED_SECRET in lines[1], (entry, out)
+
+
+NON_STRINGS = ("true", "false", "null", "3", "None", "~")
+
+
+@pytest.mark.parametrize("layout", TEXT_LAYOUT_NAMES)
+@pytest.mark.parametrize("value", ["changeme", "dummy-key", "$DB_PASSWORD", "${API_KEY}", "<redacted>",
+                                    REDACTED_SECRET, "***", *NON_STRINGS])
+@pytest.mark.parametrize("key", ["password", "api_key", "DB_PASSWORD"])
+def test_matrix_key_value_stand_ins_and_non_strings_are_kept(key, layout, value):
+    if layout in ("colon_quoted", "colon_single", "equals_quoted") and value in NON_STRINGS:
+        return  # a quoted word is a string
+    text = text_layouts(key, value)[layout]
+    for entry, out in outputs(text):
+        assert out == text, (entry, out)
+
+
+@pytest.mark.parametrize("line", [
+    "max_tokens: 4096", "token_count: 1234567", "key: abcdefgh12", "username: alice1234", "keyboard = qwertz12",
+    "spawn_token=0123456789abcdef0123456789abcdef", "password_hint: abc12345", "monkey: banana12",
+    "token = parse(line)", "password = getpass()", "secret = secret_value", "password: required",
+    "if password == 'abc12345':", "password != stored1234",
+])
+def test_matrix_other_lines_are_left_alone(line):
+    text = f"first\n{line}\nlast"
+    for entry, out in outputs(text):
+        assert out == text, (entry, out)
+
+
+@pytest.mark.parametrize("size", STREAM_SIZES)
+def test_key_value_lines_in_a_stream_with_other_output(size):
+    secret = synthetic()
+    text = f'a\npassword: {secret}\nb\ndb_password: "{secret}"\nc\napi_key = {secret}\nd\n'
+    out = stream(logfilter.StreamSanitizer(()), text.encode(), size).decode()
+    assert secret not in out and out.split("\n")[::2][:4] == ["a", "b", "c", "d"]
+    assert out.count(REDACTED_SECRET) == 3
+
+
+def test_source_code_assigning_a_credential_name_is_not_refused():
+    from asw.redact import contains_secret
+    assert not contains_secret('token = "sk-ant-"')
+    assert not command_has_secret(["python", "-c", 'token = "sk-ant-" + "x"'])
