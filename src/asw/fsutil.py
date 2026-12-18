@@ -178,6 +178,18 @@ def open_private_exclusive(path: Path | str, mode: int = PRIVATE_FILE) -> int:
     return fd
 
 
+def remove_tree(path: Path | str) -> bool:
+    """Remove a directory tree; True only when it is gone afterwards (missing counts as gone)."""
+    target = Path(path)
+    if not os.path.lexists(target):
+        return True
+    try:
+        shutil.rmtree(target)
+    except OSError:
+        pass  # report failure by checking whether anything is left below
+    return not os.path.lexists(target)
+
+
 # --- permission remediation -------------------------------------------------
 #
 # Every target is opened once and held: it is identified, re-checked against its path, and changed through

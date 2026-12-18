@@ -20,7 +20,6 @@ import json
 import os
 import re
 import selectors
-import shutil
 import signal
 import stat
 import subprocess
@@ -347,12 +346,16 @@ class _Sidecar:
             text = self.data.decode("utf-8", "replace")
             write_private_text(self.published, redact_output(text, secrets))
 
-    def discard(self) -> None:
+    def discard(self) -> bool:
         if self.fd is not None:
             os.close(self.fd)
             os.close(self._writer)
             self.fd = None
-        shutil.rmtree(self.raw.parent, ignore_errors=True)
+        from asw.fsutil import remove_tree
+        if remove_tree(self.raw.parent):
+            return True
+        print(f"asw logfilter: raw capture cleanup failed: {self.raw.parent}", file=sys.stderr, flush=True)
+        return False
 
 
 def _read_secrets(fd: int | None) -> tuple[str, ...]:

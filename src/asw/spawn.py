@@ -14,7 +14,6 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -27,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from asw import herdr
-from asw.fsutil import ledger_path, open_private_exclusive, private_mkdir, write_private_text
+from asw.fsutil import ledger_path, open_private_exclusive, private_mkdir, remove_tree, write_private_text
 from asw.logfilter import filter_command, start_filtered
 from asw.policy import (
     EnvPolicy,
@@ -538,8 +537,7 @@ def discard_capture(
                 return False
         except (_UnknownOwner, OSError, ValueError):
             return False
-    shutil.rmtree(codex_capture_path_for(Path(log_path)).parent, ignore_errors=True)
-    return True
+    return remove_tree(codex_capture_path_for(Path(log_path)).parent)
 
 
 def _ended_launch_tokens(events: Iterable[LedgerEvent]) -> set[tuple[str | None, Any]]:
@@ -569,10 +567,11 @@ def discard_launch_capture(
     return discard_capture(log_path, processes, ended=ended)
 
 
-def discard_captures(events: Iterable[LedgerEvent], role: str | None = None) -> None:
-    """Discard the raw captures of every recorded launch (of ``role``) whose process group is gone."""
+def discard_captures(events: Iterable[LedgerEvent], role: str | None = None) -> bool:
+    """Discard every recorded launch capture (of ``role``) whose group is gone; False if one remains."""
     events = list(events)
     seen: set[tuple[str, str, Any]] = set()
+    discarded = True
     for event in events:
         log = event.payload.get("log_path")
         if event.event_type is not EventType.WORKER_RUNNING or not log or role not in (None, event.role):
@@ -582,7 +581,9 @@ def discard_captures(events: Iterable[LedgerEvent], role: str | None = None) -> 
         if key in seen:
             continue
         seen.add(key)
-        discard_launch_capture(events, event.role, Path(log), spawn_token=token)
+        if not discard_launch_capture(events, event.role, Path(log), spawn_token=token):
+            discarded = False
+    return discarded
 
 
 def write_result_schema(directory: Path) -> Path:
@@ -1321,12 +1322,12 @@ def _kill_terminals_by_token(
 
 def discard_mission_terminals(
     mission_id: str, events: list[LedgerEvent], *, herdr_runner: herdr.Runner | None = None,
-) -> None:
+) -> bool:
     """Discard the terminals and raw captures of every launch in ``events``, including those whose cleanup
     failed earlier. A launch made since ``events`` was read is not among them."""
     if uses_herdr(events):
         _kill_terminals_by_token(mission_id, _launch_identities(events), herdr_runner)
-    discard_captures(events)
+    return discard_captures(events)
 
 
 def record_labels(record: SpawnRecord) -> dict[str, str]:
