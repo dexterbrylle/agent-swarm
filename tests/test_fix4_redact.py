@@ -159,3 +159,105 @@ def test_header_range_lookup_scales_linearly():
     medians = {lines: _median_seconds(lines) for lines in (2000, 4000, 8000)}
     assert medians[4000] <= 2.5 * medians[2000], medians
     assert medians[8000] <= 2.5 * medians[4000], medians
+
+
+@pytest.mark.parametrize("separator", [",", ";", " ", "\n", "\r\n", "\v", "\f", ",\t", ";\v"])
+@pytest.mark.parametrize("first_kind", ["standin", "bearer", "basic"])
+@pytest.mark.parametrize("header_name", ["Proxy-Authorization", "pRoXy-AuThOrIzAtIoN", "Authorization"])
+def test_adjacent_authorization_headers_with_escaped_colon_redact_second_credential(
+    separator, first_kind, header_name
+):
+    second = "ABCD" + "EFGHIJKLMN"
+    first = synthetic("R7m")
+    if first_kind == "standin":
+        prefix = "Authorization: Bearer $TOKEN"
+    elif first_kind == "bearer":
+        prefix = f"Authorization: Bearer {first}"
+    else:
+        first = "Ym9i" + "OnB3"
+        prefix = f"Authorization: Basic {first}"
+    text = prefix + separator + f"{header_name}\\: bEaReR {second}"
+
+    assert command_has_secret(text, env={})
+    for entry, out in filters(text):
+        assert second not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)
+        assert f"{header_name}\\: bEaReR " in out, (entry, out)
+        if first_kind == "standin":
+            assert "$TOKEN" in out, (entry, out)
+        else:
+            assert first not in out, (entry, out)
+
+
+@pytest.mark.parametrize("text", [
+    'header = "Authorization: Bearer\x0c"if flag else ""',
+    'header = "Authorization: Bearer\x0b"if flag else ""',
+    'header = "Authorization: Bearer "if flag else ""',
+    'header = "Authorization: Bearer\t"if flag else ""',
+    "header = 'Authorization: Bearer 'if flag else ''",
+    'header = "Authorization: Bearer\\t"if flag else ""',
+    'header = "Authorization: Bearer\\n"if flag else ""',
+    'header = "Authorization: Bearer\\f"if flag else ""',
+    'header = "Authorization: Bearer "if(flag)else""',
+    'header = "Authorization: Bearer "and(tok)',
+    'header = "Authorization: Bearer "or(tok)',
+    'header = "Authorization: Bearer\x0c".strip()',
+    'header = "Authorization: Bearer\t".format(tok)',
+    'header = "Authorization: Bearer\x0c"[0:]',
+    'header = "Authorization: Bearer\x0c"+tok',
+    'const h = "Authorization: Bearer\x0c" ? tok : ""',
+    'const h = "Authorization: Bearer ".concat(tok)',
+    'const h = "Authorization: Bearer\x0c".concat(tok)',
+    'msg = "see Authorization: Bearer "if(flag)else""',
+    '{"code": "h = \\"Authorization: Bearer \\"if(flag)else\\"\\"", "ok": true}',
+])
+def test_code_quote_adjacent_outside_curl_header_stays_unredacted(text):
+    for entry, out in filters(text):
+        assert out == text, (text, entry, out)
+
+
+def test_curl_header_quote_adjacent_redacts_across_attached_and_separate_forms():
+    quoted = "ab" + "c"
+    cred_forms = [
+        f'curl -H"Authorization: Bearer ""{quoted}"',
+        f"curl -H'Authorization: Bearer '\"{quoted}\"",
+        f'curl -H"Authorization: Bearer "{quoted}',
+        f'curl -sSH"Authorization: Bearer ""{quoted}"',
+        f'curl -H "Authorization: Bearer ""{quoted}"',
+        f"curl -H 'Authorization: Bearer '\"{quoted}\"",
+        f'curl -H "Authorization: Bearer "{quoted}',
+        f'curl --header "Authorization: Bearer ""{quoted}"',
+        f"curl --header 'Authorization: Bearer '\"{quoted}\"",
+        f'curl --header "Authorization: Bearer "{quoted}',
+        f'curl --header="Authorization: Bearer ""{quoted}"',
+        f"curl --header='Authorization: Bearer '\"{quoted}\"",
+        f'{{"cmd": "curl -H \\"Authorization: Bearer \\"\\"{quoted}\\"", "ok": true}}',
+        f'{{\n  "cmd": "curl --header=\\"Authorization: Bearer \\"\\"{quoted}\\"",\n  "ok": true\n}}',
+    ]
+    for text in cred_forms:
+        assert command_has_secret(text, env={}), text
+        for entry, out in filters(text):
+            assert quoted not in out, (text, entry, out)
+            assert REDACTED_SECRET in out, (text, entry, out)
+
+    for standin in (
+        'curl -H"Authorization: Bearer ""$TOKEN" https://h',
+        "curl -H 'Authorization: Bearer '\"$TOKEN\" https://h",
+        'curl --header "Authorization: Bearer ""$TOKEN" https://h',
+        'curl --header="Authorization: Bearer ""***" https://h',
+    ):
+        assert not command_has_secret(standin, env={}), standin
+        for entry, out in filters(standin):
+            assert out == standin, (standin, entry, out)
+
+
+def test_bare_quote_adjacent_outside_curl_header_stays_unredacted():
+    # Spec SQ precedence rule: bare quote-adjacent forms outside curl -H/--header stay unredacted.
+    tok = synthetic()
+    for text in (
+        f'header = "Authorization: Bearer "{tok}',
+        f'"Authorization: Bearer "{tok}',
+        f"'Authorization: Bearer '{tok}",
+    ):
+        for entry, out in filters(text):
+            assert out == text, (text, entry, out)
