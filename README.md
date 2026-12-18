@@ -295,6 +295,7 @@ The `asw` package contains sixteen Python modules under `src/asw/` with zero run
 - A worker child that starts its own session escapes reap and G1.
 - If `asw` cannot tell whether a live process group is the one it started, it does not signal it. Reap, respawn and finish then stop with an error until you end that group yourself.
 - In terminal mode, the Codex output file is checked only against known patterns and the worker environment's own secrets, not against other secrets in your shell.
+- A `herdr-core` terminal address can be reused by a new terminal; `asw` rechecks the launch labels immediately before every kill and rm, but an address reused between that check and the command can still signal the replacement.
 - Weak secret values (short lowercase words, common defaults) are redacted only where they are assigned to a credential name or sit in a URL.
 - An unfinished JSON line over about 4 MiB is withheld from the log whole, so a result that large is lost.
 - `asw verify` records the commit it replayed. It does not capture uncommitted changes in that checkout.
