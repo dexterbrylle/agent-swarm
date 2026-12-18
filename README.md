@@ -1,3 +1,5 @@
+[![CI](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml)
+
 ---
 title: agent-swarm
 eyebrow: MULTI-AGENT CONTROL PLANE
