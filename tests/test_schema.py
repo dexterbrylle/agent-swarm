@@ -157,32 +157,33 @@ def test_karpathy_doctrine_exists_and_is_linked():
 def test_agentswarm_config_has_models_for_every_role_and_provider():
     config = load_config(ROOT / "agentswarm.toml")
     defaults = {
-        "lead": ("anthropic", "claude-opus-5-5", "medium"),
-        "scout": ("anthropic", "claude-sonnet-5-5", "medium"),
-        "worker": ("pi", "default", "high"),
-        "challenger": ("google", "gemini-4-neon-medium", "medium"),
-        "judge": ("google", "gemini-4-neon-medium", "medium"),
+        "lead": ("anthropic", "high"),
+        "scout": ("anthropic", "medium"),
+        "worker": ("pi", "high"),
+        "challenger": ("google", "high"),
+        "judge": ("google", "high"),
     }
-    installed_models = {
-        "anthropic": {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
-        "openai": {"gpt-6.2-sol", "gpt-6.1-terra"},
-        "google": {"gemini-4-neon-medium", "gemini-4-neon-high",
-                   "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
-                   "claude-sonnet-5-5-high"},
-        "pi": {"default"},
+    strongest = {
+        "anthropic": "claude-opus-5-5",
+        "openai": "gpt-6.2-sol",
+        "google": "gemini-4-neon-high",
+        "pi": "deepseek/deepseek-v4-pro",
     }
-    assert config["roles"]["worker"]["models"]["google"]["model"] == "claude-sonnet-5-5-high"
+    fast = {
+        "anthropic": "claude-sonnet-5-5",
+        "openai": "gpt-6.1-terra",
+        "google": "gemini-4-hydrogen-medium",
+        "pi": "deepseek/deepseek-flash",
+    }
     assert config["panels"]["arena_judge"] == ["google", "anthropic", "openai"]
-    for role, (provider, model, effort) in defaults.items():
+    for role, (provider, effort) in defaults.items():
         role_config = config["roles"][role]
-        assert (role_config["provider_family"], role_config["model"], role_config["effort"]) == (
-            provider, model, effort,
-        )
-        models = role_config["models"]
-        assert set(models) == set(installed_models)
-        for family, settings in models.items():
-            assert settings["model"] in installed_models[family]
-            assert settings["effort"] in {"low", "medium", "high", "max"}
+        assert (role_config["provider_family"], role_config["effort"]) == (provider, effort)
+        assert "model" not in role_config  # one source of truth: the per-provider table
+        expected = fast if role == "scout" else strongest
+        assert {family: entry for family, entry in role_config["models"].items()} == {
+            family: {"model": model} for family, model in expected.items()
+        }
 
 
 def test_agentswarm_uses_native_harnesses_and_herdr_defaults():

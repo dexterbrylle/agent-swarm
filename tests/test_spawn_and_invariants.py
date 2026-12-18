@@ -1676,7 +1676,7 @@ def test_cli_spawn_passes_the_configured_effort_through(mission, tmp_path, capsy
 def toml_effort_policy():
     """A scout whose model and effort both come from agentswarm.toml."""
     worker = build_worker_policy("scout", "codebase_readonly", "anthropic", config=CONFIG)
-    assert worker.effort == CONFIG["roles"]["scout"]["models"]["anthropic"]["effort"] is not None
+    assert worker.effort == CONFIG["roles"]["scout"]["effort"] is not None
     return worker
 
 

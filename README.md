@@ -145,14 +145,14 @@ These commands can be repeated after an interruption, and run at the same time f
 
 ## Provider routing and model enforcement in `agentswarm.toml`
 
-Every role (`lead`, `scout`, `worker`, `challenger`, and `judge`) defines a default provider and per-provider model and effort entries under `[roles.<role>.models.<provider>]`. Per-provider entries apply whenever that provider is selected, including the role's default provider.
+Every role (`lead`, `scout`, `worker`, `challenger`, and `judge`) sets a default provider and one effort under `[roles.<role>]`, and one pinned model per provider under `[roles.<role>.models.<provider>]`. A provider table may also set its own `effort`. The shipped file gives every role except scout each vendor's strongest model, gives scouts the fast one, and pins every model so a spawn resolves the same way on every machine.
 
-| Provider family | Agent CLI | Default worker and scout models | Runtime guard |
+| Provider family | Agent CLI | Strongest and fast models | Runtime guard |
 | --- | --- | --- | --- |
-| `anthropic` | `claude` | `claude-sonnet-5-5`, `claude-haiku-5-5` | `--allowedTools`, `--permission-mode dontAsk`, and a fail-closed `PreToolUse` hook |
+| `anthropic` | `claude` | `claude-opus-5-5`, `claude-sonnet-5-5` | `--allowedTools`, `--permission-mode dontAsk`, and a fail-closed `PreToolUse` hook |
 | `openai` | `codex` | `gpt-6.2-sol`, `gpt-6.1-terra` | macOS Seatbelt `--sandbox read-only` or `--sandbox workspace-write` |
-| `google` | `agy` | `claude-sonnet-5-5-high`, `gemini-4-hydrogen-medium` | `--mode plan` for read-only, `--mode auto` or `--mode accept-edits` for writes, `--sandbox`, and an ephemeral `--settings` file |
-| `pi` | `pi` (Pi CLI on Vertex AI) | `default` | Generated `pi.on("tool_call", ...)` extension |
+| `google` | `agy` | `gemini-4-neon-high`, `gemini-4-hydrogen-medium` | `--mode plan` for read-only, `--mode auto` or `--mode accept-edits` for writes, `--sandbox`, and an ephemeral `--settings` file |
+| `pi` | `pi` (Pi CLI, DeepSeek) | `deepseek/deepseek-v4-pro`, `deepseek/deepseek-flash` | Generated `pi.on("tool_call", ...)` extension |
 
 Model and effort enforcement works across every launch path:
 
