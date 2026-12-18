@@ -92,17 +92,28 @@ class OwnedDirectory:
 
     def discard(self) -> bool:
         """Remove it, unless something else is at its path by now. True if it was removed."""
-        if not self.is_ours():
-            return False
-        aside = self.path.with_name(f".{self.path.name}.staging-{uuid.uuid4().hex}")
+        # Hold the directory open from the check to the rename. An open inode cannot be freed, so a
+        # directory swapped in meanwhile gets a new inode number even on file systems that reuse
+        # numbers at once (ext4 does), and the identity check after the rename sees the swap.
         try:
-            os.rename(self.path, aside)
+            pin = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError:
             return False
-        if _identity(aside) != self.identity:  # swapped since the check: give it back
-            if not os.path.lexists(self.path):
-                os.rename(aside, self.path)
-            return False
+        try:
+            info = os.fstat(pin)
+            if (info.st_dev, info.st_ino) != self.identity:
+                return False
+            aside = self.path.with_name(f".{self.path.name}.staging-{uuid.uuid4().hex}")
+            try:
+                os.rename(self.path, aside)
+            except OSError:
+                return False
+            if _identity(aside) != self.identity:  # swapped since the check: give it back
+                if not os.path.lexists(self.path):
+                    os.rename(aside, self.path)
+                return False
+        finally:
+            os.close(pin)
         _restore_empty(self.path, self.previous_mode)
         _delete_tree(aside, self.identity)
         return True

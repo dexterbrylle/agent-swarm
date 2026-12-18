@@ -88,14 +88,15 @@ def test_quadratic(unit):
     def elapsed(n):
         samples = []
         text = unit * n
-        for _ in range(3):
+        for _ in range(5):
             start = process_time()
             redact.redact_text(text, env={})
             samples.append(process_time() - start)
         return min(samples)
 
-    small, large = elapsed(4000), elapsed(8000)
-    assert large < 3.5 * small + 0.002
+    # 4x the input: linear work takes about 4x, quadratic about 16x. 8x leaves room for shared-runner noise.
+    small, large = elapsed(4000), elapsed(16000)
+    assert large < 8 * small + 0.005
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
@@ -333,14 +334,15 @@ def test_unfinished_sequences_stay_linear(unit):
     def elapsed(n):
         samples = []
         text = unit * n
-        for _ in range(3):
+        for _ in range(5):
             start = process_time()
             redact.redact_text(text, env={})
             samples.append(process_time() - start)
         return min(samples)
 
-    small, large = elapsed(4000), elapsed(8000)
-    assert large < 3.5 * small + 0.002
+    # 4x the input: linear work takes about 4x, quadratic about 16x. 8x leaves room for shared-runner noise.
+    small, large = elapsed(4000), elapsed(16000)
+    assert large < 8 * small + 0.005
 
 
 def test_many_unfinished_sequences_do_not_hide_a_following_secret():

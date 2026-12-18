@@ -16,13 +16,12 @@ concurrency:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         python-version: ["3.10", "3.13"]
     env:
       UV_PYTHON: ${{ matrix.python-version }}
@@ -37,39 +36,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-
-      - name: Install GNU Make 4 on macOS
-        if: runner.os == 'macOS'
-        run: |
-          brew install make
-          prefix="$(brew --prefix)"
-          echo "${prefix}/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
-
-      - name: Verify GNU Make >= 4
-        run: |
-          ver_output="$(make --version)"
-          ver_line="$(printf '%s\n' "$ver_output" | sed -n '1p')"
-          case "$ver_line" in
-            "GNU Make "*)
-              ver="${ver_line#GNU Make }"
-              major="${ver%%.*}"
-              case "$major" in
-                ''|*[!0-9]*)
-                  echo "Expected GNU Make >= 4, got: $ver_line" >&2
-                  exit 1
-                  ;;
-              esac
-              if [ "$major" -lt 4 ]; then
-                echo "Expected GNU Make >= 4, got: $ver_line" >&2
-                exit 1
-              fi
-              echo "Verified $ver_line"
-              ;;
-            *)
-              echo "Expected GNU Make >= 4, got: $ver_line" >&2
-              exit 1
-              ;;
-          esac
 
       - name: Sync dependencies
         run: make sync

@@ -152,5 +152,6 @@ def test_evidence_that_could_not_count_is_not_reported_as_verified(mission, tmp_
         if command == "--":
             form = [*extra, "--", "coder", "c1", command]
     code, out = run(capsys, flags, form)
-    assert code == 1 and out["ok"] is False, out
+    # Older argparse drops every "--", so a bare "--" COMMAND is refused as missing (usage error, 2).
+    assert code in ((1, 2) if command == "--" and not batch else (1,)) and out["ok"] is False, out
     assert claim_coverage(store.events("m1"))["independently_verified"] == 0
