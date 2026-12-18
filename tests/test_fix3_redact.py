@@ -155,3 +155,83 @@ def test_auth_header_in_quoted_command_and_json_is_redacted():
         assert value not in redacted, (entry, redacted)
         assert REDACTED_SECRET in redacted, (entry, redacted)
         json.loads(redacted)
+
+
+def test_round2_json_authorization_short_value_is_redacted_in_every_filter():
+    for header, scheme, secret in (
+        ("Authorization", "Bearer", bearer_value()),
+        ("Proxy-Authorization", "Basic", basic_value()),
+    ):
+        pretty = '{\n  "%s":\n    "%s %s"\n}' % (header, scheme, secret)
+        for size in (1, 7, 4096):
+            out = stream(logfilter.StreamSanitizer(()), (pretty + "\n").encode(), size).decode().rstrip("\n")
+            assert secret not in out, (header, size, out)
+            assert REDACTED_SECRET in out, (header, size, out)
+        wide = '{"%s":            "%s %s"}' % (header, scheme, secret)
+        deep = '{\n  "headers": {\n    "%s":\n          "%s %s"\n  }\n}' % (header, scheme, secret)
+        for payload in (wide, deep):
+            for entry, out in filters(payload):
+                assert secret not in out, (header, entry, out)
+                assert REDACTED_SECRET in out, (header, entry, out)
+
+
+def test_round2_unicode_escaped_authorization_key_is_redacted():
+    value = bearer_value()
+    escaped = '{\n  "Authori\\u007aation": "Bearer ' + value + '",\n  "ok": true\n}'
+    for size in (1, 7, 4096):
+        out = stream(logfilter.StreamSanitizer(()), (escaped + "\n").encode(), size).decode().rstrip("\n")
+        assert value not in out, (size, out)
+        assert REDACTED_SECRET in out, (size, out)
+
+
+def test_round2_joined_curl_header_flags_are_secrets():
+    value = bearer_value()
+    for argv in (
+        ["curl", f"-HAuthorization: Bearer {value}", "https://h"],
+        ["curl", f"-HAuthorization: Basic {basic_value()}", "https://h"],
+        ["curl", f"-sSHAuthorization: Bearer {value}", "https://h"],
+    ):
+        assert command_has_secret(argv, env={}), argv
+    joined_shell = f"curl -HAuthorization:\\ Bearer\\ {value} https://h"
+    assert command_has_secret(joined_shell, env={})
+    for entry, out in filters(joined_shell):
+        assert value not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)
+
+
+def test_round2_header_whitespace_is_horizontal_only_and_unbounded():
+    value = bearer_value()
+    for label, text in (
+        ("9-spaces", f"Authorization: Bearer         {value}"),
+        ("9-tabs", f"Authorization: Bearer\t\t\t\t\t\t\t\t\t{value}"),
+    ):
+        for entry, out in filters(text):
+            assert value not in out, (label, entry, out)
+            assert REDACTED_SECRET in out, (label, entry, out)
+        rd_out, _ = redact_data({"Authorization": f"Bearer         {value}"}, env={})
+        assert value not in json.dumps(rd_out), (label, rd_out)
+    for normal in (
+        "Authorization: Bearer\nHost: example.com",
+        "Authorization:\nBasic auth is enabled",
+    ):
+        assert not command_has_secret(normal, env={}), normal
+        for entry, out in filters(normal):
+            assert out == normal, (entry, out)
+
+
+@pytest.mark.parametrize("value", [
+    "tok:" + bearer_value(),
+    "!" + bearer_value(),
+    '"' + bearer_value() + '"',
+    "'" + bearer_value() + "'",
+])
+@pytest.mark.parametrize("name,scheme", [("Authorization", "Bearer"), ("Authorization", "Basic")])
+def test_round2_auth_header_value_runs_to_whitespace_or_closing_quote(name, scheme, value):
+    line = f"{name}: {scheme} {value}"
+    bare = value.strip('"\'')
+    tail = bearer_value()
+    assert command_has_secret(line, env={})
+    for entry, out in filters(line):
+        assert bare not in out, (entry, out)
+        assert tail not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)
