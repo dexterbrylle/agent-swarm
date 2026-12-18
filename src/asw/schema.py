@@ -170,6 +170,11 @@ def _validated(value: Any, expected: type | tuple[type, ...], name: str) -> Any:
     return value
 
 
+def valid_claim_id(value: Any) -> bool:
+    """The one claim-ID rule: a string with at least one non-whitespace character."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def evidence_from_dict(data: dict[str, Any]) -> EvidenceRecord:
     _validated(data, dict, "evidence")
     window = data.get("time_window")
@@ -193,9 +198,12 @@ def evidence_from_dict(data: dict[str, Any]) -> EvidenceRecord:
 
 def _claim_from_dict(data: dict[str, Any]) -> ClaimRecord:
     _validated(data, dict, "claim")
+    claim_id = _validated(data["claim_id"], str, "claim.claim_id")
+    if not valid_claim_id(claim_id):
+        raise ValueError("Invalid claim.claim_id")
     evidence = data.get("evidence")
     return ClaimRecord(
-        claim_id=_validated(data["claim_id"], str, "claim.claim_id"),
+        claim_id=claim_id,
         summary=_validated(data["summary"], str, "claim.summary"),
         verdict=ClaimVerdict(data["verdict"]),
         evidence=evidence_from_dict(evidence) if evidence is not None else None,

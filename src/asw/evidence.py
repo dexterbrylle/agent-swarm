@@ -25,6 +25,7 @@ from asw.schema import (
 )
 
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+OFFSET_RE = re.compile(r"([+-])(\d{2}):?(\d{2})$")
 INDEPENDENT_MODES = (EvidenceMode.REPLAY_VERIFIED.value, EvidenceMode.ARTIFACT_VERIFIED.value)
 VERDICTS = tuple(verdict.value for verdict in ClaimVerdict)  # tuples: a malformed, unhashable value is just absent
 REDACTION_MARK = "[REDACTED"  # every placeholder asw.redact writes starts with this
@@ -59,7 +60,15 @@ def parse_iso_instant(value: Any) -> datetime:
     """Parse an absolute ISO-8601 instant with explicit UTC offset; normalize to UTC."""
     if not isinstance(value, str) or "T" not in value:
         raise ValueError("not an absolute ISO-8601 instant")
-    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    if value.endswith("Z"):
+        text = value[:-1] + "+00:00"
+    else:
+        match = OFFSET_RE.search(value)
+        if match is None:
+            raise ValueError("instant offset must be Z, +HH:MM or +HHMM")
+        if int(match.group(2)) > 23 or int(match.group(3)) > 59:
+            raise ValueError("instant offset is out of range")
+        text = value
     parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
         raise ValueError("instant has no UTC offset")
