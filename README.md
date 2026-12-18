@@ -1,5 +1,3 @@
-[![CI](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml)
-
 ---
 title: agent-swarm
 eyebrow: MULTI-AGENT CONTROL PLANE
@@ -8,6 +6,8 @@ metrics: Modules=16, Runtime Dependencies=0, Invariants=11, Tests=2,084
 ---
 
 # agent-swarm
+
+[![CI](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml)
 
 `agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs: Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, and it runs no background daemons.
 
