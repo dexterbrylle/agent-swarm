@@ -235,3 +235,126 @@ def test_round2_auth_header_value_runs_to_whitespace_or_closing_quote(name, sche
         assert bare not in out, (entry, out)
         assert tail not in out, (entry, out)
         assert REDACTED_SECRET in out, (entry, out)
+
+
+def stream_text(text: str, size: int) -> str:
+    return stream(logfilter.StreamSanitizer(()), (text + "\n").encode(), size).decode().rstrip("\n")
+
+
+STANDINS_AND_PROSE = [
+    "Authorization: Bearer $OAUTH2_TOKEN",
+    "Authorization: Bearer ${OAUTH2_TOKEN}",
+    "Authorization: Bearer ${API_TOKEN_1}",
+    "Authorization: Bearer $TOKEN_123456",
+    "Authorization: Bearer <token-123456>",
+    "Authorization: Bearer dummy-token-123456",
+    "Proxy-Authorization: Bearer $PROXY_TOKEN_1",
+    "Proxy-Authorization: Basic ${API_TOKEN_1}",
+    'curl -H "Authorization: Bearer $OAUTH2_TOKEN" https://h',
+    "See bearer https://example.com/v1/auth",
+    "Use bearer (RFC-6750-spec) for auth",
+]
+
+
+@pytest.mark.parametrize("text", STANDINS_AND_PROSE)
+def test_round3_standins_and_prose_are_not_credentials(text):
+    assert not command_has_secret(text, env={}), text
+    for entry, out in filters(text):
+        assert out == text, (entry, out)
+
+
+def test_round3_curl_flag_symbol_clusters_in_joined_header():
+    tok = bearer_value()
+    bas = basic_value()
+    argv_cases = [
+        (["curl", f"-4HAuthorization: Bearer {tok}", "https://h"], tok),
+        (["curl", f"-6HAuthorization: Bearer {tok}", "https://h"], tok),
+        (["curl", f"-0HAuthorization: Basic {bas}", "https://h"], bas),
+        (["curl", f"-s4HAuthorization: Bearer {tok}", "https://h"], tok),
+        (["curl", f"-#HAuthorization: Bearer {tok}", "https://h"], tok),
+        (["curl", f"-:HAuthorization: Bearer {tok}", "https://h"], tok),
+    ]
+    for argv, secret in argv_cases:
+        assert command_has_secret(argv, env={}), argv
+        joined = " ".join(argv)
+        for entry, out in filters(joined):
+            assert secret not in out, (argv, entry, out)
+            assert REDACTED_SECRET in out, (argv, entry, out)
+    shell_escaped = f"curl -4HAuthorization:\\ Bearer\\ {tok} https://h"
+    assert command_has_secret(shell_escaped, env={})
+    for entry, out in filters(shell_escaped):
+        assert tok not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)
+
+
+def test_round3_header_value_stops_at_json_escapes():
+    tok = bearer_value()
+    pretty_quoted = '{\n  "log": "Authorization: Bearer \\"' + tok + '\\" done",\n  "ok": true\n}'
+    pretty_nl = '{\n  "raw": "Authorization: Bearer ' + tok + '\\nHost: example.com",\n  "ok": true\n}'
+    for text in (pretty_quoted, pretty_nl):
+        for entry, out in filters(text):
+            assert tok not in out, (entry, out)
+            assert REDACTED_SECRET in out, (entry, out)
+            assert json.loads(out)["ok"] is True, (entry, out)
+        for size in (1, 7, 4096):
+            out = stream_text(text, size)
+            assert tok not in out, (size, out)
+            assert REDACTED_SECRET in out, (size, out)
+            assert json.loads(out)["ok"] is True, (size, out)
+    assert "\\nHost: example.com" in stream_text(pretty_nl, 1)
+
+
+def test_round3_header_json_escaped_tab_is_redacted():
+    tok = bearer_value()
+    pretty_tab = '{\n  "Authorization": "Bearer\\t' + tok + '",\n  "ok": true\n}'
+    for entry, out in filters(pretty_tab):
+        assert tok not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)
+        assert json.loads(out)["Authorization"] == f"Bearer\t{REDACTED_SECRET}", (entry, out)
+    for size in (1, 7, 4096):
+        out = stream_text(pretty_tab, size)
+        assert tok not in out, (size, out)
+        assert json.loads(out)["Authorization"] == f"Bearer\t{REDACTED_SECRET}", (size, out)
+
+
+DIFFERENTIAL_NON_CREDENTIAL = [
+    ("Authorization: Bearer $OAUTH2_TOKEN", "Authorization: Bearer $OAUTH2_TOKEN"),
+    ("Authorization: Bearer ${API_TOKEN_1}", "Authorization: Bearer ${API_TOKEN_1}"),
+    ("Authorization: Bearer $TOKEN_123456", "Authorization: Bearer $TOKEN_123456"),
+    ("Authorization: Bearer <token-123456>", "Authorization: Bearer <token-123456>"),
+    ("Proxy-Authorization: Bearer $PROXY_TOKEN_1", "Proxy-Authorization: Bearer $PROXY_TOKEN_1"),
+    ('curl -H "Authorization: Bearer $OAUTH2_TOKEN" https://h',
+     'curl -H "Authorization: Bearer $OAUTH2_TOKEN" https://h'),
+    ("curl -H 'Proxy-Authorization: Basic ${API_TOKEN_1}' https://h",
+     "curl -H 'Proxy-Authorization: Basic ${API_TOKEN_1}' https://h"),
+    ("curl -u alice:$LONG_PASSWORD_STANDIN https://h", "curl -u alice:$LONG_PASSWORD_STANDIN https://h"),
+    ("curl -4HAuthorization: Bearer $OAUTH2_TOKEN https://h",
+     "curl -4HAuthorization: Bearer $OAUTH2_TOKEN https://h"),
+    ("See bearer https://example.com/v1/auth", "See bearer https://example.com/v1/auth"),
+    ("Use bearer (RFC-6750-spec) for auth", "Use bearer (RFC-6750-spec) for auth"),
+    ('{\n  "log": "Authorization: Bearer \\"$OAUTH2_TOKEN\\" done",\n  "ok": true\n}',
+     '{\n  "log": "Authorization: Bearer \\"$OAUTH2_TOKEN\\" done",\n  "ok": true\n}'),
+    ('{\n  "raw": "Authorization: Bearer $OAUTH2_TOKEN\\nHost: example.com",\n  "ok": true\n}',
+     '{\n  "raw": "Authorization: Bearer $OAUTH2_TOKEN\\nHost: example.com",\n  "ok": true\n}'),
+    ('{"Authorization": "Bearer ${API_TOKEN_1}", "ok": true}',
+     '{"Authorization": "Bearer ${API_TOKEN_1}", "ok": true}'),
+    ("2026-01-01T00:00:00Z INFO GET /health 200 OK", "2026-01-01T00:00:00Z INFO GET /health 200 OK"),
+    ("Authorization: Bearer\nHost: example.com", "Authorization: Bearer\nHost: example.com"),
+    ("Authorization:\nBasic auth is enabled", "Authorization:\nBasic auth is enabled"),
+    ("Basic authentication is configured", "Basic authentication is configured"),
+    ("curl -sS https://example.com/api/v1/users?limit=100", "curl -sS https://example.com/api/v1/users?limit=100"),
+]
+
+
+@pytest.mark.parametrize("text,expected", DIFFERENTIAL_NON_CREDENTIAL)
+def test_round3_differential_non_credential_matches_base(text, expected):
+    assert redact_output(text, ()) == expected
+    assert redact_text(text, env={}) == expected
+    assert redact_secrets(text, env={}) == (expected, False)
+    for size in (1, 7, 4096):
+        assert stream_text(text, size) == expected, size
+    if text.lstrip().startswith(("{", "[")):
+        json.loads(expected)
+        json.loads(redact_output(text, ()))
+        for size in (1, 7, 4096):
+            json.loads(stream_text(text, size))
