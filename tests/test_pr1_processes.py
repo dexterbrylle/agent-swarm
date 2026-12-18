@@ -417,3 +417,119 @@ def test_p2r_capture_kept_until_process_group_is_confirmed_gone(tmp_path):
         assert not capture.parent.exists()
     finally:
         kill_group(proc)
+
+
+# --- residual regressions ----------------------------------------------------
+
+
+@pytest.mark.parametrize("labels", [
+    None, {}, {"asw.mission": "m1", "asw.role": "coder"},
+    {"asw.mission": "m1", "asw.role": "coder", "asw.token": ""},
+])
+def test_p2t_kill_requires_full_launch_labels(tmp_path, monkeypatch, labels):
+    store = new_store(tmp_path)
+    hc = FakeHerdr()
+    monkeypatch.setattr(herdr, "_RUNNER", hc)
+    record = herdr_launch(store, tmp_path, hc)
+    with pytest.raises(ValueError):
+        herdr.kill_and_remove_terminal(record.terminal_id, labels=labels, runner=hc)
+    assert record.terminal_id in hc.terminals
+    assert not any(call[0] in ("kill", "rm") for call in hc.calls)
+
+
+def test_p02_end_processes_ends_owned_groups_before_reporting_unknown(tmp_path):
+    store = new_store(tmp_path)
+    legacy = live_group(None)
+    owned = live_group("owned-token")
+    spawn._CHILDREN[owned.pid] = owned
+    try:
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "old"}, "coder")
+        store.append("m1", EventType.WORKER_RUNNING, {"pid": legacy.pid, "pgid": legacy.pid}, "coder")
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "owned-token"}, "coder")
+        store.append("m1", EventType.WORKER_RUNNING,
+                     {"pid": owned.pid, "pgid": owned.pid,
+                      "pid_start": spawn._process_info(owned.pid)[1],
+                      "spawn_token": "owned-token"}, "coder")
+        with pytest.raises(RuntimeError, match="by hand|identity"):
+            spawn.end_processes(store.events("m1"), "coder")
+        assert spawn.is_group_alive(legacy.pid)
+        assert not spawn.is_group_alive(owned.pid)
+        with pytest.raises(RuntimeError, match="by hand|identity"):
+            spawn.reap_worker(store, "m1", "coder", "cleanup")
+        assert spawn.is_group_alive(legacy.pid)
+    finally:
+        kill_group(legacy)
+        kill_group(owned)
+
+
+def test_p02_wait_worker_does_not_crash_or_kill_a_live_legacy_group(tmp_path):
+    proc = live_group(None)
+    log = tmp_path / "legacy.log"
+    log.write_text("")
+    record = spawn.SpawnRecord("m1", "coder", None, "claude", "openai", proc.pid, proc.pid, (),
+                               log, tmp_path / "brief.md")
+    try:
+        outcome = spawn.wait_worker(record, wall_timeout_s=0.1, poll_interval_s=0.01)
+        assert outcome.timed_out
+        assert spawn.is_group_alive(proc.pid)
+    finally:
+        kill_group(proc)
+
+
+def pidless_launch(store: LedgerStore, token: str, log_name: str) -> tuple[Path, Path, Path]:
+    log = store.squad_dir / "m1" / "logs" / log_name
+    log.parent.mkdir(parents=True, exist_ok=True)
+    capture = spawn.codex_capture_path_for(log)
+    capture.parent.mkdir(parents=True, exist_ok=True)
+    capture.write_text("raw capture")
+    store.append("m1", EventType.WORKER_SPAWNING,
+                 {"spawn_token": token, "dispatch_mode": "headless", "harness": "claude"}, "coder")
+    store.append("m1", EventType.WORKER_RUNNING,
+                 {"spawn_token": token, "pid": None, "pgid": None,
+                  "log_path": str(log), "harness": "claude"}, "coder")
+    return log, capture, capture.parent
+
+
+def test_p2r_pidless_launch_keeps_capture_until_an_ended_event(tmp_path):
+    store = new_store(tmp_path)
+    log, capture, directory = pidless_launch(store, "old", "coder-old.log")
+    spawn.discard_captures(store.events("m1"), "coder")
+    assert directory.is_dir()
+    store.append("m1", EventType.WORKER_REAP, {"reason": "cleanup"}, "coder")
+    spawn.discard_captures(store.events("m1"), "coder")
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize("mode", ["result-file", "fail", "not-live"])
+def test_p1a_manual_and_cleanup_paths_keep_relaunched_capture(tmp_path, monkeypatch, capsys, mode):
+    store = new_store(tmp_path)
+    old_log, old_capture, old_dir = pidless_launch(store, "old", "coder-old.log")
+    if mode == "not-live":
+        store.append("m1", EventType.WORKER_FAIL, {"reason": "ended"}, "coder")
+    real_end = cli.end_processes
+    injected: list[Path] = []
+
+    def end_and_relaunch(events, role=None):
+        if not injected:
+            _, capture, directory = pidless_launch(store, "new-token", "coder-new.log")
+            injected.append(directory)
+        return real_end(events, role)
+
+    monkeypatch.setattr(cli, "end_processes", end_and_relaunch)
+    base = ["collect", "--squad-dir", str(store.squad_dir), "--mission-id", "m1", "coder"]
+    if mode == "result-file":
+        result = tmp_path / "result.json"
+        result.write_text(json.dumps(PASS))
+        argv = [*base, "--result-file", str(result)]
+    elif mode == "fail":
+        argv = [*base, "--fail", "stopped"]
+    else:
+        argv = base
+    cli.main(argv)
+    capsys.readouterr()
+    assert injected, "relaunch was not injected"
+    assert injected[0].is_dir()
+    assert not old_dir.exists()
+    state = spawn.mission_state(store.events("m1"))
+    assert state.workers["coder"]["state"] == "RUNNING"
+    assert state.workers["coder"]["details"]["spawn_token"] == "new-token"
