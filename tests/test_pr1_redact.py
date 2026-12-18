@@ -107,6 +107,11 @@ def test_structured_data_redacts_mixed_case_and_dashed_keys():
     assert changed and secret not in json.dumps(out)
 
 
+def test_structured_data_keeps_the_launch_identifier_the_ledger_reads_back():
+    launch = {"spawn_token": "0123456789abcdef0123456789abcdef", "pid": 4242}
+    assert redact_data({"details": launch}) == ({"details": launch}, False)
+
+
 @pytest.mark.parametrize("key", KEYS)
 def test_one_json_line_among_plain_text_is_redacted(key):
     secret = synthetic()

@@ -566,12 +566,18 @@ def _redact_document(value: Any, secrets: tuple[str, ...]) -> Any:
     return value
 
 
+# Names that end like a credential but hold an identifier the ledger must read back (a launch's random id).
+_IDENTIFIER_KEYS = frozenset({"spawn_token"})
+
+
 def _credential_item(key: Any, item: Any, secrets: tuple[str, ...], *, numbers: bool = False) -> Any:
     """``item`` as it stands under ``key``: a literal string under a credential-bearing name (any case, ``-`` for
     ``_``) becomes the placeholder, an Authorization header keeps its scheme. Stand-ins and other types stay."""
     if not isinstance(key, str):
         return item
     key_name = _strip_sequences(key)
+    if key_name.lower().replace("-", "_") in _IDENTIFIER_KEYS:
+        return item
     kinds = (str, int, float) if numbers else (str,)
     literal = str(item) if type(item) in kinds else ""
     if (len(literal) >= 6 and (is_sensitive_env_name(key_name)
