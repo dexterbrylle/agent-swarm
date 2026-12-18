@@ -266,7 +266,8 @@ _URL_USERINFO_RE = re.compile(r"://(?![^:\s/@]*:[0-9]+,)([^:\s/@\"'<>\\]*:[^@\s/
 _JWT_RE = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 _JWT_START = _token_re("eyJ", r"[A-Za-z0-9_-]{8}")
 # A JSON escape ends a value, except an escaped backslash, which belongs to it, and never starts one.
-_VALUE = r"(?!\\+[nrtbfu])(?:[^\"'\s,;}\]\\]|\\\\(?!\\{0,32}[\"'])|\\(?=[^nrtbfu\"'\\\s])){6,}"
+_VALUE_RUN = r"(?!\\+[nrtbfu])(?:[^\"'\s,;}\]\\]|\\\\(?!\\{0,32}[\"'])|\\(?=[^nrtbfu\"'\\\s])){%s}"
+_VALUE = _VALUE_RUN % "6,"
 _ASSIGNMENT = r"(?:\\*[\"'])?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*[\"'])?"
 _NAMED_ASSIGNMENTS = tuple(
     (name.lower(), re.compile(
@@ -282,15 +283,27 @@ _ENV_ASSIGNMENTS = tuple(
                  "CREDENTIAL", "CREDENTIALS", "SECRET_KEY_BASE")
 )
 _ENV_NAME_END = re.compile(r"[A-Z][A-Z0-9_]*\Z")
+# A key as written in JSON text: plain characters or a ``\uXXXX`` escape, which a parser decodes. Whether a name is
+# a credential is decided on the decoded key, never on the text.
+_KEY_CHARS = r"(?:[A-Za-z0-9_.-]|\\u[0-9a-fA-F]{4})"
+_ESCAPED_KEY_CHARS = r"(?:[A-Za-z0-9_.-]|\\\\u[0-9a-fA-F]{4})"  # the same one level down, inside a JSON string
+# One ``key<sep>value`` rule for text that is not JSON: YAML, INI, env files, ``key = "value"``, a JSON line with
+# its layout cut away. A quoted value is replaced inside its quotes, so a document stays valid.
+_LINE_ASSIGNMENT = re.compile(
+    rf"(?<![A-Za-z0-9_.\-])(?P<key>{_KEY_CHARS}{{2,64}})[\"']?[ \t]{{0,8}}(?P<sep>[:=])(?!=)[ \t]{{0,8}}"
+    rf"(?:\"(?P<dq>(?:[^\"\\\r\n]|\\.)+)\"|'(?P<sq>(?:[^'\\\r\n]|\\.)+)'|(?P<bare>{_VALUE_RUN % '1,'}))")
+_BARE_NON_STRING = re.compile(r"(?i)true|false|null|none|nil|yes|no|on|off|~|[+-]?[0-9][0-9._e+-]{0,4}")
+_BARE_WORD = re.compile(r"[a-z_][a-z_.]*")
+_BARE_CALL = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*\(")
 # A quoted key and its quoted string value, as in JSON, a Python dict or a pretty-printed document: any case,
 # ``-`` for ``_``. Only the value is replaced, so the document stays valid. Cheap words first: most text has none.
 _QUOTED_HINT = re.compile(r"(?i)pass|secret|token|key|cred|pwd|pat\b|dsn|connection|database_url|mongo|redis")
 _QUOTED_ASSIGNMENTS = (
-    *(re.compile(rf"{quote}([A-Za-z0-9_.-]{{2,64}}){quote}[ \t]{{0,8}}:[ \t]{{0,8}}{quote}"
+    *(re.compile(rf"{quote}({_KEY_CHARS}{{2,64}}){quote}[ \t]{{0,8}}:[ \t]{{0,8}}{quote}"
                  rf"((?:[^{quote}\\\r\n]|\\.){{6,}}){quote}")
       for quote in ('"', "'")),
     # The same document one level down, inside a JSON string: \"password\": \"value\"
-    re.compile(r'\\"([A-Za-z0-9_.-]{2,64})\\"[ \t]{0,8}:[ \t]{0,8}\\"((?:[^"\\\r\n]|\\[^"\\\r\n]){6,}?)\\"'),
+    re.compile(rf'\\"({_ESCAPED_KEY_CHARS}{{2,64}})\\"[ \t]{{0,8}}:[ \t]{{0,8}}\\"((?:[^"\\\r\n]|\\[^"\\\r\n]){{6,}}?)\\"'),
 )
 # Any word a credential-bearing name can contain. Text without one needs no structured look at all.
 _CREDENTIAL_HINT = re.compile(
@@ -298,10 +311,20 @@ _CREDENTIAL_HINT = re.compile(
 # A quoted key and its quoted string value, with any whitespace (newlines too) around the colon and any value
 # length: the pieces of a document that is not parsed whole, such as a few lines of a pretty-printed one.
 _FRAGMENTS = (
-    *(re.compile(rf"{q}([A-Za-z0-9_.-]{{2,64}}){q}\s*:\s*{q}((?:[^{q}\\\r\n]|\\.)*){q}") for q in ('"', "'")),
-    re.compile(r'\\"([A-Za-z0-9_.-]{2,64})\\"\s*:\s*\\"((?:[^"\\\r\n]|\\[^"\\\r\n])*?)\\"'),
+    *(re.compile(rf"{q}({_KEY_CHARS}{{2,64}}){q}\s*:\s*{q}((?:[^{q}\\\r\n]|\\.)*){q}") for q in ('"', "'")),
+    re.compile(rf'\\"({_ESCAPED_KEY_CHARS}{{2,64}})\\"\s*:\s*\\"((?:[^"\\\r\n]|\\[^"\\\r\n])*?)\\"'),
 )
-_DANGLING_KEY = re.compile(r"([\"'])([A-Za-z0-9_.-]{2,64})\1(\s*:)?\s*\Z")
+_DANGLING_KEY = re.compile(rf"([\"'])({_KEY_CHARS}{{2,64}})\1(\s*:)?\s*\Z")
+
+
+def _decoded_key(raw: str) -> str:
+    """A key as the JSON parser reads it: ``pass\\u0077ord`` is ``password``."""
+    if "\\" not in raw:
+        return raw
+    try:
+        return json.loads('"' + raw.replace("\\\\u", "\\u") + '"')
+    except ValueError:
+        return raw
 _PENDING_VALUE = re.compile(r"\s*([\"'])((?:(?!\1)[^\\\r\n]|\\.)*)\1")
 _PENDING_COLON_VALUE = re.compile(r"\s*:\s*([\"'])((?:(?!\1)[^\\\r\n]|\\.)*)\1")
 _MASK = re.compile(r"[*#\u2022.]+|[xX]{4,}")
@@ -454,16 +477,36 @@ def _literal(separator: str, value: str) -> bool:
         ":" in separator and separator[-1] not in "\"'" and value.rstrip(".:").isalpha() and value.islower())
 
 
+def _line_spans(text: str) -> Iterator[tuple[int, int]]:
+    """The value of every ``key: value`` or ``key = value`` whose key, any case and with ``-`` for ``_``, names a
+    credential. A reference, a stand-in, a mask, a number, a boolean and a call or a bare word stay."""
+    for m in _LINE_ASSIGNMENT.finditer(text):
+        if _key_kind(_decoded_key(m["key"])) != "credential":
+            continue
+        for group in ("dq", "sq"):
+            if (value := m[group]) is not None:
+                if value.strip() and _literal('"', value.strip()) and not _MASK.fullmatch(value.strip()):
+                    yield m.span(group)
+                break
+        else:
+            value = m["bare"]
+            if (_literal(m["sep"], value) and not _BARE_NON_STRING.fullmatch(value) and not _MASK.fullmatch(value)
+                    and not _BARE_CALL.match(value)
+                    and not (m["sep"] == "=" and _BARE_WORD.fullmatch(value))):
+                yield m.span("bare")
+
+
 def _assigned_spans(text: str, lowered: str) -> Iterator[tuple[int, int]]:
     if any(hint in lowered for hint in _NAMED_HINTS):
         for name, pattern in _NAMED_ASSIGNMENTS:
             if name in lowered:
                 yield from (m.span(2) for m in pattern.finditer(text)
                             if _literal('"' if name == "x-api-key" else m[1], m[2]))
-    if ('"' in text or "'" in text) and _QUOTED_HINT.search(text):
+    escaped = "\\u" in text  # a key may spell a credential name with an escape: no hint word is needed
+    if ('"' in text or "'" in text) and (escaped or _QUOTED_HINT.search(text)):
         for pattern in _QUOTED_ASSIGNMENTS:
             for m in pattern.finditer(text):
-                if is_sensitive_env_name(m[1]) and _literal('"', m[2]):
+                if is_sensitive_env_name(_decoded_key(m[1])) and _literal('"', m[2]):
                     yield m.span(2)
     for word, pattern in _ENV_ASSIGNMENTS:
         if word in text:
@@ -560,6 +603,32 @@ def _parsed(text: str) -> Any:
         return None
 
 
+def _load_redacted(text: str, secrets: tuple[str, ...]) -> tuple[Any, bool]:
+    """The JSON document in ``text`` (None if it is not one), and whether a credential was replaced while reading it.
+
+    Every key/value pair passes through ``object_pairs_hook``, so a duplicated key cannot hide a value: the parser
+    would keep only the last. The decision is made on the decoded key, so ``pass\\u0077ord`` is ``password``. A
+    repeated key collapses to one entry, as it does in any parser, but only after each of its values was judged."""
+    hit = False
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal hit
+        out: dict[str, Any] = {}
+        for key, item in items:
+            named = _credential_item(key, item, secrets, numbers=True)
+            if named != item or type(named) is not type(item):
+                hit = True
+            if out.get(key) != REDACTED_SECRET:  # a replaced value is not overwritten by a later stand-in
+                out[key] = named
+        return out
+
+    try:
+        document = json.loads(text, object_pairs_hook=pairs) if text.lstrip()[:1] in ('{', '[', '"') else None
+    except (ValueError, RecursionError):
+        return None, False
+    return document, hit
+
+
 def _redact_document(value: Any, secrets: tuple[str, ...]) -> Any:
     if isinstance(value, str):
         return _redact_json_text(value, secrets)
@@ -634,12 +703,12 @@ def _redact_json_text(text: str, secrets: tuple[str, ...]) -> str:
     structured = _CREDENTIAL_HINT.search(text) is not None
     if not alternate and not structured and (not changed or _parsed(redacted) is not None):
         return redacted
-    document = _parsed(text)
+    document, replaced = _load_redacted(text, secrets)
     if document is None:
         return _redact_fragments(redacted)
     try:
         clean = _redact_document(document, secrets)
-        if clean == document and (not changed or _parsed(redacted) is not None):
+        if clean == document and not replaced and (not changed or _parsed(redacted) is not None):
             return redacted
         serialized = json.dumps(clean, separators=(",", ":"))
     except RecursionError:
@@ -652,7 +721,19 @@ def _redact_json_text(text: str, secrets: tuple[str, ...]) -> str:
 
 
 def redact_output(text: str, secrets: tuple[str, ...]) -> str:
-    """Redact program output. A document, and every line that is one, stays valid JSON."""
+    """Redact program output. A document, and every line that is one, stays valid JSON.
+
+    Last, the one ``key: value`` / ``key = value`` rule: it is for output that is shown, not for deciding whether a
+    command or a name holds a credential, where source code such as ``token = "sk-"`` must not count."""
+    text = _redact_output(text, secrets)
+    if (isinstance(text, str) and len(text) >= 6 and (":" in text or "=" in text)
+            and ("\\u" in text or _CREDENTIAL_HINT.search(text))):
+        if spans := sorted(_line_spans(text)):
+            return _replace_spans(text, spans)
+    return text
+
+
+def _redact_output(text: str, secrets: tuple[str, ...]) -> str:
     if not isinstance(text, str) or len(text) < 6:
         return text
     redacted, changed = _redact_secrets_with_values(text, secrets)
@@ -687,11 +768,11 @@ def redact_output(text: str, secrets: tuple[str, ...]) -> str:
 
 def _redact_fragments(text: str) -> str:
     """Replace the string after each credential-named key in text that is not a JSON document as a whole."""
-    if _CREDENTIAL_HINT.search(text) is None:
+    if _CREDENTIAL_HINT.search(text) is None and "\\u" not in text:
         return text
 
     def value(match: re.Match[str]) -> str:
-        if _credential_item(match[1], match[2], ()) != REDACTED_SECRET:
+        if _credential_item(_decoded_key(match[1]), match[2], ()) != REDACTED_SECRET:
             return match[0]
         return match[0][:match.start(2) - match.start()] + REDACTED_SECRET + match[0][match.end(2) - match.start():]
 
@@ -717,7 +798,7 @@ def credential_value_state(text: str, state: str | None) -> tuple[str, str | Non
         else:
             state = None
     match = _DANGLING_KEY.search(text[-160:])
-    if match is not None and _credential_item(match[2], "a1b2c3d4", ()) == REDACTED_SECRET:
+    if match is not None and _credential_item(_decoded_key(match[2]), "a1b2c3d4", ()) == REDACTED_SECRET:
         return text, "colon" if match[3] else "key"
     return text, None
 
