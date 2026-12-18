@@ -28,7 +28,7 @@ from typing import Any
 
 from asw.evidence import NEXT_STEPS, VERDICTS, claim_coverage, parse_iso_instant
 from asw.redact import contains_secret
-from asw.schema import EventType, LedgerEvent
+from asw.schema import EventType, LedgerEvent, valid_claim_id
 from asw.spawn import mission_state
 from asw.store import FINISHED_STATUS, effective_spend, malformed_spend_count, raw_spend
 
@@ -89,7 +89,7 @@ def _name(value: Any) -> bool:
 
 
 def _claim_ok(claim: Any) -> bool:
-    return (isinstance(claim, dict) and _name(claim.get("claim_id")) and isinstance(claim.get("verdict"), str)
+    return (isinstance(claim, dict) and valid_claim_id(claim.get("claim_id")) and isinstance(claim.get("verdict"), str)
             and claim["verdict"] in VERDICTS and _optional(claim.get("evidence"), dict))
 
 
