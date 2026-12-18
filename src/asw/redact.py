@@ -259,21 +259,24 @@ _PEM_LONG_RUN = re.compile(r"[^\r\n\\\"']{0,300}?[A-Za-z0-9+/=]{40,}")
 # A header names itself; on its own, "bearer" needs a value with a digit and "basic" one that decodes.
 # An explicit Basic/Bearer Authorization header establishes credential context at any value length;
 # Token and ApiKey headers keep the minimum length.
+# Curl short options that take no argument; any other letter before u/U consumes the rest as its argument.
+_CURL_SHORT_FLAG_OPTIONS = frozenset("aBfgGiIjJklLMnNOpqRsSvVZ012346#:")
+_CURL_SHORT_FLAG_CLASS = "".join(re.escape(option) for option in sorted(_CURL_SHORT_FLAG_OPTIONS))
 _HWS_Q = r"(?:\\?[ \t]|\\*[\"'])*"
-_HWS_ONE = r"(?:\\?[ \t])+"
+_HWS_ONE = r"(?:\\?[ \t]|\\t)+"
+_HEADER_VALUE = r"((?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"'])+)"
 _AUTH_HEADER_PREFIX = (
-    r"(?i)(?:(?<![a-z0-9_])(?:-[a-z]*H)?|(?<=\\[nrtbf]))(?:Proxy-)?Authorization"
+    rf"(?i)(?:(?<![a-z0-9_])(?:-[{_CURL_SHORT_FLAG_CLASS}]*H)?|(?<=\\[nrtbf]))(?:Proxy-)?Authorization"
     + _HWS_Q + r"\\*[:=]" + _HWS_Q
 )
 _AUTH_BASIC_BEARER_HEADER_RE = re.compile(
-    _AUTH_HEADER_PREFIX + r"(?:Bearer|Basic)" + _HWS_ONE + r"(?:\\*[\"'])?([^ \t\r\n\"']+)"
+    _AUTH_HEADER_PREFIX + r"(?:Bearer|Basic)" + _HWS_ONE + r"(?:\\*[\"'])?" + _HEADER_VALUE
 )
 _AUTH_OTHER_HEADER_RE = re.compile(
     _AUTH_HEADER_PREFIX + r"(?:Token|ApiKey)" + _HWS_ONE + r"([a-z0-9._~+/=-]{12,})"
 )
 _AUTH_STANDALONE_RE = re.compile(
-    r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(Bearer|Basic)" + _HWS_ONE
-    + r"(?:\\*[\"'])?(?=[^ \t\r\n\"']*[0-9=])([^ \t\r\n\"']{12,})"
+    r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(Bearer|Basic)\s{1,8}(?=[a-z._~+/-]*[0-9=])([a-z0-9._~+/=-]{12,})"
 )
 # Not a port in a list, as in ``http://localhost:3000,admin@example.com``.
 _URL_USERINFO_RE = re.compile(r"://(?![^:\s/@]*:[0-9]+,)([^:\s/@\"'<>\\]*:[^@\s/\"'<>]+"
@@ -490,6 +493,11 @@ def key_end(text: str, position: int, prefix: str) -> tuple[int, bool]:
     return position, True
 
 
+def _is_stand_in(value: str) -> bool:
+    """Whether a header value is a stand-in: a variable, a type, a call or a mask."""
+    return bool(_NOT_A_VALUE.match(value) or _MASK.fullmatch(value))
+
+
 def _literal(separator: str, value: str) -> bool:
     """Whether an assigned value is one, and not a reference, a type or a word after a colon in prose."""
     return not _NOT_A_VALUE.match(value) and not (
@@ -579,13 +587,22 @@ def _raw_secret_spans(text: str, secrets: tuple[str, ...]) -> list[tuple[int, in
     if "://" in text and "@" in text:
         spans += [m.span(1) for m in _URL_USERINFO_RE.finditer(text)]
     lowered = text.lower()
+    header_ranges: list[tuple[int, int]] = []
     if "authorization" in lowered:
-        spans += [m.span(1) for m in _AUTH_BASIC_BEARER_HEADER_RE.finditer(text)
-                  if not _NOT_A_VALUE.match(m[1]) and not _MASK.fullmatch(m[1])]
-        spans += [m.span(1) for m in _AUTH_OTHER_HEADER_RE.finditer(text)]
+        for m in _AUTH_BASIC_BEARER_HEADER_RE.finditer(text):
+            header_ranges.append(m.span())
+            if not _is_stand_in(m[1]):
+                spans.append(m.span(1))
+        for m in _AUTH_OTHER_HEADER_RE.finditer(text):
+            header_ranges.append(m.span())
+            if not _is_stand_in(m[1]):
+                spans.append(m.span(1))
     if "bearer" in lowered or "basic" in lowered:
-        spans += [m.span(2) for m in _AUTH_STANDALONE_RE.finditer(text)
-                  if (m[1] or "").lower() != "basic" or _is_credentials(m[2])]
+        for m in _AUTH_STANDALONE_RE.finditer(text):
+            if any(start <= m.start(1) < end for start, end in header_ranges):
+                continue
+            if (m[1] or "").lower() != "basic" or _is_credentials(m[2]):
+                spans.append(m.span(2))
     if "curl" in lowered or "wget" in lowered:
         spans += _curl_credential_spans(text)
     spans += _assigned_spans(text, lowered)
@@ -913,8 +930,6 @@ _COMMAND_ASSIGNMENT = re.compile(r"-*([A-Za-z_][A-Za-z0-9_-]*)(=|:\s*)(.+)", re.
 
 
 _CURL_USER_OPTIONS = ("--user", "--proxy-user")
-# Curl short options that take no argument; any other letter before u/U consumes the rest as its argument.
-_CURL_SHORT_FLAG_OPTIONS = frozenset("aBfgGiIjJklLMnNOpqRsSvVZ012346#:")
 _CURL_COMMAND_NAMES = frozenset({"curl", "wget"})
 
 
