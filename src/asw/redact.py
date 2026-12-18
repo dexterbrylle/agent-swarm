@@ -262,26 +262,29 @@ _PEM_LONG_RUN = re.compile(r"[^\r\n\\\"']{0,300}?[A-Za-z0-9+/=]{40,}")
 # Curl short options that take no argument; any other letter before u/U consumes the rest as its argument.
 _CURL_SHORT_FLAG_OPTIONS = frozenset("aBfgGiIjJklLMnNOpqRsSvVZ012346#:")
 _CURL_SHORT_FLAG_CLASS = "".join(re.escape(option) for option in sorted(_CURL_SHORT_FLAG_OPTIONS))
-_HWS_Q = r"(?:\\?[ \t]|\\*[\"'])*"
-_HWS_ONE = r"(?:\\?[ \t]|\\t)+"
+_HWS_Q = r"(?:\\?[^\S\r\n]|\\*[\"'])*"
+_HWS_ONE = r"(?:\\?[^\S\r\n]|\\t)+"
 # A header value is not empty, does not start with a quote or , ; ) ] } . :, and ends at whitespace, a quote, a
 # JSON escape, before trailing , ; ) ] }, or before the next Authorization header. A leading + is a credential only
 # when no quote directly precedes it and it still has the old 12-character run: ``"Authorization: Bearer "+token``
 # is code concatenation, not a value.
-_HEADER_VALUE = (r"(?P<value>(?:(?<![\"'])\+(?=[^ \t\r\n\"']{11})|(?!\\[\"\\nrtbfu])[^ \t\r\n\"',;)\]}+.:])"
-                 r"(?:(?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"',;]"
-                 r"|[,;](?![ \t]*(?i:(?:Proxy-)?Authorization)[ \t]*[:=]))*"
+_HEADER_VALUE = (r"(?P<value>(?:(?<![\"'])\+(?=[^\s\"']{11})|(?!\\[\"\\nrtbfu])[^\s\"',;)\]}+.:])"
+                 r"(?:(?:(?!\\[\"\\nrtbfu])[^\s\"',;]"
+                 r"|[,;](?![^\S\r\n]*(?i:(?:Proxy-)?Authorization)[^\S\r\n]*[:=]))*"
                  r"(?<![,;)\]}]))?)")
 # Only the header name and scheme ignore case; the curl option letters before ``H`` do not.
 _AUTH_HEADER_PREFIX = (
     rf"(?:(?<![A-Za-z0-9_])(?:-[{_CURL_SHORT_FLAG_CLASS}]*H)?|(?i:(?<=\\[nrtbf])))"
     + r"(?i:(?:Proxy-)?Authorization" + _HWS_Q + r"\\*[:=](?P<pre>" + _HWS_Q + "))"
 )
-_ESCAPED_SPACE = re.compile(r"\\[ \t]")
+_ESCAPED_SPACE = re.compile(r"\\[^\S\r\n]")
 _JOINED_HEADER_VALUE = re.compile(r"[A-Za-z0-9._~+/=-]{12}")
-_BARE_AUTH_HEADER = re.compile(_AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)[ \t]*")
+_BARE_AUTH_HEADER = re.compile(_AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)[^\S\r\n]*")
+# An adjacent-quoted value after a closing quote must itself be a closed quoted shell word; an empty adjacent
+# literal followed by a bare identifier (``"Authorization: Bearer "''if flag else ""``) is not a credential.
 _AUTH_BASIC_BEARER_HEADER_RE = re.compile(
-    _AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)(?P<gap>" + _HWS_ONE + r")(?:\\*[\"'])*" + _HEADER_VALUE
+    _AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)(?P<gap>" + _HWS_ONE + r")(?:\\*[\"'](?P<vq>\\*[\"'])|\\*[\"'])?"
+    + _HEADER_VALUE + r"(?(vq)(?P=vq))"
 )
 _AUTH_OTHER_HEADER_RE = re.compile(
     _AUTH_HEADER_PREFIX + r"(?i:Token|ApiKey)(?P<gap>" + _HWS_ONE + r")(?P<value>[A-Za-z0-9._~+/=-]{12,})"
