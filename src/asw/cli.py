@@ -21,7 +21,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any, ContextManager, Mapping
 
-from asw import herdr, resources
+from asw import herdr, resources, schema
 from asw.evidence import ClaimLedger, claim_coverage, claim_generations, replayed_claims
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.audit import DEFAULT_ABANDONED_HOURS, DEFAULT_STALE_HOURS, audit_ledger
@@ -61,7 +61,9 @@ from asw.spawn import (
     _check_spawnable,
     _spend,
     check_g1_liveness,
+    codex_capture_path_for,
     collect_worker_result,
+    discard_captures,
     discard_mission_terminals,
     end_processes,
     host_usage,
@@ -614,71 +616,74 @@ def _start_amend(args: argparse.Namespace) -> int:
     if mission_id is None:
         raise ValueError(NO_MISSION)
     store = LedgerStore(args.squad_dir)
-    with store.transaction() as tx:
-        state = _state_in(tx, mission_id)
-    _, config, _ = _resolve_mission_config(args, state.defaults)
-    pairs = _parse_pairs(args.pair, config)
-    budget = validate_budget({name: value for name in BUDGET_FLAGS if (value := getattr(args, name)) is not None})
-    payload: dict[str, Any] = {}
-    if pairs:
-        payload["cross_vendor_pairs"] = pairs
-    if budget:
-        payload["budget"] = budget
-    if args.check:
-        payload["checklist"] = checklist_rows(args.check)
-    if args.wave is not None:
-        payload["wave"] = args.wave
-    if not payload and not args.held_out:
-        raise ValueError("Nothing to amend: give --check, --pair, --wave, a budget, or --held-out")
-    bundle: OwnedDirectory | None = None
-    if args.held_out:
-        if state.spawns_used or state.workers:
-            raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
-        if _pinned_bundle(store.events(mission_id)):
-            raise ValueError("This mission already has a pinned held-out bundle: pins never move")
-        root = state.defaults.get("worktree_root") or _worktree_root(config)
-        if args.bundle_dir is None and root is None:
-            raise ValueError("Give --bundle-dir, or set [runtime].worktree_root")
-        given = args.bundle_dir or str(Path(root) / f"{mission_id}-held-out")
-        held_root = (Path(args.held_out_root).resolve() if args.held_out_root
-                     else Path(state.defaults.get("base_repo") or Path.cwd()).resolve())
-        bundle, pin = _lock_bundle(args.held_out, held_root, Path(given))
-        payload.update({BUNDLE_PIN: pin, "held_out_bundle_given": given,
-                        "defaults": {**state.defaults, "held_out_bundle": str(bundle.path)}})
-    noop = False
-    try:
+    with _mission_lock(store, mission_id):
         with store.transaction() as tx:
             state = _state_in(tx, mission_id)
-            if state.status != "ACTIVE":
-                raise ValueError(f"Mission already finished: {mission_id}")
-            if state.spawns_used:  # budgets may only tighten once workers have run
-                raised = [name for name, value in budget.items() if value > getattr(state.budget, name)]
-                if raised:
-                    raise ValueError(f"Cannot raise budgets after the first spawn: {', '.join(raised)}")
-                if args.held_out:
-                    raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
-            if args.held_out:  # checked again here: another amend may have pinned, or a worker run, meanwhile
-                if state.workers:
-                    raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
-                if _pinned_bundle(tx.events(mission_id)):
-                    raise ValueError("This mission already has a pinned held-out bundle: pins never move")
-            if args.wave is not None:
-                limit = budget.get("max_waves", state.budget.max_waves)
-                if not state.wave <= args.wave <= limit:
-                    raise ValueError(f"--wave must be between {state.wave} and {limit}")
-            if not args.held_out and _amend_is_noop(state, payload):
-                noop = True
-            else:
-                event = tx.append(mission_id, EventType.MISSION_PLAN, payload)
-    except BaseException:
-        _roll_back(store, mission_id, bundle, None, None)
-        raise
-    if noop:
-        _emit({"ok": True, "mission_id": mission_id, "event": None, "already_applied": True})
+        _, config, _ = _resolve_mission_config(args, state.defaults)
+        pairs = _parse_pairs(args.pair, config)
+        budget = validate_budget({
+            name: value for name in BUDGET_FLAGS if (value := getattr(args, name)) is not None
+        })
+        payload: dict[str, Any] = {}
+        if pairs:
+            payload["cross_vendor_pairs"] = pairs
+        if budget:
+            payload["budget"] = budget
+        if args.check:
+            payload["checklist"] = checklist_rows(args.check)
+        if args.wave is not None:
+            payload["wave"] = args.wave
+        if not payload and not args.held_out:
+            raise ValueError("Nothing to amend: give --check, --pair, --wave, a budget, or --held-out")
+        bundle: OwnedDirectory | None = None
+        if args.held_out:
+            if state.spawns_used or state.workers:
+                raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
+            if _pinned_bundle(store.events(mission_id)):
+                raise ValueError("This mission already has a pinned held-out bundle: pins never move")
+            root = state.defaults.get("worktree_root") or _worktree_root(config)
+            if args.bundle_dir is None and root is None:
+                raise ValueError("Give --bundle-dir, or set [runtime].worktree_root")
+            given = args.bundle_dir or str(Path(root) / f"{mission_id}-held-out")
+            held_root = (Path(args.held_out_root).resolve() if args.held_out_root
+                         else Path(state.defaults.get("base_repo") or Path.cwd()).resolve())
+            bundle, pin = _lock_bundle(args.held_out, held_root, Path(given))
+            payload.update({BUNDLE_PIN: pin, "held_out_bundle_given": given,
+                            "defaults": {**state.defaults, "held_out_bundle": str(bundle.path)}})
+        noop = False
+        try:
+            with store.transaction() as tx:
+                state = _state_in(tx, mission_id)
+                if state.status != "ACTIVE":
+                    raise ValueError(f"Mission already finished: {mission_id}")
+                if state.spawns_used:  # budgets may only tighten once workers have run
+                    raised = [name for name, value in budget.items() if value > getattr(state.budget, name)]
+                    if raised:
+                        raise ValueError(f"Cannot raise budgets after the first spawn: {', '.join(raised)}")
+                    if args.held_out:
+                        raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
+                if args.held_out:  # checked again here: another amend may have pinned, or a worker run, meanwhile
+                    if state.workers:
+                        raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
+                    if _pinned_bundle(tx.events(mission_id)):
+                        raise ValueError("This mission already has a pinned held-out bundle: pins never move")
+                if args.wave is not None:
+                    limit = budget.get("max_waves", state.budget.max_waves)
+                    if not state.wave <= args.wave <= limit:
+                        raise ValueError(f"--wave must be between {state.wave} and {limit}")
+                if not args.held_out and _amend_is_noop(state, payload):
+                    noop = True
+                else:
+                    event = tx.append(mission_id, EventType.MISSION_PLAN, payload)
+        except BaseException:
+            _roll_back(store, mission_id, bundle, None, None)
+            raise
+        if noop:
+            _emit({"ok": True, "mission_id": mission_id, "event": None, "already_applied": True})
+            return EXIT_OK
+        _emit({"ok": True, "mission_id": mission_id, "event": event,
+               **({BUNDLE_PIN: payload[BUNDLE_PIN]} if BUNDLE_PIN in payload else {})})
         return EXIT_OK
-    _emit({"ok": True, "mission_id": mission_id, "event": event,
-           **({BUNDLE_PIN: payload[BUNDLE_PIN]} if BUNDLE_PIN in payload else {})})
-    return EXIT_OK
 
 
 def _amend_is_noop(state: MissionState, payload: Mapping[str, Any]) -> bool:
@@ -967,7 +972,7 @@ def _worktree_content(path: Path) -> tuple[bool, list[str]]:
 
 def _path_identity(path: Path) -> dict[str, int] | None:
     try:
-        info = os.stat(path)
+        info = os.lstat(path)
     except OSError:
         return None
     return {"dev": int(info.st_dev), "ino": int(info.st_ino)}
@@ -1024,46 +1029,45 @@ def _prune_worktrees(store: LedgerStore, mission_id: str) -> _PruneResult:
     if mission_root.is_symlink():  # asw makes no links there, so what it leads to is not asw's
         return result
     mission_root = mission_root.resolve()
-    managed = [path for path in _managed_worktrees(events, defaults) if Path(path).exists()]
+    managed = [path for path in _managed_worktrees(events, defaults) if os.path.lexists(path)]
     if not managed:  # nothing left: a repeated finish or abort does no more work
         return result
     registered = _worktree_registrations(Path(base_repo))
-    base_path = defaults.get("base_dir")
-    base_resolved = Path(base_path).resolve() if base_path else None
-    expected_workers: dict[Path, dict[str, Any]] = {}
-    identities = _recorded_worktree_identities(events)
-    for event in events:
-        if (event.event_type is EventType.WORKER_SPAWNING and event.payload.get("managed_worktree")
-                and event.payload.get("work_dir")):
-            worker_path = Path(event.payload["work_dir"]).resolve()
-            expected_workers[worker_path] = event.payload
-            if isinstance(event.payload.get("worktree_identity"), dict):
-                identities[str(worker_path)] = event.payload["worktree_identity"]
     for path in managed:
+        if Path(path).is_symlink():
+            result.skipped.append({"path": path, "reason": "is a symlink; left in place"})
+            continue
         resolved = Path(path).resolve()
         # Only worktrees under <worktree_root>/<mission> that git still knows: never a user's, never a plain dir.
         if not resolved.is_relative_to(mission_root) or resolved == mission_root or resolved not in registered:
             continue
         try:
             with _worktree_lock(store, mission_id, resolved.name):
+                if Path(path).is_symlink():
+                    result.skipped.append({"path": path, "reason": "is a symlink; left in place"})
+                    continue
                 latest = store.events(mission_id)  # the role may have been launched again by now
                 state = mission_state(latest)
+                latest_defaults = state.defaults
                 if (state.status == "ACTIVE" and resolved.name in active_workers(state)
                         or live_processes(latest, resolved.name)):
                     continue
-                ok, kept = _worktree_content(resolved)
-                if not ok:
-                    result.errors.append({"path": path, "error": "could not check the worktree for changes"})
-                    continue
-                if kept:
-                    result.skipped.append({"path": path, "reason":
-                        f"contains untracked or ignored files ({kept[0]}); remove them or keep the worktree"})
-                    continue
-                # Re-check identity and registration while holding the lock, immediately before removal.
+                # Identity, branch and registration all come from the ledger events read under the lock.
+                base_path = latest_defaults.get("base_dir")
+                base_resolved = Path(base_path).resolve() if base_path else None
+                expected_workers: dict[Path, dict[str, Any]] = {}
+                identities = _recorded_worktree_identities(latest)
+                for event in latest:
+                    if (event.event_type is EventType.WORKER_SPAWNING and event.payload.get("managed_worktree")
+                            and event.payload.get("work_dir")):
+                        worker_path = Path(event.payload["work_dir"]).resolve()
+                        expected_workers[worker_path] = event.payload
+                        if isinstance(event.payload.get("worktree_identity"), dict):
+                            identities[str(worker_path)] = event.payload["worktree_identity"]
                 entry = _worktree_registrations(Path(base_repo)).get(resolved)
                 if resolved == base_resolved:
                     expected_branch = None
-                    expected_head = defaults.get("base_sha")
+                    expected_head = latest_defaults.get("base_sha")
                 else:
                     payload = expected_workers.get(resolved)
                     expected_branch = (payload or {}).get("branch") or f"{mission_id}/{resolved.name}"
@@ -1086,6 +1090,14 @@ def _prune_worktrees(store: LedgerStore, mission_id: str) -> _PruneResult:
                 if recorded is None or observed is None or recorded != observed:
                     result.skipped.append({"path": path, "reason":
                         "worktree identity no longer matches what asw created; left in place"})
+                    continue
+                ok, kept = _worktree_content(resolved)
+                if not ok:
+                    result.errors.append({"path": path, "error": "could not check the worktree for changes"})
+                    continue
+                if kept:
+                    result.skipped.append({"path": path, "reason":
+                        f"contains untracked or ignored files ({kept[0]}); remove them or keep the worktree"})
                     continue
                 done = _git(Path(base_repo), "worktree", "remove", "--force", path, check=False)
                 if done.returncode == 0:
@@ -1185,6 +1197,24 @@ def cmd_finish(args: argparse.Namespace) -> int:
     # The finish is committed. Everything below only follows from it, so a retry can repeat it.
     state, coverage = publish(store, args.mission_id)
     prune_result = _prune_worktrees(store, args.mission_id)
+    events = store.events(args.mission_id)
+    cleanup_error = None
+    try:
+        captures_discarded = discard_captures(events)
+    except (OSError, RuntimeError, ValueError) as exc:
+        captures_discarded = False
+        cleanup_error = redact_text(str(exc))
+    capture_cleanup: dict[str, Any] = {"discarded": captures_discarded}
+    if not captures_discarded:
+        remaining: list[str] = []
+        for event in events:
+            log = event.payload.get("log_path")
+            if event.event_type is EventType.WORKER_RUNNING and log:
+                capture_dir = codex_capture_path_for(Path(log)).parent
+                if os.path.lexists(capture_dir) and str(capture_dir) not in remaining:
+                    remaining.append(str(capture_dir))
+        capture_cleanup["remaining"] = remaining
+        capture_cleanup["error"] = cleanup_error or "raw capture cleanup failed; run finish again"
     _clear_current(args.squad_dir, args.mission_id)
     out = _mission_dir(store, args.mission_id)
     report: dict[str, Any] = {
@@ -1197,6 +1227,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
         "pruned": prune_result.removed,
         "prune_errors": prune_result.errors,
         "prune_skipped": prune_result.skipped,
+        "capture_cleanup": capture_cleanup,
         **(g3_output or {}),
     }
     _emit(report)
@@ -1250,9 +1281,11 @@ def _claim_specs(args: argparse.Namespace, state: MissionState) -> list[dict[str
     specs: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for data in _raw_claim_specs(args):
-        for key in ("role", "claim_id", "command"):
+        for key in ("role", "command"):
             if not isinstance(data.get(key), str) or not data[key].strip():
                 raise ValueError(f"A claim to verify needs a non-empty {key}")
+        if not schema.valid_claim_id(data.get("claim_id")):
+            raise ValueError("A claim to verify needs a non-empty claim_id")
         validate_role(data["role"])
         name = f"{data['role']}:{data['claim_id']}"
         base_dir, head_dir = _replay_dirs(state, data["role"], data.get("base_dir", args.base_dir),
@@ -1519,7 +1552,7 @@ def checklist_rows(items: list[str]) -> list[dict[str, Any]]:
             required = data.get("required", True)
             if not isinstance(item, str) or not item.strip():
                 raise ValueError(f"--checklist JSON needs an item or id: {text}")
-            if not isinstance(required, bool) or not (claim_id is None or isinstance(claim_id, str) and claim_id):
+            if not isinstance(required, bool) or not (claim_id is None or schema.valid_claim_id(claim_id)):
                 raise ValueError(f"--checklist JSON has an invalid required or claim_id: {text}")
         elif linked := _CHECKLIST_LINK.match(text):
             row_id, claim_id = linked.groups()
@@ -1793,6 +1826,8 @@ def _make_worker_worktree(base_repo: Path, path: Path, branch: str, start_ref: s
 def _rollback_worker_worktree(store: LedgerStore, mission_id: str, role: str, base_repo: Path,
                               path: Path, before_seq: int) -> None:
     """Remove a worktree this spawn made unless its launch was recorded after ``before_seq``."""
+    if path.is_symlink():
+        return
     try:
         events = store.events(mission_id)
     except (OSError, ValueError, sqlite3.Error):
@@ -1803,7 +1838,9 @@ def _rollback_worker_worktree(store: LedgerStore, mission_id: str, role: str, ba
                 and event.role == role and event.payload.get("work_dir")
                 and Path(event.payload["work_dir"]).resolve() == resolved):
             return
-    _git(base_repo, "worktree", "remove", "--force", str(path), check=False)
+    entry = _worktree_registrations(base_repo).get(resolved)
+    if entry is not None and entry.get("branch") == f"refs/heads/{mission_id}/{role}":
+        _git(base_repo, "worktree", "remove", "--force", str(path), check=False)
     _git(base_repo, "worktree", "prune", check=False)
 
 
@@ -1884,9 +1921,13 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"An earlier process of {args.role} still runs in its worktree; run "
                                    f"`asw reap --role {args.role}` first")
             discard_mission_terminals(args.mission_id, earlier)
-            _make_worker_worktree(Path(defaults["base_repo"]), work_dir, managed["branch"], managed["start"])
+        worktree_before = _path_identity(work_dir) if managed is not None else None
+        created = False
         try:
             if managed is not None:
+                _make_worker_worktree(Path(defaults["base_repo"]), work_dir, managed["branch"],
+                                      managed["start"])
+                created = True
                 work_dir = work_dir.resolve()
                 policy = build_worker_policy(
                     args.role, domain, provider, model, config=config, role_profile=role_profile,
@@ -1922,7 +1963,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 dispatch_mode=dispatch, limits=limits, extra_details=details,
             )
         except BaseException:
-            if managed is not None:
+            if managed is not None and (created or _path_identity(work_dir) != worktree_before):
                 _rollback_worker_worktree(store, args.mission_id, args.role, Path(defaults["base_repo"]),
                                           work_dir, recorded_seq)
             raise
@@ -1979,11 +2020,16 @@ def cmd_collect(args: argparse.Namespace) -> int:
     start_token = details.get("spawn_token")
     start_log = details.get("log_path")
     report: dict[str, Any] = {"mission_id": args.mission_id, "role": args.role}
+    capture_cleanup: dict[str, Any] | None = None
 
-    def discard_started_capture() -> None:
-        if start_log:
-            discard_launch_capture(store.events(args.mission_id), args.role, Path(start_log),
-                                   spawn_token=start_token)
+    def discard_started_capture() -> bool:
+        nonlocal capture_cleanup
+        if not start_log:
+            return True
+        done = discard_launch_capture(store.events(args.mission_id), args.role, Path(start_log),
+                                      spawn_token=start_token)
+        capture_cleanup = None if done else {"discarded": False, "log_path": start_log}
+        return done
 
     def same_launch(found: dict[str, Any], token: Any, bound_log: Any) -> bool:
         return (found.get("spawn_token") == token
@@ -2034,6 +2080,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
     def emit(ok: bool, outcome: str, reason: str | None, current: MissionState, event: Any = None,
              wait: Any = None, **extra: Any) -> int:
+        if capture_cleanup is not None and "capture_cleanup" not in extra:
+            extra["capture_cleanup"] = capture_cleanup
         _emit({"ok": ok, **report, "outcome": outcome, "reason": reason,
                "state": current.workers[args.role]["state"], "wait": wait, "event": event, **extra})
         return EXIT_OK if ok else EXIT_GATE_BLOCKED
