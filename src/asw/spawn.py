@@ -948,10 +948,14 @@ def collect_worker_result(
         if result is None:
             raise ValueError(f"No WorkerResult JSON found in the output of {role}; pass --result-file")
         result, _ = redact_data(result)
-        if not still_current():
-            raise RuntimeError(f"Worker {role} changed during collection; collect again")
         path = ledger_path(squad_dir or store.squad_dir, mission_id, "results") / f"{role}.json"
-        write_private_text(path, json.dumps(result, sort_keys=True, indent=1), mode=0o600)
+        # Hold the ledger write lock across the current-launch check and publication, so a relaunch
+        # either commits before the check (this collector fails) or waits until after the write.
+        with store.transaction() as tx:
+            latest = mission_state(tx.events(mission_id)).workers.get(role, {}).get("details", {})
+            if latest.get("spawn_token") != bound_token or latest.get("log_path") != str(bound_log):
+                raise RuntimeError(f"Worker {role} changed during collection; collect again")
+            write_private_text(path, json.dumps(result, sort_keys=True, indent=1), mode=0o600)
         return path, result, tokens, cost
     finally:
         if still_current():
@@ -1618,7 +1622,12 @@ def reap_worker(
         # terminal with no recorded address, and an address may belong to someone else by now.
         _kill_terminals_by_token(mission_id, _launch_identities(events, role), herdr_runner)
 
-    end_processes(events, role)
+    try:
+        end_processes(events, role)
+    except RuntimeError:
+        # Discard what is confirmed gone before reporting the group whose ownership is unknown.
+        discard_captures(events, role)
+        raise
     cleanup_events = None
     with store.transaction() as tx:
         recorded = tx.events(mission_id)

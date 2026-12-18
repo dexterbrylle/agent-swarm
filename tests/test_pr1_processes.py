@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -709,3 +711,127 @@ def test_p2r_timeout_and_stall_collect_discard_capture(tmp_path, monkeypatch, ca
     assert code != 0 and out["outcome"] == "failed"
     assert seen_before_record == [True], "capture was deleted before the failure was recorded"
     assert not capture.parent.exists(), "failed launch kept its raw capture"
+
+
+# --- w-b3 residuals ----------------------------------------------------------
+
+
+def _newer_launch_files(store: LedgerStore) -> tuple[Path, Path]:
+    log = store.squad_dir / "m1" / "logs" / "coder-new.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(json.dumps({**PASS, "summary": "from newer launch"}))
+    capture = spawn.codex_capture_path_for(log)
+    capture.parent.mkdir(parents=True, exist_ok=True)
+    capture.write_text("raw newer capture")
+    return log, capture
+
+
+@pytest.mark.parametrize("phase", ["blocked-relaunch", "stale-fails"])
+def test_p1a_publish_is_atomic_against_relaunch(tmp_path, monkeypatch, phase):
+    tmp_path = tmp_path / phase
+    tmp_path.mkdir()
+    store = new_store(tmp_path)
+    script = f"print({json.dumps(PASS)!r})"
+    record = spawn.spawn_worker(store, "m1", worker_policy(), "brief", tmp_path,
+                                command_override=[sys.executable, "-c", script])
+    spawn._CHILDREN[record.pid].wait(timeout=15)
+    new_log, new_capture = _newer_launch_files(store)
+    results_file = store.squad_dir / "m1" / "results" / "coder.json"
+    real_transaction = store.transaction
+    injected = [False]
+
+    def append_relaunch() -> None:
+        store.append("m1", EventType.WORKER_FAIL, {"reason": "replaced"}, "coder")
+        store.append("m1", EventType.WORKER_SPAWNING,
+                     {"spawn_token": "new-token", "dispatch_mode": "headless", "harness": "claude"}, "coder")
+        store.append("m1", EventType.WORKER_RUNNING,
+                     {"spawn_token": "new-token", "log_path": str(new_log), "harness": "claude"}, "coder")
+
+    if phase == "blocked-relaunch":
+        real_connect = LedgerStore.connect
+
+        def fast_connect(self_):
+            conn = real_connect(self_)
+            conn.execute("PRAGMA busy_timeout=0")
+            return conn
+
+        monkeypatch.setattr(LedgerStore, "connect", fast_connect)
+        real_write = spawn.write_private_text
+        outcome: dict[str, object] = {}
+
+        def write_racing(path, text, **kwargs):
+            if Path(path).resolve() == results_file.resolve() and "interleaved" not in outcome:
+                try:
+                    append_relaunch()
+                except sqlite3.OperationalError:
+                    outcome["interleaved"] = False
+                else:
+                    outcome["interleaved"] = True
+            return real_write(path, text, **kwargs)
+
+        monkeypatch.setattr(spawn, "write_private_text", write_racing)
+        spawn.collect_worker_result(store, "m1", "coder")
+        assert outcome.get("interleaved") is False, (
+            "a relaunch committed between the current-launch check and the result write")
+        assert results_file.is_file() and json.loads(results_file.read_text())["summary"] == "ok"
+    else:
+        def racing_transaction():
+            if not injected[0]:
+                injected[0] = True
+                with real_transaction() as tx:
+                    tx.append("m1", EventType.WORKER_FAIL, {"reason": "replaced"}, "coder")
+                    tx.append("m1", EventType.WORKER_SPAWNING,
+                              {"spawn_token": "new-token", "dispatch_mode": "headless",
+                               "harness": "claude"}, "coder")
+                    tx.append("m1", EventType.WORKER_RUNNING,
+                              {"spawn_token": "new-token", "log_path": str(new_log),
+                               "harness": "claude"}, "coder")
+            return real_transaction()
+
+        monkeypatch.setattr(store, "transaction", racing_transaction)
+        with pytest.raises(RuntimeError, match="changed"):
+            spawn.collect_worker_result(store, "m1", "coder")
+        assert injected[0], "the publication did not take the ledger lock before checking"
+        assert not results_file.exists()
+        assert new_capture.parent.is_dir()
+
+
+def test_p2r_reap_discards_confirmed_capture_before_reporting_unknown_group(tmp_path):
+    store = new_store(tmp_path)
+    legacy = live_group(None)
+    owned = live_group("owned-token")
+    spawn._CHILDREN[owned.pid] = owned
+    try:
+        old_log = store.squad_dir / "m1" / "logs" / "coder-old.log"
+        owned_log = store.squad_dir / "m1" / "logs" / "coder-owned.log"
+        old_capture = spawn.codex_capture_path_for(old_log)
+        owned_capture = spawn.codex_capture_path_for(owned_log)
+        for capture in (old_capture, owned_capture):
+            capture.parent.mkdir(parents=True, exist_ok=True)
+            capture.write_text("raw capture")
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "old"}, "coder")
+        store.append("m1", EventType.WORKER_RUNNING,
+                     {"pid": legacy.pid, "pgid": legacy.pid, "log_path": str(old_log),
+                      "harness": "claude"}, "coder")
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "owned-token"}, "coder")
+        store.append("m1", EventType.WORKER_RUNNING,
+                     {"pid": owned.pid, "pgid": owned.pid,
+                      "pid_start": spawn._process_info(owned.pid)[1],
+                      "spawn_token": "owned-token", "log_path": str(owned_log),
+                      "harness": "claude"}, "coder")
+        with pytest.raises(RuntimeError, match="identity|by hand"):
+            spawn.reap_worker(store, "m1", "coder", "cleanup")
+        assert owned.poll() is not None
+        assert not owned_capture.parent.exists(), "the ended group's raw capture was kept"
+        assert spawn.is_group_alive(legacy.pid)
+        assert old_capture.parent.is_dir(), "capture of an unknown-ownership group was deleted"
+    finally:
+        kill_group(legacy)
+        kill_group(owned)
+
+
+def test_p2t_herdr_terminal_reuse_race_is_documented_in_limitations():
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    limits = readme.split("## Known limits", 1)[1].split("\n## ", 1)[0]
+    assert "herdr-core" in limits and "address" in limits
+    assert "rechecks" in limits and "replacement" in limits
