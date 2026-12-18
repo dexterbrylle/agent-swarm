@@ -583,25 +583,36 @@ def _redact_document(value: Any, secrets: tuple[str, ...]) -> Any:
 _IDENTIFIER_KEYS = frozenset({"spawn_token"})
 
 
+@lru_cache(maxsize=4096)
+def _key_kind(key: str) -> str:
+    """What a key name says about its value: ``credential``, ``authorization``, ``identifier`` or "" for neither."""
+    name = _strip_sequences(key)
+    lowered = name.lower()
+    if lowered.replace("-", "_") in _IDENTIFIER_KEYS:
+        return "identifier"
+    if is_sensitive_env_name(name) or lowered in ("x-api-key", "_authtoken"):
+        return "credential"
+    return "authorization" if lowered == "authorization" else ""
+
+
 def _credential_item(key: Any, item: Any, secrets: tuple[str, ...], *, numbers: bool = False) -> Any:
     """``item`` as it stands under ``key``: a literal string under a credential-bearing name (any case, ``-`` for
     ``_``) becomes the placeholder, an Authorization header keeps its scheme. Stand-ins and other types stay."""
     if not isinstance(key, str):
         return item
-    key_name = _strip_sequences(key)
-    if key_name.lower().replace("-", "_") in _IDENTIFIER_KEYS:
+    is_text = isinstance(item, str)
+    if not is_text and not (numbers and type(item) in (int, float)):
+        return item
+    name = _key_kind(key)
+    if name == "identifier" or not name:
         return item
     # A string under a credential name is one however short; a number only when it is long enough to be one.
-    if isinstance(item, str):
-        literal, shortest = item.strip(), 1
-    else:
-        literal, shortest = (str(item) if numbers and type(item) in (int, float) else ""), 6
-    if (len(literal) >= shortest and (is_sensitive_env_name(key_name)
-            or key_name.lower() in ("x-api-key", "_authtoken")) and _literal('"', literal)
+    literal, shortest = (item.strip(), 1) if is_text else (str(item), 6)
+    if (name == "credential" and len(literal) >= shortest and _literal('"', literal)
             and not _MASK.fullmatch(literal)):
         return REDACTED_SECRET
-    if isinstance(item, str) and key_name.lower() == "authorization":
-        prefix = f"{key_name}: "
+    if is_text and name == "authorization":
+        prefix = f"{_strip_sequences(key)}: "
         combined, _ = _redact_secrets_with_values(prefix + item, secrets)
         if combined.startswith(prefix):
             return combined[len(prefix):]
@@ -645,9 +656,10 @@ def redact_output(text: str, secrets: tuple[str, ...]) -> str:
     if not isinstance(text, str) or len(text) < 6:
         return text
     redacted, changed = _redact_secrets_with_values(text, secrets)
-    if not (changed or _alternate_json_escapes(text, secrets) or _CREDENTIAL_HINT.search(text)):
+    quoted = '"' in text or "'" in text  # a key and its value are quoted
+    if not (changed or _alternate_json_escapes(text, secrets) or (quoted and _CREDENTIAL_HINT.search(text))):
         return redacted
-    if not ('{' in text or '[' in text or '"' in text or "'" in text):
+    if not ('{' in text or '[' in text or quoted):
         return redacted
     if _parsed(text) is not None:
         return _redact_json_text(text, secrets)
