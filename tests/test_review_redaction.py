@@ -67,14 +67,15 @@ def test_json_escape_alongside_an_authorization_header():
     assert out == {"message": redact.REDACTED_SECRET, "Authorization": f"Bearer {redact.REDACTED_SECRET}"}
 
 
-@pytest.mark.parametrize("key,number,secrets", [
-    ("MAX_TOKEN", 123456, ()),
-    ("GITHUB_TOKEN", 12345678, ()),
-    ("count", 1234567890, ("123456789",)),
-])
-def test_json_shape(key, number, secrets):
+@pytest.mark.parametrize("key,number", [("MAX_TOKEN", 123456), ("GITHUB_TOKEN", 12345678)])
+def test_json_shape(key, number):
     doc = {"role": "w", "status": "PASS", "claims": [], key: number, "other": 987654321}
-    assert json.loads(redact.redact_output(json.dumps(doc), secrets)) == {**doc, key: redact.REDACTED_SECRET}
+    assert json.loads(redact.redact_output(json.dumps(doc), ())) == doc
+
+
+def test_json_shape_redacts_a_known_secret_number():
+    doc = {"role": "w", "status": "PASS", "claims": [], "count": 1234567890, "other": 987654321}
+    assert json.loads(redact.redact_output(json.dumps(doc), ("123456789",))) == {**doc, "count": redact.REDACTED_SECRET}
 
 
 @pytest.mark.parametrize("unit", [
