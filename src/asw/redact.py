@@ -264,22 +264,32 @@ _CURL_SHORT_FLAG_OPTIONS = frozenset("aBfgGiIjJklLMnNOpqRsSvVZ012346#:")
 _CURL_SHORT_FLAG_CLASS = "".join(re.escape(option) for option in sorted(_CURL_SHORT_FLAG_OPTIONS))
 _HWS_Q = r"(?:\\?[ \t]|\\*[\"'])*"
 _HWS_ONE = r"(?:\\?[ \t]|\\t)+"
-# A header value is not empty, does not start with a quote or , ; ) ] }, and ends at whitespace, a quote, a JSON
-# escape, or before trailing , ; ) ] }.
-_HEADER_VALUE = r"((?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"',;)\]}])(?:(?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"'])*(?<![,;)\]}]))?)"
+# A header value is not empty, does not start with a quote or , ; ) ] } + . :, and ends at whitespace, a quote, a
+# JSON escape, or before trailing , ; ) ] }. After a name and scheme that end a literal, those characters are code
+# or JSON around it (``"Authorization: Bearer "+token``, ``"Authorization: Bearer ".strip()``, a key before its
+# colon), not a credential.
+_HEADER_VALUE = (r"(?P<value>(?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"',;)\]}+.:])"
+                 r"(?:(?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"'])*(?<![,;)\]}]))?)")
 # Only the header name and scheme ignore case; the curl option letters before ``H`` do not.
 _AUTH_HEADER_PREFIX = (
     rf"(?:(?<![A-Za-z0-9_])(?:-[{_CURL_SHORT_FLAG_CLASS}]*H)?|(?i:(?<=\\[nrtbf])))"
-    + r"(?i:(?:Proxy-)?Authorization" + _HWS_Q + r"\\*[:=]" + _HWS_Q + ")"
+    + r"(?i:(?:Proxy-)?Authorization" + _HWS_Q + r"\\*[:=](?P<pre>" + _HWS_Q + "))"
 )
+_ESCAPED_SPACE = re.compile(r"\\[ \t]")
 _JOINED_HEADER_VALUE = re.compile(r"[A-Za-z0-9._~+/=-]{12}")
 _BARE_AUTH_HEADER = re.compile(_AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)[ \t]*")
 _AUTH_BASIC_BEARER_HEADER_RE = re.compile(
-    _AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)" + _HWS_ONE + r"(?:\\*[\"'])?" + _HEADER_VALUE
+    _AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)(?P<gap>" + _HWS_ONE + r")(?:\\*[\"'])?" + _HEADER_VALUE
 )
 _AUTH_OTHER_HEADER_RE = re.compile(
-    _AUTH_HEADER_PREFIX + r"(?i:Token|ApiKey)" + _HWS_ONE + r"([A-Za-z0-9._~+/=-]{12,})"
+    _AUTH_HEADER_PREFIX + r"(?i:Token|ApiKey)(?P<gap>" + _HWS_ONE + r")(?P<value>[A-Za-z0-9._~+/=-]{12,})"
 )
+
+
+def _header_word_ends(match: re.Match[str]) -> bool:
+    """Whether the shell word that holds a header name ends before its value: ``Authorization:\\ Bearer app.log``
+    is one word, then a file name, but ``Authorization:\\ Bearer\\ token`` is one word."""
+    return _ESCAPED_SPACE.search(match["pre"]) is not None and "\\" not in match["gap"]
 _AUTH_STANDALONE_RE = re.compile(
     r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(Bearer|Basic)\s{1,8}(?=[a-z._~+/-]*[0-9=])([a-z0-9._~+/=-]{12,})"
 )
@@ -595,14 +605,18 @@ def _raw_secret_spans(text: str, secrets: tuple[str, ...], headers: bool = True)
     header_ranges: list[tuple[int, int]] = []
     if "authorization" in lowered:
         for m in _AUTH_BASIC_BEARER_HEADER_RE.finditer(text):
+            if _header_word_ends(m):
+                continue
             header_ranges.append(m.span())
             # In joined arguments a short value may be the next argument, so only a 12-character run counts.
-            if not _is_stand_in(m[1]) and (headers or _JOINED_HEADER_VALUE.match(m[1])):
-                spans.append(m.span(1))
+            if not _is_stand_in(m["value"]) and (headers or _JOINED_HEADER_VALUE.match(m["value"])):
+                spans.append(m.span("value"))
         for m in _AUTH_OTHER_HEADER_RE.finditer(text):
+            if _header_word_ends(m):
+                continue
             header_ranges.append(m.span())
-            if not _is_stand_in(m[1]):
-                spans.append(m.span(1))
+            if not _is_stand_in(m["value"]):
+                spans.append(m.span("value"))
     if "bearer" in lowered or "basic" in lowered:
         for m in _AUTH_STANDALONE_RE.finditer(text):
             if any(start <= m.start(1) < end for start, end in header_ranges):
@@ -1019,8 +1033,9 @@ def _shell_tokens(text: str) -> list[tuple[str, list[int]]]:
                 end = index
                 while end < size and text[end] in ",;)]}":
                     end += 1
-                if end > index and (end == size or text[end].isspace()):  # a JSON comma after the closing quote
+                if end > index:  # a JSON comma or bracket after the closing quote ends the word, even before ``"ok"``
                     index = end
+                    break
             elif char == "\\" and index + 1 < size:
                 chars.append(text[index + 1])
                 positions.append(index + 1)
@@ -1031,6 +1046,20 @@ def _shell_tokens(text: str) -> list[tuple[str, list[int]]]:
                 index += 1
         tokens.append(("".join(chars), positions))
     return tokens
+
+
+def _joined_words(text: str, words: list[tuple[str, list[int]]]) -> str:
+    """The words of ``text`` joined by a space, or by a newline where the source had one: a header that ends a
+    line does not take the first word of the next line as its value."""
+    out: list[str] = []
+    end = 0
+    for word, positions in words:
+        if out:
+            out.append("\n" if positions and "\n" in text[end:positions[0]] else " ")
+        out.append(word)
+        if positions:
+            end = positions[-1] + 1
+    return "".join(out)
 
 
 def _curl_spans_in(text: str, absolute: list[int] | None, depth: int) -> list[tuple[int, int]]:
@@ -1079,12 +1108,18 @@ def command_has_secret(command: str | list[str], *, env: Mapping[str, str] | Non
     """
     text = command if isinstance(command, str) else " ".join(command)
     if isinstance(command, str):
+        # The words are cut as the output filters cut them, so a JSON string that holds a command ends at its quote.
         try:
-            parts = shlex.split(command)
-        except ValueError:
-            parts = command.split()
+            shlex.split(command)
+        except ValueError:  # an unfinished quote: plain whitespace words, as before
+            words = [(word, []) for word in command.split()]
+        else:
+            words = _shell_tokens(command)
+        parts = [word for word, _ in words]
+        joined = _joined_words(command, words)
     else:
         parts = list(command)
+        joined = " ".join(parts)
     values = sensitive_env_values(env)
     # An Authorization header is read in one argument, never across two: a joined line would merge the end of
     # one argument ("Authorization: Bearer") with the start of the next.
@@ -1096,7 +1131,7 @@ def command_has_secret(command: str | list[str], *, env: Mapping[str, str] | Non
         if not bare:
             pieces.append(text)
     if (any(_redact_secrets_with_values(piece, values)[1] for piece in pieces)
-            or _redact_secrets_with_values(" ".join(parts), values, False)[1]
+            or _redact_secrets_with_values(joined, values, False)[1]
             or (isinstance(command, str) and _redact_secrets_with_values(text, values, False)[1])):
         return True
     curl = any(os.path.basename(part) in ("curl", "wget") for part in parts)
