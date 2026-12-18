@@ -1824,6 +1824,7 @@ def _record_if_current(
 
 def cmd_collect(args: argparse.Namespace) -> int:
     """Wait for a worker, then record its result (``WORKER_COMPLETE``) or its failure (``WORKER_FAIL``)."""
+    from asw.spawn import discard_captures
     validate_role(args.role)
     if sum(bool(x) for x in (args.fail is not None, args.result_file is not None, args.no_block)) > 1:
         raise ValueError("Give at most one of --fail, --result-file and --no-block")
@@ -1845,6 +1846,45 @@ def cmd_collect(args: argparse.Namespace) -> int:
         raise ValueError(f"No such worker: {args.role}")
     details = (worker or {}).get("details", {})
     report: dict[str, Any] = {"mission_id": args.mission_id, "role": args.role}
+
+    def same_launch(found: dict[str, Any], token: Any, bound_log: Any) -> bool:
+        return (found.get("spawn_token") == token
+                and found.get("log_path") == (None if bound_log is None else str(bound_log)))
+
+    def current_details() -> dict[str, Any]:
+        return mission_state(store.events(args.mission_id)).workers.get(args.role, {}).get("details", {})
+
+    def guarded_result(token: Any, bound_log: Any) -> tuple[Any, list[str]]:
+        def reject_constant(name: str) -> None:
+            raise ValueError(f"Non-finite number in result file: {name}")
+
+        if args.result_file is None:
+            _, data, _, _ = collect_worker_result(
+                store, args.mission_id, args.role, squad_dir=args.squad_dir,
+                spawn_token=token, log_path=bound_log)
+        else:
+            if not same_launch(current_details(), token, bound_log):
+                raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
+            data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
+            tokens, cost = host_usage(store, args.mission_id, args.role)
+            if not same_launch(current_details(), token, bound_log):
+                raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
+            if isinstance(data, dict) and (tokens or cost):
+                data = {**data, "tokens_used": tokens, "cost_usd": cost}
+        result, flags = guard_worker_result(data)
+        if result.role != args.role:
+            raise ValueError(f"Result role {result.role!r} does not match role {args.role!r}")
+        redacted_result, _ = redact_data(result)
+        return redacted_result, flags
+
+    def fail_payload(reason: str, token: Any, bound_log: Any) -> dict[str, Any]:
+        tokens, cost = 0, 0
+        if same_launch(current_details(), token, bound_log):
+            tokens, cost = host_usage(store, args.mission_id, args.role)
+            if not same_launch(current_details(), token, bound_log):
+                tokens, cost = 0, 0
+        return {"reason": redact_text(reason),
+                **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost else {})}
 
     def emit(ok: bool, outcome: str, reason: str | None, current: MissionState, event: Any = None,
              wait: Any = None, **extra: Any) -> int:
@@ -1893,7 +1933,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
     def complete(wait: Any = None, token: str | None = None, *, cleanup_processes: bool = False) -> int:
         """Record the result; with ``token``, only while that launch is still the active one."""
-        result, flags = _guarded_result(store, args)
+        bound_token = token if token is not None else details.get("spawn_token")
+        result, flags = guarded_result(bound_token, details.get("log_path"))
         extra: dict[str, Any] = {"anomaly_flags": flags}
         if flags:
             extra["guard_note"] = GUARD_ENFORCEMENT_NOTE
@@ -1919,6 +1960,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 end_processes(store.events(args.mission_id)[:state.event_count], args.role)
             except (RuntimeError, OSError, ValueError) as exc:
                 error = error or redact_text(str(exc))
+            discard_captures(store.events(args.mission_id), args.role)
         if error:
             extra["cleanup_error"] = error
         return emit(error is None, "complete", None, current, event, wait, **extra)
@@ -1927,13 +1969,14 @@ def cmd_collect(args: argparse.Namespace) -> int:
         if not args.fail.strip():
             raise ValueError("--fail needs a reason")
         safe_fail = redact_text(args.fail)
-        payload = _fail_payload(store, args.mission_id, args.role, safe_fail)
+        payload = fail_payload(safe_fail, details.get("spawn_token"), details.get("log_path"))
         event, current = record_explicit(EventType.WORKER_FAIL, payload)
         error = None
         try:
             end_processes(store.events(args.mission_id)[:current.event_count], args.role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
+        discard_captures(store.events(args.mission_id), args.role)
         cleanup = (_discard_worker_terminal(current, args.role)
                    if event is not None or herdr_terminal(current, args.role) else {})
         error = error or cleanup_error(cleanup)
@@ -1954,6 +1997,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             end_processes(store.events(args.mission_id)[:state.event_count], args.role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
+        discard_captures(store.events(args.mission_id), args.role)
         if error:
             extra["cleanup_error"] = error
         return emit(done and error is None, "complete" if done else "failed",
@@ -1987,7 +2031,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         )
         failure = "wall_timeout" if outcome.timed_out else "no_output_stall" if outcome.stalled else None
         if failure:
-            payload = _fail_payload(store, args.mission_id, args.role, failure)  # read before locking
+            payload = fail_payload(failure, details.get("spawn_token"), details.get("log_path"))  # before locking
             event, current = _record_if_current(store, args, details.get("spawn_token"),
                                                 EventType.WORKER_FAIL, payload)
             if event is None:
@@ -2000,7 +2044,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         return complete(outcome, details.get("spawn_token"))
     except (ValueError, OSError, KeyError, TypeError) as exc:
         reason = f"bad_result: {redact_text(one_line(exc))[:300]}"
-        payload = _fail_payload(store, args.mission_id, args.role, reason)
+        payload = fail_payload(reason, details.get("spawn_token"), details.get("log_path"))
         event, current = _record_if_current(store, args, details.get("spawn_token"), EventType.WORKER_FAIL, payload)
         if event is None:
             latest = current.workers.get(args.role, {})

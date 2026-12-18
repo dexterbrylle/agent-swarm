@@ -149,6 +149,7 @@ def recorded_processes(events: Iterable[LedgerEvent]) -> list[dict[str, Any]]:
             "pgid": event.payload.get("pgid", event.payload["pid"]),
             "pid_start": event.payload.get("pid_start"),
             "spawn_token": event.payload.get("spawn_token"),
+            "log_path": event.payload.get("log_path"),
         }
         for event in events
         if event.event_type is EventType.WORKER_RUNNING and event.payload.get("pid")
@@ -327,14 +328,14 @@ def group_ownership(pid: int, pgid: int, pid_start: str | None, token: str | Non
                 if pid_start is not None:
                     return GroupOwnership.OWNED
                 if token is None:
-                    return GroupOwnership.OWNED  # an old row with neither start time nor token
+                    return GroupOwnership.UNKNOWN  # an old row with neither start time nor token
                 return _members_ownership(pgid, token, leader_pid=pid, leader_alive=True)
         else:
             if not is_pid_alive(pid):
                 pass  # exited during the lookup
             elif pid_start is None:
                 if token is None:
-                    return GroupOwnership.OWNED  # an old row with neither start time nor token
+                    return GroupOwnership.UNKNOWN  # an old row with neither start time nor token
                 return GroupOwnership.UNKNOWN  # inspection failed
             else:
                 child = _CHILDREN.get(pid)
@@ -342,7 +343,7 @@ def group_ownership(pid: int, pgid: int, pid_start: str | None, token: str | Non
                     return GroupOwnership.OWNED
                 return GroupOwnership.UNKNOWN
     if pid_start is None and token is None:
-        return GroupOwnership.OWNED if is_group_alive(pgid) else GroupOwnership.FOREIGN
+        return GroupOwnership.UNKNOWN
     return _members_ownership(pgid, token, leader_pid=None, leader_alive=False)
 
 
@@ -479,9 +480,51 @@ def codex_capture_path_for(log_path: Path) -> Path:
     return log_path.with_name(f"{log_path.stem}.capture") / "last-message"
 
 
-def _discard_capture(log_path: Path) -> None:
-    """Remove the raw ``-o`` capture of a worker whose filter was killed before it could. It is never read."""
-    shutil.rmtree(codex_capture_path_for(log_path).parent, ignore_errors=True)
+def _capture_processes(
+    events: Iterable[LedgerEvent], role: str, log_path: Path, spawn_token: Any = None
+) -> list[dict[str, Any]]:
+    log = str(Path(log_path))
+    return [process for process in recorded_processes(events)
+            if process["role"] == role and process.get("log_path") == log
+            and (spawn_token is None or process.get("spawn_token") == spawn_token)]
+
+
+def discard_capture(log_path: Path, processes: Iterable[dict[str, Any]] = ()) -> bool:
+    """Delete one launch's raw capture, and only once its process group is confirmed gone."""
+    for process in processes:
+        pid = process.get("pid")
+        pgid = process.get("pgid", pid)
+        if not isinstance(pgid, int) or pgid <= 1:
+            continue
+        try:
+            if owns_group(pid, pgid, process.get("pid_start"), process.get("spawn_token")):
+                return False
+        except (_UnknownOwner, OSError, ValueError):
+            return False
+    shutil.rmtree(codex_capture_path_for(Path(log_path)).parent, ignore_errors=True)
+    return True
+
+
+def discard_launch_capture(
+    events: Iterable[LedgerEvent], role: str, log_path: Path, *, spawn_token: Any = None
+) -> bool:
+    """The one raw-capture cleanup for a launch found in ``events``."""
+    return discard_capture(log_path, _capture_processes(events, role, log_path, spawn_token))
+
+
+def discard_captures(events: Iterable[LedgerEvent], role: str | None = None) -> None:
+    """Discard the raw captures of every recorded launch (of ``role``) whose process group is gone."""
+    events = list(events)
+    seen: set[tuple[str, str, Any]] = set()
+    for event in events:
+        log = event.payload.get("log_path")
+        if event.event_type is not EventType.WORKER_RUNNING or not log or role not in (None, event.role):
+            continue
+        key = (event.role, str(log), event.payload.get("spawn_token"))
+        if key in seen:
+            continue
+        seen.add(key)
+        discard_launch_capture(events, event.role, Path(log), spawn_token=event.payload.get("spawn_token"))
 
 
 def write_result_schema(directory: Path) -> Path:
@@ -800,10 +843,18 @@ def _read_host_output(harness: str, path: Path) -> tuple[dict[str, Any] | None, 
     )
 
 
+_UNSET = object()
+
+
 def collect_worker_result(
-    store: LedgerStore, mission_id: str, role: str, *, squad_dir: Path | None = None
+    store: LedgerStore, mission_id: str, role: str, *, squad_dir: Path | None = None,
+    spawn_token: Any = _UNSET, log_path: Any = _UNSET,
 ) -> tuple[Path, dict[str, Any], int, float]:
-    """Read ``role``'s recorded output, and write ``<mission>/results/<role>.json`` from this process."""
+    """Read ``role``'s recorded output, and write ``<mission>/results/<role>.json`` from this process.
+
+    Bound to the launch current when collection starts: a relaunch yields an error instead of
+    touching the newer launch's output or capture.
+    """
     validate_role(role)
     validate_mission_id(mission_id)
     events = store.events(mission_id)
@@ -813,31 +864,55 @@ def collect_worker_result(
     if worker is None:
         raise ValueError(f"No such worker: {role}")
     details = worker.get("details", {})
-    log = details.get("log_path")
-    if not log:
+    current_token = details.get("spawn_token")
+    current_log = str(details.get("log_path") or "")
+    if spawn_token is not _UNSET and current_token != spawn_token:
+        raise RuntimeError(f"Worker {role} changed during collection; collect again")
+    if log_path is not _UNSET and current_log != str(log_path):
+        raise RuntimeError(f"Worker {role} changed during collection; collect again")
+    bound_token = current_token if spawn_token is _UNSET else spawn_token
+    if not current_log:
         raise ValueError(f"{role} has no recorded output; pass --result-file")
-    log_path, harness = Path(log), details.get("harness", "")
-    codex_file = codex_output_path_for(log_path)
-    _discard_capture(log_path)
+    bound_log, harness = Path(current_log), details.get("harness", "")
+    codex_file = codex_output_path_for(bound_log)
+
+    def still_current() -> bool:
+        latest = mission_state(store.events(mission_id)).workers.get(role, {}).get("details", {})
+        return latest.get("spawn_token") == bound_token and latest.get("log_path") == str(bound_log)
+
+    if not still_current():
+        raise RuntimeError(f"Worker {role} changed during collection; collect again")
     try:
-        result, tokens, cost = _read_host_output(harness, log_path)
-    except OSError as exc:
-        # codex leaves its final message in the -o file even when the log is missing or empty.
-        if harness != "codex" or not codex_file.is_file():
-            raise ValueError(f"Cannot read output of {role}: {exc}; pass --result-file") from exc
-        result, tokens, cost = extract_host_result_and_usage(harness, "", codex_output_path=codex_file)
-    if result is None:
-        raise ValueError(f"No WorkerResult JSON found in the output of {role}; pass --result-file")
-    result, _ = redact_data(result)
-    path = ledger_path(squad_dir or store.squad_dir, mission_id, "results") / f"{role}.json"
-    write_private_text(path, json.dumps(result, sort_keys=True, indent=1), mode=0o600)
-    return path, result, tokens, cost
+        try:
+            result, tokens, cost = _read_host_output(harness, bound_log)
+        except OSError as exc:
+            # codex leaves its final message in the -o file even when the log is missing or empty.
+            if harness != "codex" or not codex_file.is_file():
+                raise ValueError(f"Cannot read output of {role}: {exc}; pass --result-file") from exc
+            result, tokens, cost = extract_host_result_and_usage(harness, "", codex_output_path=codex_file)
+        if result is None:
+            raise ValueError(f"No WorkerResult JSON found in the output of {role}; pass --result-file")
+        result, _ = redact_data(result)
+        if not still_current():
+            raise RuntimeError(f"Worker {role} changed during collection; collect again")
+        path = ledger_path(squad_dir or store.squad_dir, mission_id, "results") / f"{role}.json"
+        write_private_text(path, json.dumps(result, sort_keys=True, indent=1), mode=0o600)
+        return path, result, tokens, cost
+    finally:
+        if still_current():
+            discard_launch_capture(store.events(mission_id), role, bound_log, spawn_token=bound_token)
 
 
-def host_usage(store: LedgerStore, mission_id: str, role: str) -> tuple[int, float]:
+def host_usage(
+    store: LedgerStore, mission_id: str, role: str, *, spawn_token: Any = _UNSET, log_path: Any = _UNSET
+) -> tuple[int, float]:
     """Spend observed in ``role``'s CLI output; ``(0, 0.0)`` when there is none to read."""
     try:
         details = mission_state(store.events(mission_id)).workers[role].get("details", {})
+        if spawn_token is not _UNSET and details.get("spawn_token") != spawn_token:
+            return 0, 0.0
+        if log_path is not _UNSET and str(details.get("log_path") or "") != str(log_path):
+            return 0, 0.0
         log_path = Path(details["log_path"])
         _, tokens, cost = _read_host_output(details["harness"], log_path)
     except (KeyError, OSError, ValueError):
@@ -1059,6 +1134,10 @@ def spawn_worker(
                 stdin.close()
     except Exception as exc:
         _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
+        try:
+            discard_launch_capture(store.events(mission_id), role, log_path, spawn_token=token)
+        except (RuntimeError, OSError, ValueError):
+            pass
         raise
 
     return SpawnRecord(
@@ -1095,17 +1174,24 @@ def _launch_tokens(events: list[LedgerEvent], role: str | None = None) -> set[st
             and role in (None, e.role)}
 
 
-def _kill_terminals_by_token(mission_id: str, tokens: set[str], runner: herdr.Runner | None) -> None:
+def _launch_identities(events: list[LedgerEvent], role: str | None = None) -> set[tuple[str, str]]:
+    return {(e.role, e.payload["spawn_token"]) for e in events
+            if e.event_type is EventType.WORKER_SPAWNING and e.payload.get("spawn_token") and e.role
+            and role in (None, e.role)}
+
+
+def _kill_terminals_by_token(
+    mission_id: str, launches: set[tuple[str, str]], runner: herdr.Runner | None
+) -> None:
     """Discard every terminal of these launches, found by label. Each is looked up again just before it is
     killed: an earlier kill can take seconds, and herdr may give an address out again meanwhile. One failure
     does not stop the others; it is raised at the end."""
     errors = []
     for terminal in herdr.list_mission_terminals(mission_id, include_finished=True, runner=runner):
-        if terminal["token"] in tokens:
+        if (terminal.get("role"), terminal.get("token")) in launches:
+            labels = herdr.launch_labels(mission_id, terminal["role"], terminal["token"])
             try:
-                herdr.kill_and_remove_terminal(
-                    terminal["terminal_id"], labels={"asw.mission": mission_id, "asw.token": terminal["token"]},
-                    runner=runner)
+                herdr.kill_and_remove_terminal(terminal["terminal_id"], labels=labels, runner=runner)
             except herdr.HerdrError as exc:
                 errors.append(str(exc))
     if errors:
@@ -1115,14 +1201,22 @@ def _kill_terminals_by_token(mission_id: str, tokens: set[str], runner: herdr.Ru
 def discard_mission_terminals(
     mission_id: str, events: list[LedgerEvent], *, herdr_runner: herdr.Runner | None = None,
 ) -> None:
-    """Discard the terminals of every launch in ``events``, including those whose cleanup failed earlier.
-    A launch made since ``events`` was read is not among them."""
+    """Discard the terminals and raw captures of every launch in ``events``, including those whose cleanup
+    failed earlier. A launch made since ``events`` was read is not among them."""
     if uses_herdr(events):
-        _kill_terminals_by_token(mission_id, _launch_tokens(events), herdr_runner)
+        _kill_terminals_by_token(mission_id, _launch_identities(events), herdr_runner)
+    discard_captures(events)
 
 
 def record_labels(record: SpawnRecord) -> dict[str, str]:
     return herdr.launch_labels(record.mission_id, record.role, record.spawn_token)
+
+
+def _record_processes(record: SpawnRecord) -> list[dict[str, Any]]:
+    if not record.pid or not record.pgid:
+        return []
+    return [{"pid": record.pid, "pgid": record.pgid, "pid_start": record.pid_start,
+             "spawn_token": record.spawn_token}]
 
 
 def _launch_in_terminal(
@@ -1164,11 +1258,15 @@ def _launch_in_terminal(
         # The terminal may exist even though the call failed. Record FAIL only once we
         # know it is gone; otherwise the SPAWNING row stays and blocks G1 until reaped.
         try:
-            _kill_terminals_by_token(mission_id, {token}, runner)
+            _kill_terminals_by_token(mission_id, {(role, token)}, runner)
         except herdr.HerdrError:
             pass
         else:
             _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
+            try:
+                discard_launch_capture(store.events(mission_id), role, log_path, spawn_token=token)
+            except (RuntimeError, OSError, ValueError):
+                pass
         raise
 
     terminal_id = started["terminal_id"]
@@ -1195,6 +1293,15 @@ def _launch_in_terminal(
     except BaseException as exc:
         herdr.kill_and_remove_terminal(terminal_id, labels=herdr.launch_labels(mission_id, role, token), runner=runner)
         _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
+        launched = started.get("pid")
+        processes = []
+        if isinstance(launched, int) and launched > 0:
+            processes = [{"pid": launched, "pgid": launched, "pid_start": _group_leader_start(launched),
+                          "spawn_token": token}]
+        try:
+            discard_capture(log_path, processes)
+        except (RuntimeError, OSError, ValueError):
+            pass
         raise
     return pid, terminal_id
 
@@ -1298,7 +1405,7 @@ def _wait_terminal_worker(
         if timed_out or stalled:  # it may still run, so it may not be recorded as ended
             raise
         # The program has ended: that its terminal is still there must not hide the result. Collecting retries.
-    _discard_capture(record.log_path)
+    discard_capture(record.log_path, _record_processes(record))
     return WaitOutcome(
         role=record.role,
         exit_code=exit_code,
@@ -1370,7 +1477,7 @@ def wait_worker(
             break
         time.sleep(poll_interval_s)
 
-    _discard_capture(record.log_path)
+    discard_capture(record.log_path, _record_processes(record))
     return WaitOutcome(
         role=record.role,
         exit_code=proc.poll() if proc else None,
@@ -1450,16 +1557,10 @@ def reap_worker(
     if uses_herdr(events, role):
         # By label, not by recorded address: a crash between ``run`` and the RUNNING commit leaves a
         # terminal with no recorded address, and an address may belong to someone else by now.
-        _kill_terminals_by_token(mission_id, _launch_tokens(events, role), herdr_runner)
+        _kill_terminals_by_token(mission_id, _launch_identities(events, role), herdr_runner)
 
     end_processes(events, role)
-    mine = [p for p in recorded_processes(events) if p["role"] == role]
-    if pgid is not None and pgid not in {p["pgid"] for p in mine} and is_group_alive(pgid):
-        kill_process_group(pgid)
-
-    for event in events:
-        if event.role == role and event.event_type is EventType.WORKER_RUNNING and event.payload.get("log_path"):
-            _discard_capture(Path(event.payload["log_path"]))
+    discard_captures(events, role)
 
     with store.transaction() as tx:
         recorded = tx.events(mission_id)

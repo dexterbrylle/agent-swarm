@@ -161,7 +161,7 @@ def run_worker_terminal(
 
 def _labels_match(terminal: Mapping[str, Any], expected: Mapping[str, str]) -> bool:
     found = terminal.get("labels")
-    return isinstance(found, dict) and all(found.get(key) == value for key, value in expected.items())
+    return isinstance(found, dict) and all(key in found and found[key] == value for key, value in expected.items())
 
 
 def list_mission_terminals(
@@ -267,7 +267,7 @@ def _ownership(terminal_id: str, labels: Mapping[str, str] | None, runner: Runne
     if terminal is None:
         return "gone"
     found = terminal.get("labels")
-    if not isinstance(found, dict) or any(found.get(key) != value for key, value in labels.items()):
+    if not isinstance(found, dict) or any(key not in found or found[key] != value for key, value in labels.items()):
         return "other"
     return "ours"
 
