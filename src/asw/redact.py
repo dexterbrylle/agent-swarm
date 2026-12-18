@@ -292,7 +292,10 @@ _ESCAPED_KEY_CHARS = r"(?:[A-Za-z0-9_.-]|\\\\u[0-9a-fA-F]{4})"  # the same one l
 _LINE_ASSIGNMENT = re.compile(
     rf"(?<![A-Za-z0-9_.\-])(?P<key>{_KEY_CHARS}{{2,64}})[\"']?[ \t]{{0,8}}(?P<sep>[:=])(?!=)[ \t]{{0,8}}"
     rf"(?:\"(?P<dq>(?:[^\"\\\r\n]|\\.)+)\"|'(?P<sq>(?:[^'\\\r\n]|\\.)+)'|(?P<bare>{_VALUE_RUN % '1,'}))")
-_BARE_NON_STRING = re.compile(r"(?i)true|false|null|none|nil|yes|no|on|off|~|[+-]?[0-9][0-9._e+-]{0,4}")
+_BARE_NON_STRING = re.compile(
+    r"(?i)(?:true|false|null|none|nil|yes|no|on|off|~"
+    r"|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
+)
 _BARE_WORD = re.compile(r"[a-z_][a-z_.]*")
 _BARE_CALL = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*\(")
 # A quoted key and its quoted string value, as in JSON, a Python dict or a pretty-printed document: any case,
@@ -496,23 +499,30 @@ def _line_spans(text: str) -> Iterator[tuple[int, int]]:
                 yield m.span("bare")
 
 
+def _bare_non_string(sep: str, value: str) -> bool:
+    """Whether ``value`` is an unquoted non-string literal (a number, boolean or null)."""
+    return not sep.rstrip().endswith(('"', "'")) and _BARE_NON_STRING.fullmatch(value) is not None
+
+
 def _assigned_spans(text: str, lowered: str) -> Iterator[tuple[int, int]]:
     if any(hint in lowered for hint in _NAMED_HINTS):
         for name, pattern in _NAMED_ASSIGNMENTS:
             if name in lowered:
                 yield from (m.span(2) for m in pattern.finditer(text)
-                            if _literal('"' if name == "x-api-key" else m[1], m[2]))
+                            if _literal('"' if name == "x-api-key" else m[1], m[2])
+                            and not _bare_non_string(m[1], m[2]))
     escaped = "\\u" in text  # a key may spell a credential name with an escape: no hint word is needed
     if ('"' in text or "'" in text) and (escaped or _QUOTED_HINT.search(text)):
         for pattern in _QUOTED_ASSIGNMENTS:
             for m in pattern.finditer(text):
-                if is_sensitive_env_name(_decoded_key(m[1])) and _literal('"', m[2]):
+                if _key_kind(_decoded_key(m[1])) == "credential" and _literal('"', m[2]):
                     yield m.span(2)
     for word, pattern in _ENV_ASSIGNMENTS:
         if word in text:
             for m in pattern.finditer(text):
                 name = _ENV_NAME_END.search(text[max(0, m.start() - 80):m.start() + len(word)])
-                if name and is_sensitive_env_name(name[0]) and _literal(m[1], m[2]):
+                if (name and _key_kind(name[0]) == "credential" and _literal(m[1], m[2])
+                        and not _bare_non_string(m[1], m[2])):
                     yield m.span(2)
 
 
@@ -615,7 +625,7 @@ def _load_redacted(text: str, secrets: tuple[str, ...]) -> tuple[Any, bool]:
         nonlocal hit
         out: dict[str, Any] = {}
         for key, item in items:
-            named = _credential_item(key, item, secrets, numbers=True)
+            named = _credential_item(key, item, secrets)
             if named != item or type(named) is not type(item):
                 hit = True
             if out.get(key) != REDACTED_SECRET:  # a replaced value is not overwritten by a later stand-in
@@ -640,7 +650,7 @@ def _redact_document(value: Any, secrets: tuple[str, ...]) -> Any:
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
-            item = _credential_item(key, item, secrets, numbers=True)
+            item = _credential_item(key, item, secrets)
             out[_redact_secrets_with_values(key, secrets)[0]] = _redact_document(item, secrets)
         return out
     if type(value) in (int, float) and any(secret in str(value) for secret in secrets):
@@ -664,23 +674,19 @@ def _key_kind(key: str) -> str:
     return "authorization" if lowered == "authorization" else ""
 
 
-def _credential_item(key: Any, item: Any, secrets: tuple[str, ...], *, numbers: bool = False) -> Any:
+def _credential_item(key: Any, item: Any, secrets: tuple[str, ...]) -> Any:
     """``item`` as it stands under ``key``: a literal string under a credential-bearing name (any case, ``-`` for
     ``_``) becomes the placeholder, an Authorization header keeps its scheme. Stand-ins and other types stay."""
-    if not isinstance(key, str):
-        return item
-    is_text = isinstance(item, str)
-    if not is_text and not (numbers and type(item) in (int, float)):
+    if not isinstance(key, str) or not isinstance(item, str):
         return item
     name = _key_kind(key)
     if name == "identifier" or not name:
         return item
-    # A string under a credential name is one however short; a number only when it is long enough to be one.
-    literal, shortest = (item.strip(), 1) if is_text else (str(item), 6)
-    if (name == "credential" and len(literal) >= shortest and _literal('"', literal)
+    literal = item.strip()
+    if (name == "credential" and literal and _literal('"', literal)
             and not _MASK.fullmatch(literal)):
         return REDACTED_SECRET
-    if is_text and name == "authorization":
+    if name == "authorization":
         prefix = f"{_strip_sequences(key)}: "
         combined, _ = _redact_secrets_with_values(prefix + item, secrets)
         if combined.startswith(prefix):

@@ -563,3 +563,31 @@ def test_source_code_assigning_a_credential_name_is_not_refused():
     from asw.redact import contains_secret
     assert not contains_secret('token = "sk-ant-"')
     assert not command_has_secret(["python", "-c", 'token = "sk-ant-" + "x"'])
+
+
+def test_worker_running_and_result_payloads_round_trip_unchanged():
+    spawn_token = "0123456789abcdef0123456789abcdef"
+    running = {"pid": 4242, "pgid": 4242, "pid_start": "987654321", "spawn_token": spawn_token,
+               "log_path": "/tmp/mission-1/worker.log", "terminal_id": "term-17", "dispatch_mode": "herdr-core"}
+    result = {"role": "w", "status": "PASS", "summary": "done",
+              "claims": [{"claim_id": "P01", "summary": "ok", "verdict": "VERIFIED",
+                          "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0}}],
+              "artifacts": ["src/asw/redact.py"], "blocked_reason": None,
+              "tokens_used": 123456, "cost_usd": 1.25}
+    for payload in (running, result):
+        assert redact_data(payload) == (payload, False)
+        text = json.dumps(payload)
+        assert redact_output(text + "\n", ()) == text + "\n"
+        for entry, out in outputs(text):
+            assert out == text, (entry, out)
+
+
+@pytest.mark.parametrize("line", [
+    "password: 123456", "PASSWORD=1234567", "token = 1234567890", "api_key: 1.5e12",
+    "spawn_token: 0123456789abcdef0123456789abcdef",
+    "spawn_token = 0123456789abcdef0123456789abcdef",
+    "SPAWN_TOKEN=0123456789abcdef0123456789abcdef",
+])
+def test_numeric_values_and_launch_identifiers_round_trip_in_key_value_lines(line):
+    for entry, out in outputs(line):
+        assert out == line, (entry, out)
