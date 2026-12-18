@@ -64,6 +64,7 @@ from asw.spawn import (
     codex_capture_path_for,
     collect_worker_result,
     discard_captures,
+    discard_launch_capture,
     discard_mission_terminals,
     end_processes,
     host_usage,
@@ -1202,13 +1203,54 @@ def _capture_absent(path: Path) -> bool:
     return False
 
 
+def _capture_launches(events: Iterable[LedgerEvent],
+                      roles: Iterable[str] | None = None) -> list[tuple[str, Any, str]]:
+    """Unique ``(role, spawn_token, log_path)`` launches with captures in ``events``."""
+    allowed = None if roles is None else set(roles)
+    seen: set[tuple[str, Any, str]] = set()
+    launches: list[tuple[str, Any, str]] = []
+    for event in events:
+        log = event.payload.get("log_path")
+        if (event.event_type is EventType.WORKER_RUNNING and log and event.role
+                and (allowed is None or event.role in allowed)):
+            key = (event.role, event.payload.get("spawn_token"), str(log))
+            if key not in seen:
+                seen.add(key)
+                launches.append(key)
+    return launches
+
+
+def _scoped_launches_after(events_before: list[LedgerEvent], events_after: list[LedgerEvent],
+                           roles: Iterable[str],
+                           target_tokens: Mapping[str, Any]) -> list[tuple[str, Any, str]]:
+    """Launches seen before reap, plus a launch whose same ``spawn_token`` transitioned to running."""
+    launches = _capture_launches(events_before, roles)
+    seen = set(launches)
+    for role, token, log in _capture_launches(events_after, roles):
+        if token is not None and token == target_tokens.get(role) and (role, token, log) not in seen:
+            seen.add((role, token, log))
+            launches.append((role, token, log))
+    return launches
+
+
 def _capture_cleanup(events: list[LedgerEvent], roles: Iterable[str] | None = None, *,
+                     launches: Iterable[tuple[str, Any, str]] | None = None,
                      retry_hint: str = "run reap again") -> dict[str, Any]:
-    """Discard raw captures (of ``roles``, or all) and report the same shape as finish."""
+    """Discard raw captures (of ``launches``, ``roles``, or all) and report the same shape as finish."""
     selected = None if roles is None else list(dict.fromkeys(roles))
+    scoped = None if launches is None else list(dict.fromkeys(launches))
     error = None
     try:
-        if selected is None:
+        if scoped is not None:
+            discarded = True
+            for role, token, log in scoped:
+                try:
+                    if not discard_launch_capture(events, role, Path(log), spawn_token=token):
+                        discarded = False
+                except (OSError, RuntimeError, ValueError) as exc:
+                    discarded = False
+                    error = error or redact_text(str(exc))
+        elif selected is None:
             discarded = discard_captures(events)
         else:
             discarded = True
@@ -1220,19 +1262,16 @@ def _capture_cleanup(events: list[LedgerEvent], roles: Iterable[str] | None = No
         error = redact_text(str(exc))
     cleanup: dict[str, Any] = {"discarded": discarded}
     if not discarded:
-        allowed = None if selected is None else set(selected)
+        target_launches = scoped if scoped is not None else _capture_launches(events, selected)
         candidates: list[str] = []
         remaining: list[str] = []
-        for event in events:
-            log = event.payload.get("log_path")
-            if (event.event_type is EventType.WORKER_RUNNING and log
-                    and (allowed is None or event.role in allowed)):
-                capture_dir = codex_capture_path_for(Path(log)).parent
-                text = str(capture_dir)
-                if text not in candidates:
-                    candidates.append(text)
-                if (os.path.lexists(capture_dir) or not _capture_absent(capture_dir)) and text not in remaining:
-                    remaining.append(text)
+        for _role, _token, log in target_launches:
+            capture_dir = codex_capture_path_for(Path(log)).parent
+            text = str(capture_dir)
+            if text not in candidates:
+                candidates.append(text)
+            if (os.path.lexists(capture_dir) or not _capture_absent(capture_dir)) and text not in remaining:
+                remaining.append(text)
         cleanup["remaining"] = remaining or candidates
         cleanup["error"] = error or f"raw capture cleanup failed; {retry_hint}"
     return cleanup
@@ -2362,6 +2401,8 @@ def _abort_mission(args: argparse.Namespace) -> int:
     max_rounds = 8
     pruned: list[str] = []
     skipped: list[dict[str, str]] = []
+    settled_events: list[LedgerEvent] = []
+    settled_launches: list[tuple[str, Any, str]] = []
     for _ in range(max_rounds):
         events = store.events(args.mission_id)
         active = list(active_workers(_known_state(args.mission_id, events)))
@@ -2399,12 +2440,15 @@ def _abort_mission(args: argparse.Namespace) -> int:
                     and e.payload.get("managed_worktree") and Path(e.payload["work_dir"]).exists()
                     for e in latest)
             if not unsettled:
+                settled_events = latest
+                settled_launches = _capture_launches(latest)
                 _clear_current(args.squad_dir, args.mission_id)
                 break
     else:
         raise RuntimeError(f"Mission {args.mission_id} did not settle after {max_rounds} abort rounds; "
                            "workers kept appearing; run reap --abort again")
-    capture_cleanup = _capture_cleanup(store.events(args.mission_id), retry_hint="run reap --abort again")
+    capture_cleanup = _capture_cleanup(
+        settled_events, launches=settled_launches, retry_hint="run reap --abort again")
     report: dict[str, Any] = {"ok": True, "mission_id": args.mission_id, "reaped": reaped,
                               "reason": "aborted", "pruned": pruned,
                               "prune_errors": [], "prune_skipped": skipped,
@@ -2425,8 +2469,13 @@ def cmd_reap(args: argparse.Namespace) -> int:
     if args.role is None:
         raise ValueError("Give --role, or --winner to end the losers of a race")
     store = LedgerStore(args.squad_dir)
+    events_before = store.events(args.mission_id)
+    state_before = mission_state(events_before)
+    target_tokens = {args.role: state_before.workers.get(args.role, {}).get("details", {}).get("spawn_token")}
     reap_worker(store, args.mission_id, args.role, args.reason)
-    capture_cleanup = _capture_cleanup(store.events(args.mission_id), [args.role])
+    events_after = store.events(args.mission_id)
+    launches = _scoped_launches_after(events_before, events_after, [args.role], target_tokens)
+    capture_cleanup = _capture_cleanup(events_after, [args.role], launches=launches)
     _emit({"ok": True, "mission_id": args.mission_id, "role": args.role, "reason": args.reason,
            "capture_cleanup": capture_cleanup})
     return EXIT_OK
@@ -2450,12 +2499,15 @@ def _reap_race_losers(args: argparse.Namespace) -> int:
     validate_role(args.winner)
     store = LedgerStore(args.squad_dir)
     with store.transaction() as tx:
-        state = _state_in(tx, args.mission_id)
+        events_before = tx.events(args.mission_id)
+        state = _known_state(args.mission_id, events_before)
     if state.status != "ACTIVE":
         raise ValueError(f"Mission already finished: {args.mission_id}")
     if args.winner not in state.workers:
         raise ValueError(f"No such worker: {args.winner}")
     losers = [role for role in active_workers(state) if role != args.winner]
+    loser_roles = [role for role in state.workers if role != args.winner]
+    target_tokens = {role: state.workers[role].get("details", {}).get("spawn_token") for role in loser_roles}
     terminated, reaped, failed = [], [], []
     for role in losers:
         try:
@@ -2470,8 +2522,9 @@ def _reap_race_losers(args: argparse.Namespace) -> int:
             reaped.append(role)
         except (RuntimeError, OSError, ValueError, sqlite3.Error) as exc:  # one loser must not stop the others
             failed.append({"role": role, "reason": redact_text(str(exc))})
-    capture_cleanup = _capture_cleanup(
-        store.events(args.mission_id), [role for role in state.workers if role != args.winner])
+    events_after = store.events(args.mission_id)
+    launches = _scoped_launches_after(events_before, events_after, loser_roles, target_tokens)
+    capture_cleanup = _capture_cleanup(events_after, loser_roles, launches=launches)
     out = {"ok": not failed, "mission_id": args.mission_id, "winner": args.winner,
            "terminated": terminated, "reaped": reaped, "reason": "race_loser",
            "capture_cleanup": capture_cleanup}
