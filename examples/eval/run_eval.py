@@ -27,8 +27,8 @@ sys.path.insert(0, str(SOURCE))
 from asw.policy import load_config  # noqa: E402
 from asw.spawn import extract_host_result_and_usage  # noqa: E402
 
-PROVIDERS = {"anthropic": "claude", "openai": "codex", "google": "agy", "deepseek": "pi"}
-MODELS = {"deepseek": "deepseek/deepseek-v4-pro"}
+PROVIDERS = {"anthropic": "claude", "openai": "codex", "google": "agy", "pi": "pi"}
+MODELS = {"pi": "default"}
 VARIANTS = ("single", "current", "trimmed")
 COLUMNS = ("task", "provider", "variant", "score", "tokens", "usd", "wall_s")
 TEST_COMMAND = [sys.executable, "-I", "-B", str(HERE / "score.py")]
@@ -163,7 +163,9 @@ def single_command(task: Task, provider: str) -> list[str]:
                 prompt]
     if provider == "google":
         return ["agy", "--output-format", "stream-json", "--mode", "auto", "--sandbox", "-p", prompt]
-    return ["pi", "-p", "--mode", "json", "--no-session", "--model", MODELS[provider], prompt]
+    model = MODELS.get(provider)
+    extra = ["--model", model] if model and model != "default" else []
+    return ["pi", "-p", "--mode", "json", "--no-session", *extra, prompt]
 
 
 def single(task: Task, provider: str, repo: Path, row: Path,

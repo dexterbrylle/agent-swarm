@@ -34,7 +34,7 @@ dispatch_mode = "headless"
 anthropic = "claude"
 openai = "codex"
 google = "agy"
-deepseek = "pi"
+pi = "pi"
 
 [roles.worker]
 provider_family = "anthropic"

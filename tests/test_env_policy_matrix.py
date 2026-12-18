@@ -27,7 +27,7 @@ from test_spawn_and_invariants import FakeHerdr
 
 HARNESSES = sorted(SUPPORTED_HARNESSES)
 PROVIDERS = {"claude": ("anthropic", "sonnet"), "codex": ("openai", "gpt-5"), "agy": ("google", "gemini-pro"),
-             "pi": ("deepseek", "deepseek")}
+             "pi": ("pi", "default")}
 FAMILIES = {
     "anthropic": ("claude", ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")),
     "openai": ("codex", ("OPENAI_API_KEY",)),

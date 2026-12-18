@@ -280,7 +280,7 @@ def test_launcher_runs_watch_with_the_current_interpreter_only(tmp_path):
     ("claude", "anthropic", "lead-claude", ["--effort", "xhigh", "--model", "lead-claude"]),
     ("codex", "openai", "lead-codex", ["-c", "model_reasoning_effort=xhigh", "--model", "lead-codex"]),
     ("agy", "google", "lead-agy", ["--effort", "xhigh", "--model", "lead-agy", "-i"]),
-    ("pi", "deepseek", "default", ["--thinking", "xhigh"]),
+    ("pi", "pi", "default", ["--thinking", "xhigh"]),
     ("claude", "openai", "routed", ["--effort", "xhigh", "--model", "routed"]),
     ("custom", "openai", "ignored", []),
 ])
