@@ -944,13 +944,14 @@ def _managed_worktrees(events: list[LedgerEvent], defaults: Mapping[str, Any]) -
 _DISPOSABLE_CACHES = frozenset({"__pycache__", ".pytest_cache"})
 
 
-def _worktree_content(path: Path) -> tuple[bool, list[str]]:
-    """Entries in a worktree worth keeping (untracked, ignored or modified); caches are ignored."""
+def _worktree_entries(path: Path) -> tuple[bool, list[str], list[str]]:
+    """Return ``(ok, kept, disposable)`` entries from ``git status`` for a worktree."""
     done = _git(path, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=traditional",
                 check=False)
     if done.returncode != 0:
-        return False, []
+        return False, [], []
     kept: list[str] = []
+    disposable: list[str] = []
     parts = done.stdout.split("\0")
     index = 0
     while index < len(parts):
@@ -966,9 +967,50 @@ def _worktree_content(path: Path) -> tuple[bool, list[str]]:
         # A cache directory is disposable only for what git calls untracked or ignored: a tracked,
         # modified, staged, deleted or renamed file there is work.
         if code in ("??", "!!") and any(part in _DISPOSABLE_CACHES for part in Path(name).parts):
+            disposable.append(name)
             continue
         kept.append(name)
-    return True, kept
+    return True, kept, disposable
+
+
+def _worktree_content(path: Path) -> tuple[bool, list[str]]:
+    """Entries in a worktree worth keeping (untracked, ignored or modified); caches are ignored."""
+    ok, kept, _ = _worktree_entries(path)
+    return ok, kept
+
+
+def _remove_disposable_caches(path: Path) -> None:
+    """Delete untracked/ignored disposable cache entries before non-forced ``git worktree remove``."""
+    ok, kept, disposable = _worktree_entries(path)
+    if not ok or kept or not disposable:
+        return
+    root = path.resolve()
+    for name in disposable:
+        rel = Path(name.rstrip("/"))
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+            continue
+        parent = root
+        safe = True
+        for part in rel.parts[:-1]:
+            parent = parent / part
+            try:
+                if not stat.S_ISDIR(os.lstat(parent).st_mode):
+                    safe = False
+                    break
+            except OSError:
+                safe = False
+                break
+        if not safe:
+            continue
+        target = parent / rel.parts[-1]
+        try:
+            mode = os.lstat(target).st_mode
+            if stat.S_ISDIR(mode):
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        except OSError:
+            pass
 
 
 def _path_identity(path: Path) -> dict[str, int] | None:
@@ -1100,6 +1142,7 @@ def _prune_worktrees(store: LedgerStore, mission_id: str) -> _PruneResult:
                     result.skipped.append({"path": path, "reason":
                         f"contains untracked or ignored files ({kept[0]}); remove them or keep the worktree"})
                     continue
+                _remove_disposable_caches(resolved)
                 done = _git(Path(base_repo), "worktree", "remove", path, check=False)
                 if done.returncode == 0:
                     result.removed.append(path)
@@ -1939,6 +1982,7 @@ def _rollback_worker_worktree(store: LedgerStore, mission_id: str, role: str, ba
         ok, kept = _worktree_content(resolved)
         removable = ok and not kept
     if removable:
+        _remove_disposable_caches(resolved)
         removed = _git(base_repo, "worktree", "remove", str(resolved), check=False)
         removable = removed.returncode == 0
     _git(base_repo, "worktree", "prune", check=False)

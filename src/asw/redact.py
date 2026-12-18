@@ -279,11 +279,12 @@ _HEADER_START_RE = re.compile(_AUTH_HEADER_PREFIX)
 _ESCAPED_SPACE = re.compile(r"\\[ \t]")
 _JOINED_HEADER_VALUE = re.compile(r"[A-Za-z0-9._~+/=-]{12}")
 _BARE_AUTH_HEADER = re.compile(_AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)[ \t]*")
-# A quoted value outside ``curl -H`` / ``--header`` must have a matching closing quote and must not reuse a
-# quote that opened the header literal itself; shell-concatenated ``curl -H`` / ``--header`` values are parsed
-# in ``_curl_spans_in``.
+# A quoted value outside ``curl -H`` / ``--header`` must either have a matching closing quote or be truncated
+# to end of line / input (or enclosing JSON string when escaped), and must not reuse a quote that opened the
+# header literal itself; shell-concatenated ``curl -H`` / ``--header`` values are parsed in ``_curl_spans_in``.
 _AUTH_BASIC_BEARER_TAIL_RE = re.compile(
-    r"(?i:Bearer|Basic)(?P<gap>" + _HWS_ONE + r")(?P<vq>\\*[\"'])?" + _HEADER_VALUE + r"(?(vq)(?P=vq))"
+    r"(?i:Bearer|Basic)(?P<gap>" + _HWS_ONE + r")(?P<vq>\\*[\"'])?" + _HEADER_VALUE
+    + r"(?P<vq_end>(?(vq)(?P=vq)?))"
 )
 _AUTH_OTHER_TAIL_RE = re.compile(
     r"(?i:Token|ApiKey)(?P<gap>" + _HWS_ONE + r")(?P<value>[A-Za-z0-9._~+/=-]{12,})"
@@ -338,6 +339,12 @@ def _header_secret_spans(
                 elif vq == '"':
                     q_pos, in_dq, escaped = _advance_dq(text, q_pos, m.start("vq"), in_dq, escaped)
                     closed_literal = in_dq
+                if not closed_literal and not m["vq_end"]:
+                    trimmed = text[m.end():limit].lstrip(" \t")
+                    truncated = (not trimmed or trimmed[0] in "\r\n"
+                                 or (vq.startswith("\\") and trimmed.startswith(('"', "\\n", "\\r"))))
+                    if not truncated:
+                        closed_literal = True
             if not closed_literal:
                 header_ranges.append((start, m.end()))
                 # In joined arguments a short value may be the next argument, so only a 12-character run counts.
