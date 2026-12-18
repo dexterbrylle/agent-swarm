@@ -493,6 +493,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     """Record a mission (objective, plan, pinned bundle, defaults) and make it current."""
     if args.amend:
         return _start_amend(args)
+    if args.replace_checklist:
+        raise ValueError("--replace-checklist needs --amend")
     objective, done = args.objective, args.done
     if objective is None or not objective.strip():
         raise ValueError("asw start needs an OBJECTIVE")
@@ -614,6 +616,8 @@ def _start_amend(args: argparse.Namespace) -> int:
     """The old ``plan``: checklist, pairs, wave and budgets (which only tighten after a spawn)."""
     if args.objective is not None or args.done is not None:
         raise ValueError("--amend takes no OBJECTIVE or --done")
+    if args.replace_checklist and not args.check:
+        raise ValueError("--replace-checklist needs --check: the rows that replace the checklist")
     refuse_secret("A path given to asw start", args.bundle_dir, args.held_out_root, *(args.held_out or []))
     mission_id = args.mission_id or read_current(args.squad_dir)
     if mission_id is None:
@@ -632,11 +636,10 @@ def _start_amend(args: argparse.Namespace) -> int:
             payload["cross_vendor_pairs"] = pairs
         if budget:
             payload["budget"] = budget
-        if args.check:
-            payload["checklist"] = checklist_rows(args.check)
+        given_rows = checklist_rows(args.check) if args.check else None
         if args.wave is not None:
             payload["wave"] = args.wave
-        if not payload and not args.held_out:
+        if not payload and given_rows is None and not args.held_out:
             raise ValueError("Nothing to amend: give --check, --pair, --wave, a budget, or --held-out")
         bundle: OwnedDirectory | None = None
         if args.held_out:
@@ -670,6 +673,9 @@ def _start_amend(args: argparse.Namespace) -> int:
                         raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
                     if _pinned_bundle(tx.events(mission_id)):
                         raise ValueError("This mission already has a pinned held-out bundle: pins never move")
+                if given_rows is not None:  # merged under the lock, so a concurrent amend is never lost
+                    payload["checklist"] = (given_rows if args.replace_checklist
+                                            else _merge_checklist(_planned_rows(state), given_rows))
                 if args.wave is not None:
                     limit = budget.get("max_waves", state.budget.max_waves)
                     if not state.wave <= args.wave <= limit:
@@ -698,19 +704,33 @@ def _amend_is_noop(state: MissionState, payload: Mapping[str, Any]) -> bool:
         normalized = [(p["author"], p["reviewer"]) for p in payload["cross_vendor_pairs"]]
         if normalized != state.cross_vendor_pairs:
             return False
-    if "checklist" in payload:
-        existing = [
-            {
-                "id": row.get("id"),
-                "item": row.get("item"),
-                "required": row.get("required", True),
-                **({"claim_id": row["claim_id"]} if row.get("claim_id") else {}),
-            }
-            for row in state.checklist
-        ]
-        if payload["checklist"] != existing:
-            return False
+    if "checklist" in payload and payload["checklist"] != _planned_rows(state):
+        return False
     return True
+
+
+def _planned_rows(state: MissionState) -> list[dict[str, Any]]:
+    """The mission's checklist as planned rows, in the shape ``checklist_rows`` gives, without fold fields."""
+    return [
+        {
+            "id": row.get("id"),
+            "item": row.get("item"),
+            "required": row.get("required", True),
+            **({"claim_id": row["claim_id"]} if row.get("claim_id") else {}),
+        }
+        for row in state.checklist
+    ]
+
+
+def _merge_checklist(existing: list[dict[str, Any]], given: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``existing`` with each ``given`` row replacing the row of its id in place, and new ids appended.
+
+    No row is ever dropped: only ``--replace-checklist`` removes rows.
+    """
+    merged = {row["id"]: row for row in existing}
+    for row in given:
+        merged[row["id"]] = row
+    return list(merged.values())
 
 
 INLINE_PER_WORKER, INLINE_PER_WAVE = 2000, 6000
@@ -2805,6 +2825,9 @@ def _build_parser() -> argparse.ArgumentParser:
     start.add_argument("--done", help="the falsifiable done predicate (required)")
     start.add_argument("--amend", action="store_true",
                        help="update the active mission's checklist, pairs, wave or budgets")
+    start.add_argument("--replace-checklist", action="store_true",
+                       help="with --amend: replace the whole checklist with the --check rows given "
+                            "(default: add them, updating rows whose id already exists)")
     start.add_argument("--playbook", choices=PLAYBOOKS, default="investigate")
     start.add_argument("--check", action="append", default=[], metavar="ROW",
                        help="required checklist row: text, ID=CLAIM_ID or JSON (repeatable)")

@@ -65,7 +65,8 @@ asw finish
 `asw` has twelve commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `finish`, `status`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
 
 ```bash
-asw start --amend --check write-docs --max-usd 5   # replace the checklist rows, tighten budgets
+asw start --amend --check write-docs --max-usd 5   # add checklist rows (same id: update), tighten budgets
+asw start --amend --replace-checklist --check docs  # replace the whole checklist
 asw resolve write-docs --why "README updated" --evidence "commit abc123"   # a manual row needs a reason
 asw collect coder --no-block
 asw status [--events | --watch | --write-resume]

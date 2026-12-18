@@ -36,8 +36,9 @@ def g2(store):
     return cli.evaluate_gates(cli.mission_state(store.events("m1")))["G2"]["passed"]
 
 
-def amend(flags, *checks):
-    return ["start", "--amend", *flags, *(part for check in checks for part in ("--check", check))]
+def amend(flags, *checks, replace=False):
+    return ["start", "--amend", *flags, *(["--replace-checklist"] if replace else []),
+            *(part for check in checks for part in ("--check", check))]
 
 
 def resolve(flags, item, why="read it", *extra):
@@ -64,9 +65,9 @@ def test_adding_an_item_keeps_the_others_resolved(mission):
 def test_a_changed_requirement_needs_a_new_resolution(mission, between):
     store, flags, asw = mission
     assert asw(*resolve(flags, "docs"))[0] == 0
-    assert asw(*amend(flags, *between))[0] == 0
+    assert asw(*amend(flags, *between, replace=True))[0] == 0
     assert rows(store).get("docs") in (None, False)
-    assert asw(*amend(flags, "docs"))[0] == 0
+    assert asw(*amend(flags, "docs", replace=True))[0] == 0
     assert rows(store) == {"docs": False} and not g2(store)
     code, out = asw(*resolve(flags, "docs"))  # the same words as before, for a new requirement
     assert code == 0 and out["already_resolved"] is False and out["event"] is not None
@@ -78,12 +79,12 @@ def test_changing_the_claim_association(mission):
     store, flags, asw = mission
     evidence = {"command": "pytest", "mode": "REPLAY_VERIFIED", "exit_code": 0}
     claims = [{"claim_id": c, "summary": "s", "verdict": "VERIFIED"} for c in ("a", "b")]
-    assert asw(*amend(flags, "fix=a"))[0] == 0
+    assert asw(*amend(flags, "fix=a", replace=True))[0] == 0
     store.append("m1", EventType.WORKER_COMPLETE, {"result": {
         "role": "coder", "status": "PASS", "summary": "s", "claims": claims}}, "coder")
     store.append("m1", EventType.CLAIM_VERIFIED, {"claim_id": "a", "verdict": "VERIFIED", "evidence": evidence}, "coder")
     assert rows(store) == {"fix": True}
-    assert asw(*amend(flags, "fix=b"))[0] == 0
+    assert asw(*amend(flags, "fix=b"))[0] == 0  # same id: updated in place
     assert rows(store) == {"fix": False} and not g2(store)
     store.append("m1", EventType.CLAIM_VERIFIED, {"claim_id": "b", "verdict": "VERIFIED", "evidence": evidence}, "coder")
     assert rows(store) == {"fix": True}
@@ -110,7 +111,7 @@ def test_a_resolution_is_amended_within_its_generation_only(mission):
     _, third = asw(*resolve(flags, "docs", "one", "--amend", "--evidence", "commit 1"))  # back again is a change
     assert third["event"]["payload"]["amends_seq"] == second["event"]["seq"]
     # The history keeps all three; a new generation starts without any of them.
-    assert asw(*amend(flags, "other"))[0] == 0 and asw(*amend(flags, "docs"))[0] == 0
+    assert asw(*amend(flags, "other", replace=True))[0] == 0 and asw(*amend(flags, "docs", replace=True))[0] == 0
     _, fresh = asw(*resolve(flags, "docs", "one", "--evidence", "commit 1"))
     assert "amends_seq" not in fresh["event"]["payload"]
     assert sum(e.event_type is EventType.CHECKLIST_RESOLVED for e in store.events("m1")) == 4
@@ -127,7 +128,8 @@ def test_concurrent_resolve_and_amend(mission, monkeypatch):
             return cli.main(argv)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            codes = list(pool.map(go, (resolve(flags, "docs", f"why {round_}", "--amend"), amend(flags, *checks))))
+            codes = list(pool.map(go, (resolve(flags, "docs", f"why {round_}", "--amend"),
+                                       amend(flags, *checks, replace=True))))
         assert codes == [0, 0] and rows(store) == {"docs": True, f"extra-{round_}": False}
 
 
@@ -140,7 +142,7 @@ def test_success_always_means_the_row_is_resolved(mission, seed):
     for _ in range(14):
         if rng.random() < 0.5:
             picked = {v.split("=")[0] if v[0] != "{" else "docs": v for v in rng.sample(variants, rng.randint(1, 4))}
-            assert asw(*amend(flags, *picked.values()))[0] == 0
+            assert asw(*amend(flags, *picked.values(), replace=rng.random() < 0.5))[0] == 0
         else:
             item = rng.choice(list(rows(store)))
             extra = ["--amend"] if rng.random() < 0.6 else []
@@ -155,3 +157,50 @@ def test_success_always_means_the_row_is_resolved(mission, seed):
         assert g2(store) is all(current.values())
         standing = checklist_history(store.events("m1"))
         assert {item for item in current if standing.manual_resolution(item)} == {i for i, ok in current.items() if ok}
+
+
+def test_amend_adds_rows_and_keeps_the_others(mission):
+    """Issue #4: ``--amend --check`` never drops a planned row, resolved or not."""
+    store, flags, asw = mission
+    assert asw(*amend(flags, "A=first", "B=second", replace=True))[0] == 0
+    assert asw(*resolve(flags, "A"))[0] == 0
+    assert asw(*amend(flags, "C=third"))[0] == 0
+    assert rows(store) == {"A": True, "B": False, "C": False}
+    assert [row["id"] for row in cli.mission_state(store.events("m1")).checklist] == ["A", "B", "C"]
+    code, out = asw(*resolve(flags, "A"))
+    assert code == 0 and out["already_resolved"] is True
+
+
+def test_amend_updates_a_row_in_place(mission):
+    store, flags, asw = mission
+    assert asw(*amend(flags, "tests", "api"))[0] == 0
+    assert asw(*resolve(flags, "tests"))[0] == 0
+    assert asw(*amend(flags, '{"id": "docs", "item": "new text"}'))[0] == 0
+    planned = cli.mission_state(store.events("m1")).checklist
+    assert [(row["id"], row["item"]) for row in planned] == [("docs", "new text"), ("tests", "tests"), ("api", "api")]
+    assert rows(store) == {"docs": False, "tests": True, "api": False}
+
+
+def test_replace_checklist_needs_amend_and_rows(mission, tmp_path):
+    store, flags, asw = mission
+    code, out = asw("start", "o", "--mission-id", "m2", "--squad-dir", str(tmp_path / "squad"), "--done", "d",
+                    "--replace-checklist", "--check", "x")
+    assert code == 2 and "--replace-checklist needs --amend" in out["message"]
+    code, out = asw("start", "--amend", *flags, "--replace-checklist", "--max-usd", "5")
+    assert code == 2 and "--replace-checklist needs --check" in out["message"]
+    assert rows(store) == {"docs": False}
+
+
+def test_concurrent_amends_keep_every_row(mission):
+    store, flags, _ = mission
+    for round_ in range(6):
+        ready = Barrier(2)
+
+        def go(argv):
+            ready.wait(timeout=10)
+            return cli.main(argv)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = list(pool.map(go, (amend(flags, f"a-{round_}"), amend(flags, f"b-{round_}"))))
+        assert codes == [0, 0]
+    assert set(rows(store)) == {"docs", *(f"{side}-{n}" for side in "ab" for n in range(6))}
