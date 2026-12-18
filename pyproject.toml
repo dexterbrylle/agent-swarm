@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-swarm"
 version = "0.3.0"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 dependencies = []
 
 [project.scripts]
