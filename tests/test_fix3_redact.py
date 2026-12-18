@@ -390,6 +390,13 @@ NON_CREDENTIAL_COMMANDS = [
     'Authorization: Bearer "" extra',
 ]
 
+# The shell passes each of these as the argv lists above; as output text they are a short header value.
+ESCAPED_SPACE_COMMANDS = [
+    "grep Authorization:\\ Bearer app.log",
+    "rg Authorization:\\ Basic src/",
+    "curl -H Authorization:\\ Bearer https://example.com",
+]
+
 QUOTED_CURL_JSON = [
     '{\n  "cmd": "curl -Nu alice:",\n  "ok": true\n}',
     '{\n  "cmd": "curl -Nu alice:***",\n  "ok": true\n}',
@@ -444,6 +451,14 @@ def test_round4_empty_auth_value_keeps_closing_quote_and_punctuation(text):
 @pytest.mark.parametrize("command", NON_CREDENTIAL_COMMANDS, ids=repr)
 def test_round4_argument_ending_in_scheme_does_not_merge_with_next_argument(command):
     assert_untouched(command)
+
+
+@pytest.mark.parametrize("command", ESCAPED_SPACE_COMMANDS)
+def test_round4_escaped_space_header_name_does_not_merge_with_next_argument(command):
+    assert not command_has_secret(command, env={}), command
+    assert command_has_secret("Authorization: Basic " + basic_value(), env={})
+    tok = bearer_value()
+    assert command_has_secret(f"curl -H Authorization:\\ Bearer\\ {tok} https://h", env={})
 
 
 @pytest.mark.parametrize("text", QUOTED_CURL_JSON)

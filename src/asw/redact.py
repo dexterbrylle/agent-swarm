@@ -273,6 +273,7 @@ _AUTH_HEADER_PREFIX = (
     + r"(?i:(?:Proxy-)?Authorization" + _HWS_Q + r"\\*[:=]" + _HWS_Q + ")"
 )
 _JOINED_HEADER_VALUE = re.compile(r"[A-Za-z0-9._~+/=-]{12}")
+_BARE_AUTH_HEADER = re.compile(_AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)[ \t]*")
 _AUTH_BASIC_BEARER_HEADER_RE = re.compile(
     _AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)" + _HWS_ONE + r"(?:\\*[\"'])?" + _HEADER_VALUE
 )
@@ -1087,9 +1088,16 @@ def command_has_secret(command: str | list[str], *, env: Mapping[str, str] | Non
     values = sensitive_env_values(env)
     # An Authorization header is read in one argument, never across two: a joined line would merge the end of
     # one argument ("Authorization: Bearer") with the start of the next.
-    if (any(_redact_secrets_with_values(piece, values)[1] for piece in ((text, *parts) if isinstance(command, str)
-                                                                         else parts))
-            or _redact_secrets_with_values(" ".join(parts), values, False)[1]):
+    pieces = list(parts)
+    if isinstance(command, str):
+        # ``grep Authorization:\ Bearer app.log``: the shell passes a header name and scheme as one argument, so the
+        # raw line is read like joined arguments when one of them is exactly that.
+        bare = any(_BARE_AUTH_HEADER.fullmatch(part) for part in parts)
+        if not bare:
+            pieces.append(text)
+    if (any(_redact_secrets_with_values(piece, values)[1] for piece in pieces)
+            or _redact_secrets_with_values(" ".join(parts), values, False)[1]
+            or (isinstance(command, str) and _redact_secrets_with_values(text, values, False)[1])):
         return True
     curl = any(os.path.basename(part) in ("curl", "wget") for part in parts)
     for index, part in enumerate(parts):
