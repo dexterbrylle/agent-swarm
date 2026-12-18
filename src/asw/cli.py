@@ -532,6 +532,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         raise ValueError(f"Mission already exists: {mission_id}")
 
     base_sha = base_dir = None
+    base_identity = None
     if base_repo is not None:
         if root is None:
             raise ValueError("A base worktree needs [runtime].worktree_root in the config")
@@ -556,6 +557,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 _git(base_repo, "worktree", "add", "-f", "--detach", str(base_dir), base_sha)
                 if not _base_is_below(resolved_root, base.path):
                     raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
+                base_identity = _path_identity(base_dir)
 
         defaults = {
             "config": config_path,
@@ -578,6 +580,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         if pin:
             plan[BUNDLE_PIN] = pin
             plan["held_out_bundle_given"] = given_bundle
+        if base_identity is not None:
+            plan["worktree_identities"] = {str(base_dir): base_identity}
         store = _ensure_squad(squad)
         with store.transaction() as tx:
             if tx.events(mission_id):
@@ -961,6 +965,43 @@ def _worktree_content(path: Path) -> tuple[bool, list[str]]:
     return True, kept
 
 
+def _path_identity(path: Path) -> dict[str, int] | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return {"dev": int(info.st_dev), "ino": int(info.st_ino)}
+
+
+def _worktree_registrations(base_repo: Path) -> dict[Path, dict[str, Any]]:
+    """The registered worktrees, keyed by resolved path, from ``git worktree list --porcelain``."""
+    listing = _git(base_repo, "worktree", "list", "--porcelain", check=False).stdout
+    entries: dict[Path, dict[str, Any]] = {}
+    current: dict[str, Any] | None = None
+    for line in listing.splitlines():
+        if line.startswith("worktree "):
+            path = Path(line[len("worktree "):]).resolve()
+            current = entries.setdefault(path, {})
+        elif current is not None:
+            if line.startswith("HEAD "):
+                current["head"] = line[len("HEAD "):]
+            elif line.startswith("branch "):
+                current["branch"] = line[len("branch "):]
+            elif line == "detached":
+                current["detached"] = True
+            elif not line:
+                current = None
+    return entries
+
+
+def _recorded_worktree_identities(events: list[LedgerEvent]) -> dict[str, dict[str, int]]:
+    identities: dict[str, dict[str, int]] = {}
+    for event in events:
+        if event.event_type is EventType.MISSION_PLAN and isinstance(event.payload.get("worktree_identities"), dict):
+            identities.update(event.payload["worktree_identities"])
+    return identities
+
+
 class _PruneResult:
     def __init__(self) -> None:
         self.removed: list[str] = []
@@ -986,9 +1027,18 @@ def _prune_worktrees(store: LedgerStore, mission_id: str) -> _PruneResult:
     managed = [path for path in _managed_worktrees(events, defaults) if Path(path).exists()]
     if not managed:  # nothing left: a repeated finish or abort does no more work
         return result
-    listing = _git(Path(base_repo), "worktree", "list", "--porcelain", check=False).stdout
-    registered = {Path(line[len("worktree "):]).resolve() for line in listing.splitlines()
-                  if line.startswith("worktree ")}
+    registered = _worktree_registrations(Path(base_repo))
+    base_path = defaults.get("base_dir")
+    base_resolved = Path(base_path).resolve() if base_path else None
+    expected_workers: dict[Path, dict[str, Any]] = {}
+    identities = _recorded_worktree_identities(events)
+    for event in events:
+        if (event.event_type is EventType.WORKER_SPAWNING and event.payload.get("managed_worktree")
+                and event.payload.get("work_dir")):
+            worker_path = Path(event.payload["work_dir"]).resolve()
+            expected_workers[worker_path] = event.payload
+            if isinstance(event.payload.get("worktree_identity"), dict):
+                identities[str(worker_path)] = event.payload["worktree_identity"]
     for path in managed:
         resolved = Path(path).resolve()
         # Only worktrees under <worktree_root>/<mission> that git still knows: never a user's, never a plain dir.
@@ -1008,6 +1058,34 @@ def _prune_worktrees(store: LedgerStore, mission_id: str) -> _PruneResult:
                 if kept:
                     result.skipped.append({"path": path, "reason":
                         f"contains untracked or ignored files ({kept[0]}); remove them or keep the worktree"})
+                    continue
+                # Re-check identity and registration while holding the lock, immediately before removal.
+                entry = _worktree_registrations(Path(base_repo)).get(resolved)
+                if resolved == base_resolved:
+                    expected_branch = None
+                    expected_head = defaults.get("base_sha")
+                else:
+                    payload = expected_workers.get(resolved)
+                    expected_branch = (payload or {}).get("branch") or f"{mission_id}/{resolved.name}"
+                    expected_head = None
+                if entry is None:
+                    result.skipped.append({"path": path, "reason":
+                        "is no longer registered as a worktree; left in place"})
+                    continue
+                if expected_branch is None:
+                    branch_ok = bool(entry.get("detached")) and (expected_head is None
+                                                                 or entry.get("head") == expected_head)
+                else:
+                    branch_ok = entry.get("branch") == f"refs/heads/{expected_branch}"
+                if not branch_ok:
+                    result.skipped.append({"path": path, "reason":
+                        "is now a different worktree than asw created; left in place"})
+                    continue
+                recorded = identities.get(str(resolved)) or identities.get(path)
+                observed = _path_identity(resolved)
+                if recorded is None or observed is None or recorded != observed:
+                    result.skipped.append({"path": path, "reason":
+                        "worktree identity no longer matches what asw created; left in place"})
                     continue
                 done = _git(Path(base_repo), "worktree", "remove", "--force", path, check=False)
                 if done.returncode == 0:
@@ -1617,14 +1695,16 @@ def check_cross_vendor_spawn(
                              f"{', '.join(sorted(reviewer_families))}")
 
 
-def _launch_limits(store: LedgerStore, mission_id: str, wall_timeout: int | None, pace: str) -> dict[str, Any]:
+def _launch_limits(store: LedgerStore, mission_id: str, wall_timeout: int | None, pace: str,
+                   *, events: list[LedgerEvent] | None = None) -> dict[str, Any]:
     """The deadline and remaining mission budget a worker is told at launch (and the ledger records).
 
     ``wall_timeout`` may only tighten the mission's ``wall_timeout_s``. Spend is counted as
     ``check_budgets_before_spawn`` counts it.
     """
-    with store.transaction() as tx:
-        events = tx.events(mission_id)
+    if events is None:
+        with store.transaction() as tx:
+            events = tx.events(mission_id)
     state = mission_state(events)
     budget = state.budget
     wall = budget.wall_timeout_s
@@ -1710,6 +1790,23 @@ def _make_worker_worktree(base_repo: Path, path: Path, branch: str, start_ref: s
     _git(base_repo, "worktree", "add", "-b", branch, str(path), start)
 
 
+def _rollback_worker_worktree(store: LedgerStore, mission_id: str, role: str, base_repo: Path,
+                              path: Path, before_seq: int) -> None:
+    """Remove a worktree this spawn made unless its launch was recorded after ``before_seq``."""
+    try:
+        events = store.events(mission_id)
+    except (OSError, ValueError, sqlite3.Error):
+        return
+    resolved = path.resolve()
+    for event in events:
+        if (event.seq > before_seq and event.event_type is EventType.WORKER_SPAWNING
+                and event.role == role and event.payload.get("work_dir")
+                and Path(event.payload["work_dir"]).resolve() == resolved):
+            return
+    _git(base_repo, "worktree", "remove", "--force", str(path), check=False)
+    _git(base_repo, "worktree", "prune", check=False)
+
+
 def cmd_spawn(args: argparse.Namespace) -> int:
     from asw.policy import prompt_overrides
 
@@ -1765,8 +1862,6 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         effort=effort, worktree_path=work_dir,
     )
     slice_text = args.slice if args.slice is not None else Path(args.slice_file).read_text(encoding="utf-8")
-    spellings = held_out_redactions(state, events)
-    limits = _launch_limits(store, args.mission_id, args.wall_timeout, args.pace)
     worktree_lock = _worktree_lock(store, args.mission_id, args.role) if managed is not None else nullcontext()
     with _mission_lock(store, args.mission_id), worktree_lock:
         with store.transaction() as tx:  # refuse before creating a worktree; spawn_worker checks again
@@ -1779,44 +1874,58 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             role_profile=role_profile,
             reviewing=args.reviewing,
         )
+        # Every plan-dependent input comes from the locked ledger snapshot, not the pre-lock read.
+        spellings = held_out_redactions(locked_state, locked_events)
+        limits = _launch_limits(store, args.mission_id, args.wall_timeout, args.pace, events=locked_events)
         earlier = [e for e in locked_events if e.role == args.role]
+        recorded_seq = locked_events[-1].seq if locked_events else 0
         if managed is not None:
             if live_processes(earlier, args.role):
                 raise RuntimeError(f"An earlier process of {args.role} still runs in its worktree; run "
                                    f"`asw reap --role {args.role}` first")
             discard_mission_terminals(args.mission_id, earlier)
             _make_worker_worktree(Path(defaults["base_repo"]), work_dir, managed["branch"], managed["start"])
-            work_dir = work_dir.resolve()
-            policy = build_worker_policy(
-                args.role, domain, provider, model, config=config, role_profile=role_profile,
-                effort=effort, worktree_path=work_dir,
+        try:
+            if managed is not None:
+                work_dir = work_dir.resolve()
+                policy = build_worker_policy(
+                    args.role, domain, provider, model, config=config, role_profile=role_profile,
+                    effort=effort, worktree_path=work_dir,
+                )
+            prefix = build_shared_prefix(
+                doctrine,
+                redact_held_out(locked_state.objective, spellings),
+                redact_held_out(locked_state.done_predicate, spellings),
+                RESULT_CONTRACT,
+                to_canonical_json(config.get("domains", {})) if include_domains else None,
             )
-        prefix = build_shared_prefix(
-            doctrine,
-            redact_held_out(state.objective, spellings),
-            redact_held_out(state.done_predicate, spellings),
-            RESULT_CONTRACT,
-            to_canonical_json(config.get("domains", {})) if include_domains else None,
-        )
-        result_path = (_mission_dir(store, args.mission_id, "results") / f"{args.role}.json").resolve()
-        private_mkdir(result_path.parent)
-        prompt = build_worker_prompt(
-            prefix, policy,
-            f"{redact_held_out(slice_text, spellings)}\n\nPrint your result JSON as your final output. "
-            f"Do not write result files: the host records it as {result_path.name}.",
-            limits,
-        )
-        details: dict[str, Any] = {"work_dir": str(work_dir)}
-        if managed is not None:
-            details.update(managed_worktree=True, branch=managed["branch"])
-        record = spawn_worker(
-            store, args.mission_id, policy, prompt, work_dir,
-            slot_index=args.slot_index if args.slot_index is not None else locked_state.spawns_used,
-            command_override=command,
-            allow_provider_env=bool(args.allow_provider_env),
-            env_policy=env_policy,
-            dispatch_mode=dispatch, limits=limits, extra_details=details,
-        )
+            result_path = (_mission_dir(store, args.mission_id, "results") / f"{args.role}.json").resolve()
+            private_mkdir(result_path.parent)
+            prompt = build_worker_prompt(
+                prefix, policy,
+                f"{redact_held_out(slice_text, spellings)}\n\nPrint your result JSON as your final output. "
+                f"Do not write result files: the host records it as {result_path.name}.",
+                limits,
+            )
+            details: dict[str, Any] = {"work_dir": str(work_dir)}
+            if managed is not None:
+                details.update(managed_worktree=True, branch=managed["branch"])
+                identity = _path_identity(work_dir)
+                if identity is not None:
+                    details["worktree_identity"] = identity
+            record = spawn_worker(
+                store, args.mission_id, policy, prompt, work_dir,
+                slot_index=args.slot_index if args.slot_index is not None else locked_state.spawns_used,
+                command_override=command,
+                allow_provider_env=bool(args.allow_provider_env),
+                env_policy=env_policy,
+                dispatch_mode=dispatch, limits=limits, extra_details=details,
+            )
+        except BaseException:
+            if managed is not None:
+                _rollback_worker_worktree(store, args.mission_id, args.role, Path(defaults["base_repo"]),
+                                          work_dir, recorded_seq)
+            raise
     _emit({"ok": True, "spawn": record, "result_path": result_path, "work_dir": work_dir})
     return EXIT_OK
 
