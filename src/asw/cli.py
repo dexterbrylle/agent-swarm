@@ -1099,12 +1099,19 @@ def _prune_worktrees(store: LedgerStore, mission_id: str) -> _PruneResult:
                     result.skipped.append({"path": path, "reason":
                         f"contains untracked or ignored files ({kept[0]}); remove them or keep the worktree"})
                     continue
-                done = _git(Path(base_repo), "worktree", "remove", "--force", path, check=False)
+                done = _git(Path(base_repo), "worktree", "remove", path, check=False)
                 if done.returncode == 0:
                     result.removed.append(path)
                 else:
                     detail = redact_text(one_line(done.stderr or done.stdout) or "git worktree remove failed")
-                    result.errors.append({"path": path, "error": detail})
+                    ok_after, kept_after = _worktree_content(resolved)
+                    if (ok_after and kept_after) or "contains modified or untracked files" in detail:
+                        why = (f"contains untracked or ignored files ({kept_after[0]})"
+                               if ok_after and kept_after else "contains modified or untracked files")
+                        result.skipped.append({"path": path,
+                                               "reason": f"{why}; remove them or keep the worktree"})
+                    else:
+                        result.errors.append({"path": path, "error": detail})
         except RuntimeError as exc:  # a spawn is using it at this moment
             result.errors.append({"path": path, "error": redact_text(str(exc))})
     _git(Path(base_repo), "worktree", "prune", check=False)
@@ -1185,6 +1192,16 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
     return None, g3_output
 
 
+def _capture_absent(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _capture_cleanup(events: list[LedgerEvent], roles: Iterable[str] | None = None, *,
                      retry_hint: str = "run reap again") -> dict[str, Any]:
     """Discard raw captures (of ``roles``, or all) and report the same shape as finish."""
@@ -1204,15 +1221,19 @@ def _capture_cleanup(events: list[LedgerEvent], roles: Iterable[str] | None = No
     cleanup: dict[str, Any] = {"discarded": discarded}
     if not discarded:
         allowed = None if selected is None else set(selected)
+        candidates: list[str] = []
         remaining: list[str] = []
         for event in events:
             log = event.payload.get("log_path")
             if (event.event_type is EventType.WORKER_RUNNING and log
                     and (allowed is None or event.role in allowed)):
                 capture_dir = codex_capture_path_for(Path(log)).parent
-                if os.path.lexists(capture_dir) and str(capture_dir) not in remaining:
-                    remaining.append(str(capture_dir))
-        cleanup["remaining"] = remaining
+                text = str(capture_dir)
+                if text not in candidates:
+                    candidates.append(text)
+                if (os.path.lexists(capture_dir) or not _capture_absent(capture_dir)) and text not in remaining:
+                    remaining.append(text)
+        cleanup["remaining"] = remaining or candidates
         cleanup["error"] = error or f"raw capture cleanup failed; {retry_hint}"
     return cleanup
 
@@ -1879,7 +1900,7 @@ def _rollback_worker_worktree(store: LedgerStore, mission_id: str, role: str, ba
         ok, kept = _worktree_content(resolved)
         removable = ok and not kept
     if removable:
-        removed = _git(base_repo, "worktree", "remove", "--force", str(resolved), check=False)
+        removed = _git(base_repo, "worktree", "remove", str(resolved), check=False)
         removable = removed.returncode == 0
     _git(base_repo, "worktree", "prune", check=False)
     return None if removable or not os.path.lexists(path) else str(path)
@@ -2092,8 +2113,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             capture_cleanup = None
         else:
             capture_dir = codex_capture_path_for(Path(start_log)).parent
-            remaining = [str(capture_dir)] if os.path.lexists(capture_dir) else []
-            capture_cleanup = {"discarded": False, "log_path": start_log, "remaining": remaining,
+            capture_cleanup = {"discarded": False, "log_path": start_log, "remaining": [str(capture_dir)],
                                "error": error or "raw capture cleanup failed; run collect again"}
         return done
 
