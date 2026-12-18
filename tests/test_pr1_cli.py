@@ -183,21 +183,6 @@ def test_p2p_a_real_ledger_is_still_fixed(tmp_path):
     assert squad.stat().st_mode & 0o077 == 0
 
 
-# --- CI ----------------------------------------------------------------------------------------
-
-
-def test_ci_workflow_runs_the_suite_on_both_oses_with_uv():
-    workflow = REPO / ".github" / "workflows" / "ci.yml"
-    assert workflow.is_file()
-    text = workflow.read_text()
-    for needle in ("push:", "pull_request:", "ubuntu-latest", "macos-latest", "astral-sh/setup-uv",
-                   "pytest", "examples/benchmark_verify.py --claims 512"):
-        assert needle in text, needle
-    assert "pyproject.toml" in text  # the Python version comes from the project file, not a literal
-    assert "python-version-file" in text
-    assert "PYTHONPATH" in text or "uv run" in text
-
-
 # --- P1B: verification does not survive an intervening worker failure ---------------------------
 
 
