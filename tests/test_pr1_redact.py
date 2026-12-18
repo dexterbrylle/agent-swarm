@@ -58,6 +58,56 @@ def test_json_document_value_is_redacted_everywhere(key):
 
 
 @pytest.mark.parametrize("key", KEYS)
+def test_structured_data_value_is_redacted_at_any_depth(key):
+    secret = synthetic()
+    for value in (
+        {key: secret, "n": 1},
+        {"outer": [{key: secret}]},
+        {"a": {"b": ({key: secret},)}},
+        [[{key: secret, "keep": "visible-value"}]],
+    ):
+        out, changed = redact_data(value)
+        assert changed and secret not in json.dumps(out)
+        assert REDACTED_SECRET in json.dumps(out)
+    out, _ = redact_data({"outer": [{key: secret, "user": "alice"}]})
+    assert out == {"outer": [{key: REDACTED_SECRET, "user": "alice"}]}
+    assert redact_data({"outer": [{key: secret}]})[0] != {"outer": [{key: secret}]}  # input not mutated
+
+
+@pytest.mark.parametrize("key", ["password", "api_key"])
+@pytest.mark.parametrize("value", [*STAND_INS, True, 3, None, 1.5])
+def test_structured_data_stand_ins_and_non_strings_are_kept(key, value):
+    data = {"outer": [{key: value}], key: value}
+    out, changed = redact_data(data)
+    assert out == data and not changed
+
+
+def test_structured_data_redacts_dataclass_fields_and_nested_json_text():
+    from dataclasses import dataclass
+
+    @dataclass
+    class Result:
+        password: str
+        stdout: str
+        note: str = "plain"
+
+    secret = synthetic()
+    original = Result(secret, document("api_key", secret))
+    out, changed = redact_data({"results": [original]})
+    result = out["results"][0]
+    assert changed and secret not in repr(out)
+    assert result.password == REDACTED_SECRET and result.note == "plain"
+    assert json.loads(result.stdout)["api_key"] == REDACTED_SECRET
+    assert original.password == secret
+
+
+def test_structured_data_redacts_mixed_case_and_dashed_keys():
+    secret = synthetic()
+    out, changed = redact_data({"Api-Key": secret, "nested": [{"DB-PASSWORD": secret}]})
+    assert changed and secret not in json.dumps(out)
+
+
+@pytest.mark.parametrize("key", KEYS)
 def test_one_json_line_among_plain_text_is_redacted(key):
     secret = synthetic()
     text = f"starting\n{document(key, secret)}\ndone"

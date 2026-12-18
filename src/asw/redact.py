@@ -558,21 +558,31 @@ def _redact_document(value: Any, secrets: tuple[str, ...]) -> Any:
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
-            key_name = _strip_sequences(key) if isinstance(key, str) else key
-            literal = str(item) if type(item) in (str, int, float) else ""
-            if (len(literal) >= 6 and (is_sensitive_env_name(key_name)
-                    or key_name.lower() in ("x-api-key", "_authtoken")) and _literal('"', literal)):
-                item = REDACTED_SECRET
-            elif isinstance(item, str) and key_name.lower() == "authorization":
-                prefix = f"{key_name}: "
-                combined, _ = _redact_secrets_with_values(prefix + item, secrets)
-                if combined.startswith(prefix):
-                    item = combined[len(prefix):]
+            item = _credential_item(key, item, secrets, numbers=True)
             out[_redact_secrets_with_values(key, secrets)[0]] = _redact_document(item, secrets)
         return out
     if type(value) in (int, float) and any(secret in str(value) for secret in secrets):
         return REDACTED_SECRET
     return value
+
+
+def _credential_item(key: Any, item: Any, secrets: tuple[str, ...], *, numbers: bool = False) -> Any:
+    """``item`` as it stands under ``key``: a literal string under a credential-bearing name (any case, ``-`` for
+    ``_``) becomes the placeholder, an Authorization header keeps its scheme. Stand-ins and other types stay."""
+    if not isinstance(key, str):
+        return item
+    key_name = _strip_sequences(key)
+    kinds = (str, int, float) if numbers else (str,)
+    literal = str(item) if type(item) in kinds else ""
+    if (len(literal) >= 6 and (is_sensitive_env_name(key_name)
+            or key_name.lower() in ("x-api-key", "_authtoken")) and _literal('"', literal)):
+        return REDACTED_SECRET
+    if isinstance(item, str) and key_name.lower() == "authorization":
+        prefix = f"{key_name}: "
+        combined, _ = _redact_secrets_with_values(prefix + item, secrets)
+        if combined.startswith(prefix):
+            return combined[len(prefix):]
+    return item
 
 
 def _alternate_json_escapes(text: str, secrets: tuple[str, ...]) -> bool:
@@ -772,16 +782,19 @@ def _redact_data_with_values(value: Any, secrets: tuple[str, ...]) -> tuple[Any,
         changed = False
         for k, v in value.items():
             key, k_changed = _redact_data_with_values(k, secrets) if isinstance(k, str) else (k, False)
-            redacted, v_changed = _redact_data_with_values(v, secrets)
+            named = _credential_item(k, v, secrets)
+            redacted, v_changed = _redact_data_with_values(named, secrets)
             out[key] = redacted
-            changed = changed or k_changed or v_changed
+            changed = changed or k_changed or v_changed or named != v
         return out, changed
     if is_dataclass(value) and not isinstance(value, type):
         updates: dict[str, Any] = {}
         changed = False
         for item_field in value.__dataclass_fields__:
             field_val = getattr(value, item_field)
-            redacted, field_changed = _redact_data_with_values(field_val, secrets)
+            named = _credential_item(item_field, field_val, secrets)
+            redacted, field_changed = _redact_data_with_values(named, secrets)
+            field_changed = field_changed or named != field_val
             if field_changed:
                 updates[item_field] = redacted
                 changed = True
