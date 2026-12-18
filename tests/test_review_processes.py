@@ -180,13 +180,14 @@ def test_foreign_members_carrying_another_token_are_not_touched(mission):
     assert alive(kid)
 
 
-def test_old_rows_without_start_or_token_still_reap(mission):
+def test_old_rows_without_start_or_token_are_never_reaped(mission):
     store = mission
     proc, _ = live_group("unused")
     store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "old"}, "coder")
     store.append("m1", EventType.WORKER_RUNNING, {"pid": proc.pid, "pgid": proc.pid}, "coder")
-    spawn.reap_worker(store, "m1", "coder", "cleanup")
-    assert gone(proc.pid)
+    with pytest.raises(RuntimeError, match="identity|by hand"):
+        spawn.reap_worker(store, "m1", "coder", "cleanup")
+    assert alive(proc.pid)
 
 
 # --- fix-terminal-identity --------------------------------------------------
