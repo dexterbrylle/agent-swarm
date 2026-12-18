@@ -96,12 +96,18 @@ class OwnedDirectory:
         # directory swapped in meanwhile gets a new inode number even on file systems that reuse
         # numbers at once (ext4 does), and the identity check after the rename sees the swap.
         try:
-            pin = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError:
-            return False
+            pin: int | None = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            if exc.errno not in (errno.EMFILE, errno.ENFILE):
+                return False
+            pin = None  # out of descriptors: check by path, without the pin
         try:
-            info = os.fstat(pin)
-            if (info.st_dev, info.st_ino) != self.identity:
+            if pin is None:
+                found = _identity(self.path)
+            else:
+                info = os.fstat(pin)
+                found = (info.st_dev, info.st_ino)
+            if found != self.identity:
                 return False
             aside = self.path.with_name(f".{self.path.name}.staging-{uuid.uuid4().hex}")
             try:
@@ -113,7 +119,8 @@ class OwnedDirectory:
                     os.rename(aside, self.path)
                 return False
         finally:
-            os.close(pin)
+            if pin is not None:
+                os.close(pin)
         _restore_empty(self.path, self.previous_mode)
         _delete_tree(aside, self.identity)
         return True
