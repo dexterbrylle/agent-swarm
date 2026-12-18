@@ -603,6 +603,8 @@ def test_i11_status_is_the_canonical_fold_and_repeatable(mission, tmp_path, caps
     shown = json.loads(raw[0], parse_constant=lambda name: pytest.fail(f"non-standard JSON constant {name}"))
     coverage = shown.pop("evidence_coverage")  # derived from the same events; the fold itself is unchanged
     assert coverage["claims_total"] == 0
+    assert shown.pop("uncollected") == []  # derived from process liveness; the fold itself is unchanged
+    assert all(worker.pop("needs_collect") is False for worker in shown["workers"].values())
     assert to_canonical_json(shown) == to_canonical_json(state_of(store))
 
 

@@ -51,6 +51,7 @@ from asw.schema import (
     EvidenceRecord,
     LedgerEvent,
     MissionState,
+    WorkerRunState,
     to_canonical_json,
     to_dict,
 )
@@ -79,6 +80,7 @@ from asw.spawn import (
     uses_herdr,
     validate_budget,
     wait_worker,
+    worker_exited,
 )
 from asw.store import (
     DB_NAME,
@@ -757,8 +759,25 @@ def cmd_status(args: argparse.Namespace) -> int:
         data = _capped_status(state, spill_dir)
     else:
         data, _ = redact_data(to_dict(state))
-    _emit({**data, "evidence_coverage": coverage})
+    _emit({**data, **_uncollected_view(state, data), "evidence_coverage": coverage})
     return EXIT_OK
+
+
+def _uncollected_view(state: MissionState, data: dict[str, Any]) -> dict[str, Any]:
+    """Flag each worker whose process ended but whose result nobody collected. Read-only: stored state is kept."""
+    live = {WorkerRunState.SPAWNING.value, WorkerRunState.RUNNING.value}
+    uncollected = []
+    for role, worker in sorted(state.workers.items()):
+        gone = worker["state"] in live and worker_exited(worker.get("details", {}))
+        if role in data.get("workers", {}):
+            data["workers"][role]["needs_collect"] = gone
+        if gone:
+            uncollected.append(role)
+    view: dict[str, Any] = {"uncollected": uncollected}
+    if uncollected:
+        view["next_step"] = ("Worker process exited; run `asw collect ROLE` for: "
+                             + ", ".join(one_line(r) for r in uncollected))
+    return view
 
 
 def cmd_audit(args: argparse.Namespace) -> int:

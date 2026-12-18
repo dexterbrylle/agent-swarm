@@ -350,6 +350,22 @@ def group_ownership(pid: int, pgid: int, pid_start: str | None, token: str | Non
     return _members_ownership(pgid, token, leader_pid=None, leader_alive=False)
 
 
+def worker_exited(details: dict[str, Any]) -> bool:
+    """True when a headless worker's recorded leader is gone, a zombie, or a recycled pid.
+
+    Read-only: it signals nothing and writes nothing. A row with no pid (still spawning, or a
+    herdr terminal worker) cannot be judged here, so it counts as not exited.
+    """
+    pid = details.get("pid")
+    if details.get("dispatch_mode") == "herdr-core" or not isinstance(pid, int) or pid <= 0:
+        return False
+    info = _process_info(pid)
+    if info is not None:
+        pid_start = details.get("pid_start") or None
+        return info[0].startswith("Z") or (pid_start is not None and info[1] != pid_start)
+    return not is_pid_alive(pid)
+
+
 def owns_group(pid: int, pgid: int, pid_start: str | None, token: str | None = None) -> bool:
     """True only while the group is provably ours; unknown identity raises rather than signalling."""
     state = group_ownership(pid, pgid, pid_start, token)
