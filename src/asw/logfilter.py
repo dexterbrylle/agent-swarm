@@ -34,6 +34,7 @@ from asw.redact import (
     PEM_BEGIN_RE,
     REDACTED_SECRET,
     key_end,
+    credential_value_state,
     key_prefix,
     redact_edges,
     redact_output,
@@ -115,6 +116,7 @@ class StreamSanitizer:
         self._key: str | None = None  # the line prefix of a private key whose end has not been seen
         self._dropping = False  # the remaining text on this line is unsafe to release
         self._drop_newline = False
+        self._value_next: str | None = None  # "key"/"colon": the last line ended inside a credential's key: value
         self._tail = b""  # an incomplete UTF-8 sequence
 
     def feed(self, data: bytes) -> bytes:
@@ -169,6 +171,7 @@ class StreamSanitizer:
         if self._key is not None:
             text = self._skip_key(text)
         self._remember_key(text)
+        text, self._value_next = credential_value_state(text, self._value_next)
         return separator + self._redact(text)
 
     def _remember_key(self, text: str) -> None:
