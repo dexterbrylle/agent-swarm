@@ -591,3 +591,96 @@ def test_worker_running_and_result_payloads_round_trip_unchanged():
 def test_numeric_values_and_launch_identifiers_round_trip_in_key_value_lines(line):
     for entry, out in outputs(line):
         assert out == line, (entry, out)
+
+
+# --- curl/wget credentials in output text ------------------------------------------------------
+
+CURL_AND_WGET_SPELLINGS = [
+    "curl -u alice:{pw} https://h",
+    "curl --user alice:{pw} https://h",
+    "curl --user=alice:{pw} https://h",
+    "curl -ualice:{pw} https://h",
+    "curl --proxy-user alice:{pw} https://h",
+    "curl --proxy-user=alice:{pw} https://h",
+    "curl -U alice:{pw} https://h",
+    "curl -Ualice:{pw} https://h",
+    "curl -sS -u alice:{pw} https://h",
+    "wget --user alice:{pw} https://h",
+    "wget --user=alice:{pw} https://h",
+]
+
+
+@pytest.mark.parametrize("spelling", CURL_AND_WGET_SPELLINGS)
+def test_curl_credentials_in_output_are_redacted_in_every_spelling(spelling):
+    secret, line = synthetic(), spelling.format(pw=synthetic())
+    assert command_has_secret(line)
+    for text in (line, f"worker ran: {line}", json.dumps({"command": line}), f"start\n{line}\nend"):
+        for entry, out in outputs(text):
+            assert secret not in out, (entry, out)
+            assert "alice:" in out, (entry, out)
+            assert REDACTED_SECRET in out, (entry, out)
+            assert "https://h" in out, (entry, out)
+
+
+@pytest.mark.parametrize("spelling", CURL_AND_WGET_SPELLINGS)
+@pytest.mark.parametrize("password", ["$PW", "${PW}", "dummy-key", "changeme", "***"])
+def test_curl_stand_in_passwords_in_output_stay(spelling, password):
+    line = spelling.format(pw=password)
+    assert not command_has_secret(line)
+    for entry, out in outputs(line):
+        assert out == line, (entry, out)
+
+
+@pytest.mark.parametrize("line", [
+    "curl -u alice https://h",
+    "curl --user alice https://h",
+    "curl --user=alice https://h",
+    "curl -ualice https://h",
+    "curl --proxy-user alice https://h",
+    "curl --proxy-user=alice https://h",
+    "curl -U alice https://h",
+    "curl -Ualice https://h",
+    "wget --user=alice https://h",
+])
+def test_curl_missing_password_in_output_stays(line):
+    assert not command_has_secret(line)
+    for entry, out in outputs(line):
+        assert out == line, (entry, out)
+
+
+# --- spawn_token exemption needs asw's token format -------------------------------------------
+
+SPAWN_TOKEN_HEX = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.mark.parametrize("key", ["spawn_token", "SPAWN_TOKEN", "Spawn-Token"])
+def test_spawn_token_valid_hex_is_kept_everywhere(key):
+    data = {"pid": 4242, key: SPAWN_TOKEN_HEX}
+    assert redact_data(data) == (data, False)
+    for text in (json.dumps(data), f"{key}: {SPAWN_TOKEN_HEX}", f"{key}={SPAWN_TOKEN_HEX}"):
+        for entry, out in outputs(text):
+            assert out == text, (entry, out)
+
+
+@pytest.mark.parametrize("value", [
+    "s3" + "cr3t-" + "Xq9zLm4Vw",
+    "0123456789ABCDEF0123456789ABCDEF",
+    "0123456789abcdef0123456789abcde",
+    "0123456789abcdef0123456789abcdef0",
+    "g123456789abcdef0123456789abcdef",
+    "0123456789abcdef-0123456789abcdef",
+    "a1b2c3d4",
+])
+@pytest.mark.parametrize("key", ["spawn_token", "SPAWN_TOKEN", "Spawn-Token"])
+def test_spawn_token_other_value_is_redacted_everywhere(key, value):
+    assert redact_data({key: value}) == ({key: REDACTED_SECRET}, True)
+    text = json.dumps({key: value})
+    for entry, out in outputs(text):
+        assert value not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)
+        if not entry.startswith("stream"):
+            assert json.loads(out)[key] == REDACTED_SECRET
+    line = f"{key}: {value}"
+    for entry, out in outputs(line):
+        assert value not in out, (entry, out)
+        assert REDACTED_SECRET in out, (entry, out)

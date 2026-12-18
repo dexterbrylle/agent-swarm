@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import sys
 from base64 import b64decode
 from bisect import bisect_right
 from dataclasses import is_dataclass, replace
@@ -484,17 +485,19 @@ def _line_spans(text: str) -> Iterator[tuple[int, int]]:
     """The value of every ``key: value`` or ``key = value`` whose key, any case and with ``-`` for ``_``, names a
     credential. A reference, a stand-in, a mask, a number, a boolean and a call or a bare word stay."""
     for m in _LINE_ASSIGNMENT.finditer(text):
-        if _key_kind(_decoded_key(m["key"])) != "credential":
+        key = _decoded_key(m["key"])
+        if _key_kind(key) != "credential":
             continue
         for group in ("dq", "sq"):
             if (value := m[group]) is not None:
-                if value.strip() and _literal('"', value.strip()) and not _MASK.fullmatch(value.strip()):
+                if (value.strip() and _literal('"', value.strip()) and not _MASK.fullmatch(value.strip())
+                        and not _is_identifier_value(key, value)):
                     yield m.span(group)
                 break
         else:
             value = m["bare"]
             if (_literal(m["sep"], value) and not _BARE_NON_STRING.fullmatch(value) and not _MASK.fullmatch(value)
-                    and not _BARE_CALL.match(value)
+                    and not _BARE_CALL.match(value) and not _is_identifier_value(key, value)
                     and not (m["sep"] == "=" and _BARE_WORD.fullmatch(value))):
                 yield m.span("bare")
 
@@ -515,14 +518,16 @@ def _assigned_spans(text: str, lowered: str) -> Iterator[tuple[int, int]]:
     if ('"' in text or "'" in text) and (escaped or _QUOTED_HINT.search(text)):
         for pattern in _QUOTED_ASSIGNMENTS:
             for m in pattern.finditer(text):
-                if _key_kind(_decoded_key(m[1])) == "credential" and _literal('"', m[2]):
+                key = _decoded_key(m[1])
+                if (_key_kind(key) == "credential" and _literal('"', m[2])
+                        and not _is_identifier_value(key, m[2])):
                     yield m.span(2)
     for word, pattern in _ENV_ASSIGNMENTS:
         if word in text:
             for m in pattern.finditer(text):
                 name = _ENV_NAME_END.search(text[max(0, m.start() - 80):m.start() + len(word)])
                 if (name and _key_kind(name[0]) == "credential" and _literal(m[1], m[2])
-                        and not _bare_non_string(m[1], m[2])):
+                        and not _bare_non_string(m[1], m[2]) and not _is_identifier_value(name[0], m[2])):
                     yield m.span(2)
 
 
@@ -562,6 +567,8 @@ def _raw_secret_spans(text: str, secrets: tuple[str, ...]) -> list[tuple[int, in
     if "bearer" in lowered or "basic" in lowered or "authorization" in lowered:
         spans += [m.span(2) for m in _AUTH_RE.finditer(text)
                   if (m[1] or "").lower() != "basic" or _is_credentials(m[2])]
+    if "curl" in lowered or "wget" in lowered:
+        spans += _curl_credential_spans(text)
     spans += _assigned_spans(text, lowered)
     return spans
 
@@ -658,33 +665,42 @@ def _redact_document(value: Any, secrets: tuple[str, ...]) -> Any:
     return value
 
 
-# Names that end like a credential but hold an identifier the ledger must read back (a launch's random id).
-_IDENTIFIER_KEYS = frozenset({"spawn_token"})
+# A launch's spawn token is an identifier the ledger reads back only in the exact 32-lowercase-hex form asw makes.
+_SPAWN_TOKEN_KEY = "spawn_token"
+_SPAWN_TOKEN_VALUE = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def _is_spawn_token_key(key: str) -> bool:
+    return _strip_sequences(key).lower().replace("-", "_") == _SPAWN_TOKEN_KEY
+
+
+def _is_identifier_value(key: str, value: Any) -> bool:
+    return (isinstance(value, str) and "spawn" in key.lower() and _is_spawn_token_key(key)
+            and _SPAWN_TOKEN_VALUE.fullmatch(value) is not None)
 
 
 @lru_cache(maxsize=4096)
 def _key_kind(key: str) -> str:
-    """What a key name says about its value: ``credential``, ``authorization``, ``identifier`` or "" for neither."""
+    """What a key name says about its value: ``credential``, ``authorization`` or "" for neither."""
     name = _strip_sequences(key)
     lowered = name.lower()
-    if lowered.replace("-", "_") in _IDENTIFIER_KEYS:
-        return "identifier"
     if is_sensitive_env_name(name) or lowered in ("x-api-key", "_authtoken"):
         return "credential"
     return "authorization" if lowered == "authorization" else ""
 
 
-def _credential_item(key: Any, item: Any, secrets: tuple[str, ...]) -> Any:
+def _credential_item(key: Any, item: Any, secrets: tuple[str, ...], *, keep_identifier: bool = False) -> Any:
     """``item`` as it stands under ``key``: a literal string under a credential-bearing name (any case, ``-`` for
     ``_``) becomes the placeholder, an Authorization header keeps its scheme. Stand-ins and other types stay."""
     if not isinstance(key, str) or not isinstance(item, str):
         return item
     name = _key_kind(key)
-    if name == "identifier" or not name:
+    if not name:
         return item
     literal = item.strip()
-    if (name == "credential" and literal and _literal('"', literal)
-            and not _MASK.fullmatch(literal)):
+    keep = (keep_identifier and "spawn" in key.lower() and _is_spawn_token_key(key)) if name == "credential" else False
+    if (name == "credential" and not keep and not _is_identifier_value(key, item) and literal
+            and _literal('"', literal) and not _MASK.fullmatch(literal)):
         return REDACTED_SECRET
     if name == "authorization":
         prefix = f"{_strip_sequences(key)}: "
@@ -791,21 +807,27 @@ def credential_value_state(text: str, state: str | None) -> tuple[str, str | Non
     """Follow a document whose lines arrive one at a time. ``state`` is where the lines before ``text`` stopped:
     ``"key"`` after a credential-named key, ``"colon"`` after its colon, else None. Returns ``text`` with the
     string value redacted if it starts here, and where ``text`` stops."""
+    token_state = state is not None and state.startswith(_SPAWN_TOKEN_KEY + ":")
     if state:
-        match = _PENDING_VALUE.match(text) if state == "colon" else _PENDING_COLON_VALUE.match(text)
+        phase = state.split(":", 1)[1] if token_state else state
+        match = _PENDING_VALUE.match(text) if phase == "colon" else _PENDING_COLON_VALUE.match(text)
         if match is not None:
-            if _credential_item("password", match[2], ()) == REDACTED_SECRET:
+            key = _SPAWN_TOKEN_KEY if token_state else "password"
+            if _credential_item(key, match[2], ()) == REDACTED_SECRET:
                 text = text[:match.start(2)] + REDACTED_SECRET + text[match.end(2):]
             state = None
-        elif state == "key" and re.fullmatch(r"\s*:\s*", text):
-            return text, "colon"
+        elif phase == "key" and re.fullmatch(r"\s*:\s*", text):
+            return text, (f"{_SPAWN_TOKEN_KEY}:colon" if token_state else "colon")
         elif not text or text.isspace():
             return text, state
         else:
             state = None
     match = _DANGLING_KEY.search(text[-160:])
-    if match is not None and _credential_item(_decoded_key(match[2]), "a1b2c3d4", ()) == REDACTED_SECRET:
-        return text, "colon" if match[3] else "key"
+    if match is not None:
+        key = _decoded_key(match[2])
+        if _key_kind(key) == "credential":
+            phase = "colon" if match[3] else "key"
+            return text, (f"{_SPAWN_TOKEN_KEY}:{phase}" if _is_spawn_token_key(key) else phase)
     return text, None
 
 
@@ -862,18 +884,116 @@ _COMMAND_ASSIGNMENT = re.compile(r"-*([A-Za-z_][A-Za-z0-9_-]*)(=|:\s*)(.+)", re.
 
 _CURL_USER_OPTIONS = ("--user", "--proxy-user")
 _CURL_SHORT_USER = re.compile(r"-[sSLkvfiIgGOq#]*[uU]")
+_CURL_COMMAND_NAMES = frozenset({"curl", "wget"})
+
+
+def _curl_password_location(part: str, following: str) -> tuple[int, int, int] | None:
+    """``(which, start, end)`` of the password in ``part`` (0) or ``following`` (1), or None if absent."""
+    for option in _CURL_USER_OPTIONS:
+        if part == option:
+            value, which = following, 1
+            break
+        if part.startswith(option + "="):
+            value, which = part[len(option) + 1:], 0
+            break
+    else:
+        if part.startswith("--") or not (short := _CURL_SHORT_USER.match(part)):
+            return None
+        rest = part[short.end():]
+        if rest:
+            value, which = rest, 0
+        else:
+            value, which = following, 1
+    colon = value.find(":")
+    if colon < 0:
+        return None
+    offset = len(part) - len(value) if which == 0 else 0
+    return which, offset + colon + 1, offset + len(value)
+
+
+def _curl_password_is_secret(password: str) -> bool:
+    return bool(password) and not _NOT_A_VALUE.match(password) and not _MASK.fullmatch(password)
 
 
 def _curl_password(part: str, following: str) -> str:
     """The password of a curl or wget ``user:password`` option, in any of its spellings; "" if ``part`` is none."""
-    for option in _CURL_USER_OPTIONS:
-        if part == option:
-            return following.partition(":")[2]
-        if part.startswith(option + "="):
-            return part[len(option) + 1:].partition(":")[2]
-    if not part.startswith("--") and (short := _CURL_SHORT_USER.match(part)):
-        return (part[short.end():] or following).partition(":")[2]
-    return ""
+    located = _curl_password_location(part, following)
+    if located is None:
+        return ""
+    which, start, end = located
+    return (part if which == 0 else following)[start:end]
+
+
+def _shell_tokens(text: str) -> list[tuple[str, list[int]]]:
+    """Whitespace tokens with quotes removed and the source index of each remaining character kept."""
+    tokens: list[tuple[str, list[int]]] = []
+    index, size = 0, len(text)
+    while index < size:
+        while index < size and text[index].isspace():
+            index += 1
+        if index >= size:
+            break
+        chars: list[str] = []
+        positions: list[int] = []
+        while index < size and not text[index].isspace():
+            char = text[index]
+            if char in "'\"":
+                quote = char
+                index += 1
+                while index < size and text[index] != quote:
+                    if quote == '"' and text[index] == "\\" and index + 1 < size and text[index + 1] in '"\\':
+                        index += 1
+                    chars.append(text[index])
+                    positions.append(index)
+                    index += 1
+                index += 1 if index < size else 0
+            elif char == "\\" and index + 1 < size:
+                chars.append(text[index + 1])
+                positions.append(index + 1)
+                index += 2
+            else:
+                chars.append(char)
+                positions.append(index)
+                index += 1
+        tokens.append(("".join(chars), positions))
+    return tokens
+
+
+def _curl_spans_in(text: str, absolute: list[int] | None, depth: int) -> list[tuple[int, int]]:
+    tokens = _shell_tokens(text)
+    spans: list[tuple[int, int]] = []
+    active = False
+    for index, (part, positions) in enumerate(tokens):
+        at = (lambda position: position) if absolute is None else (lambda position: absolute[position])
+        if os.path.basename(part) in _CURL_COMMAND_NAMES:
+            active = True
+            continue
+        if part in (";", "&", "|", "&&", "||"):
+            active = False
+            continue
+        if active and positions:
+            following, following_positions = tokens[index + 1] if index + 1 < len(tokens) else ("", [])
+            located = _curl_password_location(part, following)
+            if located is not None:
+                which, start, end = located
+                password = (part if which == 0 else following)[start:end]
+                target = positions if which == 0 else following_positions
+                if target and _curl_password_is_secret(password):
+                    spans.append((at(target[start]), at(target[end - 1]) + 1))
+        if depth and positions and any(char.isspace() for char in part) and ("curl" in part or "wget" in part):
+            nested = [at(position) for position in positions] if absolute is not None else positions
+            spans += _curl_spans_in(part, nested, depth - 1)
+    return spans
+
+
+def _curl_credential_spans(text: str) -> list[tuple[int, int]]:
+    """Password spans of curl/wget ``-u``/``--user``/``--proxy-user`` options in output text."""
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        spans += [(start + offset, end + offset) for start, end in _curl_spans_in(line, None, 2)]
+        offset += len(line)
+    return spans
 
 
 def command_has_secret(command: str | list[str], *, env: Mapping[str, str] | None = None, _depth: int = 2) -> bool:
@@ -902,7 +1022,7 @@ def command_has_secret(command: str | list[str], *, env: Mapping[str, str] | Non
         if (part.startswith("--") and is_sensitive_env_name(part[2:].replace("-", "_")) and following
                 and not following.startswith("-") and not _NOT_A_VALUE.match(following)):
             return True
-        if curl and (password := _curl_password(part, following)) and not _NOT_A_VALUE.match(password):
+        if curl and _curl_password_is_secret(_curl_password(part, following)):
             return True
         # ``sh -c 'TOKEN=x cmd'``: an argument can be a command line of its own.
         if _depth and part != text and any(c.isspace() for c in part) and command_has_secret(part, env=env, _depth=_depth - 1):
@@ -929,7 +1049,7 @@ def contains_secret(text: str, *, env: Mapping[str, str] | None = None) -> bool:
     return _redact_secrets_with_values(text, sensitive_env_values(env))[1]
 
 
-def _redact_data_with_values(value: Any, secrets: tuple[str, ...]) -> tuple[Any, bool]:
+def _redact_data_with_values(value: Any, secrets: tuple[str, ...], keep_identifier: bool = False) -> tuple[Any, bool]:
     if isinstance(value, str):
         redacted = redact_output(value, secrets)
         return redacted, redacted != value
@@ -937,7 +1057,7 @@ def _redact_data_with_values(value: Any, secrets: tuple[str, ...]) -> tuple[Any,
         items = []
         changed = False
         for item in value:
-            redacted, item_changed = _redact_data_with_values(item, secrets)
+            redacted, item_changed = _redact_data_with_values(item, secrets, keep_identifier)
             items.append(redacted)
             changed = changed or item_changed
         return items, changed
@@ -945,7 +1065,7 @@ def _redact_data_with_values(value: Any, secrets: tuple[str, ...]) -> tuple[Any,
         items = []
         changed = False
         for item in value:
-            redacted, item_changed = _redact_data_with_values(item, secrets)
+            redacted, item_changed = _redact_data_with_values(item, secrets, keep_identifier)
             items.append(redacted)
             changed = changed or item_changed
         return tuple(items), changed
@@ -953,9 +1073,10 @@ def _redact_data_with_values(value: Any, secrets: tuple[str, ...]) -> tuple[Any,
         out: dict[Any, Any] = {}
         changed = False
         for k, v in value.items():
-            key, k_changed = _redact_data_with_values(k, secrets) if isinstance(k, str) else (k, False)
-            named = _credential_item(k, v, secrets)
-            redacted, v_changed = _redact_data_with_values(named, secrets)
+            key, k_changed = (_redact_data_with_values(k, secrets, keep_identifier)
+                              if isinstance(k, str) else (k, False))
+            named = _credential_item(k, v, secrets, keep_identifier=keep_identifier)
+            redacted, v_changed = _redact_data_with_values(named, secrets, keep_identifier)
             out[key] = redacted
             changed = changed or k_changed or v_changed or named != v
         return out, changed
@@ -964,8 +1085,8 @@ def _redact_data_with_values(value: Any, secrets: tuple[str, ...]) -> tuple[Any,
         changed = False
         for item_field in value.__dataclass_fields__:
             field_val = getattr(value, item_field)
-            named = _credential_item(item_field, field_val, secrets)
-            redacted, field_changed = _redact_data_with_values(named, secrets)
+            named = _credential_item(item_field, field_val, secrets, keep_identifier=keep_identifier)
+            redacted, field_changed = _redact_data_with_values(named, secrets, keep_identifier)
             field_changed = field_changed or named != field_val
             if field_changed:
                 updates[item_field] = redacted
@@ -976,7 +1097,9 @@ def _redact_data_with_values(value: Any, secrets: tuple[str, ...]) -> tuple[Any,
 
 def redact_data(value: Any, *, env: Mapping[str, str] | None = None) -> tuple[Any, bool]:
     """Recursively redact strings in nested containers and dataclasses without mutating inputs."""
-    return _redact_data_with_values(value, sensitive_env_values(env))
+    # Ledger event payloads carry launch identifiers that must round-trip, including legacy short ids.
+    keep_identifier = sys._getframe(1).f_globals.get("__name__") == "asw.store"
+    return _redact_data_with_values(value, sensitive_env_values(env), keep_identifier)
 
 
 def refuse_secret(label: str, *values: Any) -> None:
