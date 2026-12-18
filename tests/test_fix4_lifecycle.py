@@ -1,0 +1,251 @@
+"""Regression tests for PR #1 fourth-review items RB, RP and PY.
+
+Every item test fails on 97924d5. No real home, repo-root agentswarm.toml or agent CLI is used:
+HOME and XDG_CONFIG_HOME are temp dirs, --config names a temp TOML, workers are fake python commands,
+and the only credentials are synthetic.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from _isolation import git_ceiling  # noqa: F401
+from asw import cli, evidence, spawn
+from asw.schema import EventType
+from asw.store import LedgerStore
+
+PY310 = Path("/Users/cod3x/.local/share/uv/python/cpython-3.10.20-macos-aarch64-none/bin/python3.10")
+
+
+@pytest.fixture(autouse=True)
+def sandbox(tmp_path, monkeypatch):
+    for name, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "xdg")):
+        (tmp_path / sub).mkdir()
+        monkeypatch.setenv(name, str(tmp_path / sub))
+    monkeypatch.delenv("HC_TERMINAL_SOCKET", raising=False)
+
+
+@pytest.fixture
+def readonly_tree(tmp_path):
+    locked: list[Path] = []
+
+    def lock(path: Path, mode: int = 0o500) -> Path:
+        os.chmod(path, mode)
+        locked.append(path)
+        return path
+
+    yield lock
+    for path in locked:
+        if path.exists():
+            os.chmod(path, 0o700)
+
+
+def git(repo: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    done = subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def make_repo(path: Path) -> Path:
+    path.mkdir()
+    git(path, "init", "-q", "-b", "main")
+    (path / "held.txt").write_text("held\n", encoding="utf-8")
+    git(path, "add", ".")
+    git(path, "commit", "-qm", "init")
+    return path
+
+
+def write_config(tmp_path: Path, worktree_root: Path) -> Path:
+    config = tmp_path / "asw.toml"
+    config.write_text(
+        f'[runtime]\nworktree_root = "{worktree_root}"\n'
+        '[roles.worker]\nprovider_family = "anthropic"\nmodel = "m"\n'
+        '[domains.codebase_write]\nread_only = false\n'
+        'capabilities = ["read", "search", "write_owned_source", "run_sandboxed_checks"]\n'
+        '[domains.codebase_readonly]\nread_only = true\ncapabilities = ["read", "search"]\n',
+        encoding="utf-8",
+    )
+    return config
+
+
+def run(capsys, *argv):
+    code = cli.main([str(a) for a in argv])
+    out = capsys.readouterr().out
+    return code, json.loads(out) if out.strip() else None
+
+
+def quick():
+    return json.dumps([sys.executable, "-c", "pass"])
+
+
+def start_mission(capsys, tmp_path, repo, config):
+    squad = tmp_path / "squad"
+    code, out = run(capsys, "start", "obj", "--done", "d", "--base", repo, "--config", config,
+                    "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0, out
+    return squad
+
+
+# --- RB: failed-spawn rollback never deletes unsaved files --------------------------------------
+
+
+def test_rb_failed_spawn_rollback_preserves_scratch_and_reports_created_path(tmp_path, capsys):
+    repo = make_repo(tmp_path / "repo")
+    real_trees = tmp_path / "real-trees"
+    real_trees.mkdir()
+    trees = tmp_path / "trees-link"
+    trees.symlink_to(real_trees, target_is_directory=True)
+    config = write_config(tmp_path, trees)
+    squad = start_mission(capsys, tmp_path, repo, config)
+    tree = trees / "m1" / "coder"
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text(
+        f"#!/bin/sh\nprintf 'scratch\\n' > {str(tree / 'scratch.txt')!r}\nexit 1\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+    code, out = run(capsys, "spawn", "coder", "do it", "--write", "--provider", "anthropic",
+                    "--model", "m", "--command-json", quick(), "--squad-dir", squad,
+                    "--mission-id", "m1", "--config", config)
+    assert code != 0, out
+    assert out["ok"] is False
+    assert (tree / "scratch.txt").read_text(encoding="utf-8") == "scratch\n"
+    message = out["message"]
+    assert str(tree) in message, message
+    assert str(real_trees / "m1" / "coder") not in message, message
+    listing = git(repo, "worktree", "list", "--porcelain")
+    assert str((real_trees / "m1" / "coder").resolve()) in listing
+
+
+# --- RP: reap reports raw-capture cleanup failures ----------------------------------------------
+
+
+def capture_mission(tmp_path, roles: tuple[str, ...]):
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    captures: dict[str, Path] = {}
+    for index, role in enumerate(roles):
+        log = squad / "m1" / "logs" / f"{role}-t{index}.log"
+        capture = spawn.codex_capture_path_for(log)
+        capture.parent.mkdir(parents=True)
+        capture.write_text("synthetic raw output", encoding="utf-8")
+        captures[role] = capture
+        store.append("m1", EventType.WORKER_SPAWNING,
+                     {"spawn_token": f"t{index}", "harness": "codex", "dispatch_mode": "headless"}, role)
+        store.append("m1", EventType.WORKER_RUNNING,
+                     {"spawn_token": f"t{index}", "pid": 0, "pgid": 0, "log_path": str(log),
+                      "harness": "codex"}, role)
+    return squad, captures
+
+
+def assert_blocked(cleanup: dict, capture: Path) -> None:
+    assert cleanup["discarded"] is False
+    assert any(str(capture.parent) in str(item) for item in cleanup["remaining"])
+    assert cleanup["error"]
+    assert capture.is_file()
+
+
+def test_rp_reap_role_reports_blocked_capture_and_retries(tmp_path, capsys, readonly_tree):
+    squad, captures = capture_mission(tmp_path, ("coder",))
+    capture = captures["coder"]
+    readonly_tree(capture.parent)
+    code, out = run(capsys, "reap", "--role", "coder", "--squad-dir", squad, "--mission-id", "m1")
+    assert code in (0, 1, 2)
+    assert_blocked(out["capture_cleanup"], capture)
+    os.chmod(capture.parent, 0o700)
+    code, out = run(capsys, "reap", "--role", "coder", "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0, out
+    assert out["capture_cleanup"]["discarded"] is True
+    assert not capture.parent.exists()
+
+
+def test_rp_reap_abort_reports_blocked_capture_and_later_reap_role_retries(
+        tmp_path, capsys, readonly_tree):
+    squad, captures = capture_mission(tmp_path, ("coder",))
+    capture = captures["coder"]
+    readonly_tree(capture.parent)
+    code, out = run(capsys, "reap", "--abort", "--squad-dir", squad, "--mission-id", "m1")
+    assert code in (0, 1, 2)
+    assert_blocked(out["capture_cleanup"], capture)
+    os.chmod(capture.parent, 0o700)
+    code, out = run(capsys, "reap", "--role", "coder", "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0, out
+    assert out["capture_cleanup"]["discarded"] is True
+    assert not capture.parent.exists()
+
+
+def test_rp_reap_winner_reports_blocked_capture_and_retries(tmp_path, capsys, readonly_tree):
+    squad, captures = capture_mission(tmp_path, ("winner", "loser"))
+    capture = captures["loser"]
+    readonly_tree(capture.parent)
+    code, out = run(capsys, "reap", "--winner", "winner", "--squad-dir", squad,
+                    "--mission-id", "m1")
+    assert code in (0, 1, 2)
+    assert_blocked(out["capture_cleanup"], capture)
+    os.chmod(capture.parent, 0o700)
+    code, out = run(capsys, "reap", "--winner", "winner", "--squad-dir", squad,
+                    "--mission-id", "m1")
+    assert code == 0, out
+    assert out["capture_cleanup"]["discarded"] is True
+    assert not capture.parent.exists()
+
+
+# --- PY: Python 3.10 parses compact offsets ------------------------------------------------------
+
+
+def test_py_compact_offset_parses_under_python310():
+    if not PY310.exists():
+        pytest.skip(f"CPython 3.10 not installed at {PY310}")
+    src = Path(__file__).resolve().parents[1] / "src"
+    script = (
+        "import asw.evidence as e\n"
+        "assert e.parse_iso_instant('2026-12-16T05:30:00+0530').isoformat() == '2026-12-16T00:00:00+00:00'\n"
+        "assert e.parse_iso_instant('2026-12-16T05:30:00-0530').isoformat() == '2026-12-16T11:00:00+00:00'\n"
+        "for v in ('2026-12-16T00:00:00Z', '2026-12-16T00:00:00+00:00',\n"
+        "          '2026-12-16T05:30:00+05:30', '2026-12-16T00:00:00-08:00'):\n"
+        "    assert e.parse_iso_instant(v).utcoffset().total_seconds() == 0\n"
+        "for bad in ('2026-12-16T00:00:00+24:00', '2026-12-16T00:00:00+0560',\n"
+        "            '2026-12-16T00:00:00+05:30:00', '2026-12-16T00:00:00+053000'):\n"
+        "    try:\n"
+        "        e.parse_iso_instant(bad)\n"
+        "    except ValueError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        raise AssertionError(bad)\n"
+        "print('ok')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(src)}
+    done = subprocess.run([str(PY310), "-c", script], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ok"
+
+
+def test_py_compact_offset_normalized_before_fromisoformat(monkeypatch):
+    from datetime import datetime as real_datetime
+
+    class Strict310Datetime:
+        @classmethod
+        def fromisoformat(cls, text: str):
+            import re
+            if re.search(r"[+-]\d{4}$", text):
+                raise ValueError(f"Invalid isoformat string: {text!r}")
+            return real_datetime.fromisoformat(text)
+
+    monkeypatch.setattr(evidence, "datetime", Strict310Datetime)
+    assert evidence.parse_iso_instant("2026-12-16T05:30:00+0530").isoformat() == "2026-12-16T00:00:00+00:00"
+    assert evidence.parse_iso_instant("2026-12-16T05:30:00-0530").isoformat() == "2026-12-16T11:00:00+00:00"
+    for bad in ("2026-12-16T00:00:00+24:00", "2026-12-16T00:00:00+0560",
+                "2026-12-16T00:00:00+05:30:00", "2026-12-16T00:00:00+053000"):
+        with pytest.raises(ValueError):
+            evidence.parse_iso_instant(bad)
