@@ -292,6 +292,19 @@ _QUOTED_ASSIGNMENTS = (
     # The same document one level down, inside a JSON string: \"password\": \"value\"
     re.compile(r'\\"([A-Za-z0-9_.-]{2,64})\\"[ \t]{0,8}:[ \t]{0,8}\\"((?:[^"\\\r\n]|\\[^"\\\r\n]){6,}?)\\"'),
 )
+# Any word a credential-bearing name can contain. Text without one needs no structured look at all.
+_CREDENTIAL_HINT = re.compile(
+    r"(?i)pass|secret|token|key|cred|pwd|pat\b|dsn|connection|database.url|mongo|redis|netrc|auth.config|webhook")
+# A quoted key and its quoted string value, with any whitespace (newlines too) around the colon and any value
+# length: the pieces of a document that is not parsed whole, such as a few lines of a pretty-printed one.
+_FRAGMENTS = (
+    *(re.compile(rf"{q}([A-Za-z0-9_.-]{{2,64}}){q}\s*:\s*{q}((?:[^{q}\\\r\n]|\\.)*){q}") for q in ('"', "'")),
+    re.compile(r'\\"([A-Za-z0-9_.-]{2,64})\\"\s*:\s*\\"((?:[^"\\\r\n]|\\[^"\\\r\n])*?)\\"'),
+)
+_DANGLING_KEY = re.compile(r"([\"'])([A-Za-z0-9_.-]{2,64})\1(\s*:)?\s*\Z")
+_PENDING_VALUE = re.compile(r"\s*([\"'])((?:(?!\1)[^\\\r\n]|\\.)*)\1")
+_PENDING_COLON_VALUE = re.compile(r"\s*:\s*([\"'])((?:(?!\1)[^\\\r\n]|\\.)*)\1")
+_MASK = re.compile(r"[*#\u2022.]+|[xX]{4,}")
 # What stands where a secret would: a reference to a variable, a type, or an obvious stand-in.
 _NOT_A_VALUE = re.compile(
     r"(?i)[$<%({\[]|os\.|process\.|env[.\[(]|getenv|config[.\[]|settings\.|self\.|secrets\.|import\.meta"
@@ -578,10 +591,14 @@ def _credential_item(key: Any, item: Any, secrets: tuple[str, ...], *, numbers: 
     key_name = _strip_sequences(key)
     if key_name.lower().replace("-", "_") in _IDENTIFIER_KEYS:
         return item
-    kinds = (str, int, float) if numbers else (str,)
-    literal = str(item) if type(item) in kinds else ""
-    if (len(literal) >= 6 and (is_sensitive_env_name(key_name)
-            or key_name.lower() in ("x-api-key", "_authtoken")) and _literal('"', literal)):
+    # A string under a credential name is one however short; a number only when it is long enough to be one.
+    if isinstance(item, str):
+        literal, shortest = item.strip(), 1
+    else:
+        literal, shortest = (str(item) if numbers and type(item) in (int, float) else ""), 6
+    if (len(literal) >= shortest and (is_sensitive_env_name(key_name)
+            or key_name.lower() in ("x-api-key", "_authtoken")) and _literal('"', literal)
+            and not _MASK.fullmatch(literal)):
         return REDACTED_SECRET
     if isinstance(item, str) and key_name.lower() == "authorization":
         prefix = f"{key_name}: "
@@ -602,11 +619,13 @@ def _redact_json_text(text: str, secrets: tuple[str, ...]) -> str:
     """Redact ``text``; if it is a JSON document it stays one."""
     redacted, changed = _redact_secrets_with_values(text, secrets)
     alternate = _alternate_json_escapes(text, secrets)
-    if not alternate and (not changed or _parsed(redacted) is not None):
+    # The scanner finds a credential only where a pattern fits; a document that names one is also read as data.
+    structured = _CREDENTIAL_HINT.search(text) is not None
+    if not alternate and not structured and (not changed or _parsed(redacted) is not None):
         return redacted
     document = _parsed(text)
     if document is None:
-        return redacted
+        return _redact_fragments(redacted)
     try:
         clean = _redact_document(document, secrets)
         if clean == document and (not changed or _parsed(redacted) is not None):
@@ -623,25 +642,72 @@ def _redact_json_text(text: str, secrets: tuple[str, ...]) -> str:
 
 def redact_output(text: str, secrets: tuple[str, ...]) -> str:
     """Redact program output. A document, and every line that is one, stays valid JSON."""
+    if not isinstance(text, str) or len(text) < 6:
+        return text
     redacted, changed = _redact_secrets_with_values(text, secrets)
-    if not (changed or _alternate_json_escapes(text, secrets)):
+    if not (changed or _alternate_json_escapes(text, secrets) or _CREDENTIAL_HINT.search(text)):
         return redacted
-    if not ('{' in text or '[' in text or '"' in text):
+    if not ('{' in text or '[' in text or '"' in text or "'" in text):
         return redacted
     if _parsed(text) is not None:
         return _redact_json_text(text, secrets)
-    output, plain = [], []
+    # Pieces of a document, such as the lines of a pretty-printed one, are handled before the text is split.
+    pieces = _redact_fragments(text)
+    if pieces != text:
+        text = pieces
+        redacted = _redact_secrets_with_values(text, secrets)[0]
+    output, plain, documents = [], [], False
     for line in text.split("\n"):
         if _parsed(line) is None:
             plain.append(line)
         else:
+            documents = True
             if plain:
                 output.append(_redact_secrets_with_values("\n".join(plain), secrets)[0])
                 plain.clear()
             output.append(_redact_json_text(line, secrets))
+    if not documents:
+        return redacted
     if plain:
         output.append(_redact_secrets_with_values("\n".join(plain), secrets)[0])
     return "\n".join(output)
+
+
+def _redact_fragments(text: str) -> str:
+    """Replace the string after each credential-named key in text that is not a JSON document as a whole."""
+    if _CREDENTIAL_HINT.search(text) is None:
+        return text
+
+    def value(match: re.Match[str]) -> str:
+        if _credential_item(match[1], match[2], ()) != REDACTED_SECRET:
+            return match[0]
+        return match[0][:match.start(2) - match.start()] + REDACTED_SECRET + match[0][match.end(2) - match.start():]
+
+    for pattern in _FRAGMENTS:
+        text = pattern.sub(value, text)
+    return text
+
+
+def credential_value_state(text: str, state: str | None) -> tuple[str, str | None]:
+    """Follow a document whose lines arrive one at a time. ``state`` is where the lines before ``text`` stopped:
+    ``"key"`` after a credential-named key, ``"colon"`` after its colon, else None. Returns ``text`` with the
+    string value redacted if it starts here, and where ``text`` stops."""
+    if state:
+        match = _PENDING_VALUE.match(text) if state == "colon" else _PENDING_COLON_VALUE.match(text)
+        if match is not None:
+            if _credential_item("password", match[2], ()) == REDACTED_SECRET:
+                text = text[:match.start(2)] + REDACTED_SECRET + text[match.end(2):]
+            state = None
+        elif state == "key" and re.fullmatch(r"\s*:\s*", text):
+            return text, "colon"
+        elif not text or text.isspace():
+            return text, state
+        else:
+            state = None
+    match = _DANGLING_KEY.search(text[-160:])
+    if match is not None and _credential_item(match[2], "a1b2c3d4", ()) == REDACTED_SECRET:
+        return text, "colon" if match[3] else "key"
+    return text, None
 
 
 def redact_edges(text: str, secrets: tuple[str, ...], *, start: bool = True, end: bool = True) -> str:
@@ -749,7 +815,8 @@ def redact_secrets(text: str, *, env: Mapping[str, str] | None = None) -> tuple[
     """Replace sensitive environment values and credential patterns in ``text`` with ``[REDACTED_SECRET]``."""
     if not isinstance(text, str) or len(text) < 6:
         return text, False
-    return _redact_secrets_with_values(text, sensitive_env_values(env))
+    redacted = redact_output(text, sensitive_env_values(env))
+    return redacted, redacted != text
 
 
 def redact_text(text: str, *, env: Mapping[str, str] | None = None) -> str:
@@ -760,13 +827,13 @@ def redact_text(text: str, *, env: Mapping[str, str] | None = None) -> str:
 
 def contains_secret(text: str, *, env: Mapping[str, str] | None = None) -> bool:
     """True when ``text`` contains a known sensitive env value or recognizable credential pattern."""
-    _, changed = redact_secrets(text, env=env)
-    return changed
+    return _redact_secrets_with_values(text, sensitive_env_values(env))[1]
 
 
 def _redact_data_with_values(value: Any, secrets: tuple[str, ...]) -> tuple[Any, bool]:
     if isinstance(value, str):
-        return _redact_secrets_with_values(value, secrets)
+        redacted = redact_output(value, secrets)
+        return redacted, redacted != value
     if isinstance(value, list):
         items = []
         changed = False

@@ -271,3 +271,110 @@ def test_verification_reason_with_json_output_is_redacted():
     payload = cli._verdict_payload("c1", replay, None)
     assert secret not in json.dumps(payload)
     assert REDACTED_SECRET in payload["reason"]
+
+
+# --- JSON layouts the text scanner does not match ----------------------------------------------
+
+def layouts(key: str, value: str) -> dict[str, str]:
+    """Valid JSON documents with the same string under ``key``, written so that no scanner pattern fits."""
+    q = json.dumps(value)
+    return {
+        "wide": '{"%s":%s%s}' % (key, " " * 12, q),
+        "tabs": '{"%s"\t\t\t\t\t\t\t\t\t\t:\t\t\t\t\t\t\t\t\t\t%s}' % (key, q),
+        "wide_before": '{"%s"%s:%s}' % (key, " " * 20, q),
+        "newline": '{\n  "%s":\n    %s\n}' % (key, q),
+        "crlf": '{\r\n  "%s"\r\n  :\r\n  %s\r\n}' % (key, q),
+    }
+
+
+LAYOUT_NAMES = list(layouts("password", "x"))
+
+
+@pytest.mark.parametrize("layout", LAYOUT_NAMES)
+@pytest.mark.parametrize("key", KEYS)
+def test_unusual_whitespace_never_hides_a_credential(key, layout):
+    secret, text = synthetic(), layouts(key, synthetic())[layout]
+    for out in (redact_output(text, ()), redact_secrets(text)[0], redact_text(text), redact_data(text)[0]):
+        check_json(out, key, secret)
+    assert redact_data({"stdout": text})[0]["stdout"] != text
+
+
+@pytest.mark.parametrize("value", ["abc12", "k9", "x", "p@ss", "12345"])
+@pytest.mark.parametrize("key", ["password", "token", "api_key", "PASSWORD", "Api-Key", "secret"])
+def test_short_values_under_credential_keys_are_redacted(key, value):
+    plain = {"user": "alice", key: value}
+    for text in (json.dumps({key: value}), json.dumps(plain, indent=2),
+                 json.dumps(plain, indent=2).replace(": ", ":\n    ")):
+        for out in (redact_output(text, ()), redact_secrets(text)[0], redact_text(text), redact_data(text)[0]):
+            assert json.loads(out)[key] == REDACTED_SECRET
+            assert json.loads(out).get("user", "alice") == "alice"
+    assert redact_data({key: value})[0] == {key: REDACTED_SECRET}
+
+
+@pytest.mark.parametrize("layout", LAYOUT_NAMES)
+@pytest.mark.parametrize("value", ["", "$DB_PASSWORD", "${API_KEY}", "dummy-key", "changeme", "<redacted>",
+                                    REDACTED_SECRET, "***"])
+def test_stand_ins_stay_in_every_layout(layout, value):
+    text = layouts("password", value)[layout]
+    for out in (redact_output(text, ()), redact_secrets(text)[0], redact_text(text), redact_data(text)[0]):
+        assert json.loads(out) == json.loads(text)
+
+
+@pytest.mark.parametrize("value", ["true", "3", "null", "1.5"])
+def test_non_strings_stay_in_every_layout(value):
+    for text in ('{"password":%s%s}' % (" " * 12, value), '{\n "token":\n %s\n}' % value):
+        assert redact_output(text, ()) == text and redact_text(text) == text
+
+
+@pytest.mark.parametrize("line", [*layouts("db_password", "s3" + "cr3t-" + "Xq9zLm4Vw").values(),
+                                  '{"token": "s3cr3t-Xq9zLm4Vw"}', '{"token": "abc12"}'])
+def test_json_line_with_unusual_layout_among_plain_text(line):
+    one_line = line.replace("\r\n", " ").replace("\n", " ")
+    text = f"starting\n{one_line}\ndone"
+    for out in (redact_output(text, ()), redact_text(text)):
+        lines = out.split("\n")
+        assert lines[0] == "starting" and lines[2] == "done"
+        assert REDACTED_SECRET in lines[1] and "Xq9zLm4Vw" not in out and "abc12" not in out
+        json.loads(lines[1])
+
+
+def test_text_without_a_credential_name_is_returned_untouched():
+    for text in ('{"user":   "alice",\n "n": 1}', "plain output\nnothing here", '[1, 2, {"a":"b"}]'):
+        assert redact_output(text, ()) == text
+        assert redact_text(text) == text
+
+
+def stream(sanitizer, raw: bytes, size: int) -> bytes:
+    out = b"".join(sanitizer.feed(raw[i:i + size]) for i in range(0, len(raw), size))
+    return out + sanitizer.finish()
+
+
+@pytest.mark.parametrize("size", [1, 3, 7, 16, 4096])
+@pytest.mark.parametrize("layout", LAYOUT_NAMES)
+@pytest.mark.parametrize("key", ["password", "api_key", "Api-Key"])
+def test_stream_sanitizer_handles_every_layout_in_pieces(key, layout, size):
+    secret = synthetic()
+    raw = (layouts(key, secret)[layout] + "\nplain\n").encode()
+    out = stream(logfilter.StreamSanitizer(()), raw, size)
+    assert secret.encode() not in out
+    assert out.decode().rstrip().endswith("plain")
+    assert REDACTED_SECRET in out.decode()
+
+
+@pytest.mark.parametrize("size", [1, 5, 11, 4096])
+def test_stream_sanitizer_redacts_a_pretty_printed_document_with_short_values(size):
+    data = {"user": "alice", "db": {"password": "abc12", "api_key": "k9"}, "items": [{"token": "t0k"}]}
+    for text in (json.dumps(data, indent=4), json.dumps(data, indent=4).replace(": ", ":\n"),
+                 json.dumps(data, indent=2).replace(": ", ":" + " " * 12)):
+        out = stream(logfilter.StreamSanitizer(()), text.encode() + b"\n", size)
+        parsed = json.loads(out)
+        assert parsed["user"] == "alice"
+        assert parsed["db"] == {"password": REDACTED_SECRET, "api_key": REDACTED_SECRET}
+        assert parsed["items"] == [{"token": REDACTED_SECRET}]
+
+
+@pytest.mark.parametrize("size", [1, 4, 9, 4096])
+def test_stream_sanitizer_keeps_stand_ins_and_other_lines(size):
+    text = '{\n  "password":\n    "changeme",\n  "token": "${TOKEN}",\n  "n":\n    3\n}\n'
+    out = stream(logfilter.StreamSanitizer(()), text.encode(), size)
+    assert json.loads(out) == json.loads(text)
