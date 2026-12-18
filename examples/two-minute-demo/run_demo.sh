@@ -54,7 +54,7 @@ done
 # Each CLI belongs to one vendor family. The author and the reviewer must not share one.
 family_of() {
   case "$1" in
-    claude) echo anthropic ;; codex) echo openai ;; agy) echo google ;; pi) echo deepseek ;;
+    claude) echo anthropic ;; codex) echo openai ;; agy) echo google ;; pi) echo pi ;;
     *) return 1 ;;
   esac
 }

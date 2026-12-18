@@ -2845,7 +2845,7 @@ def build_launch_plan(
             family = next(
                 (canonical_provider(provider) for provider, harness in harnesses.items()
                  if isinstance(harness, str) and harness.strip().casefold() == lead),
-                {"claude": "anthropic", "codex": "openai", "agy": "google", "pi": "deepseek"}[lead],
+                {"claude": "anthropic", "codex": "openai", "agy": "google", "pi": "pi"}[lead],
             )
         if not isinstance(models.get(canonical_provider(family), {}), dict):
             raise ValueError(f"[roles.lead.models.{family}] must be a table")

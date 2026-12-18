@@ -29,7 +29,7 @@ _NATIVE_HARNESSES = {
     "anthropic": "claude",
     "openai": "codex",
     "google": "agy",
-    "deepseek": "pi",
+    "pi": "pi",
 }
 SUPPORTED_HARNESSES = frozenset({"claude", "codex", "agy", "pi"})
 # Whether a harness's headless mode writes to its log while it works. Only for those that do

@@ -157,11 +157,11 @@ def test_karpathy_doctrine_exists_and_is_linked():
 def test_agentswarm_config_has_models_for_every_role_and_provider():
     config = load_config(ROOT / "agentswarm.toml")
     defaults = {
-        "lead": ("anthropic", "claude-opus-5-5", "high"),
+        "lead": ("anthropic", "claude-opus-5-5", "medium"),
         "scout": ("anthropic", "claude-sonnet-5-5", "medium"),
-        "worker": ("anthropic", "gpt-6.2-sol", "medium"),
-        "challenger": ("google", "gemini-4-neon-high", "high"),
-        "judge": ("google", "gemini-4-neon-high", "high"),
+        "worker": ("pi", "default", "high"),
+        "challenger": ("google", "gemini-4-neon-medium", "medium"),
+        "judge": ("google", "gemini-4-neon-medium", "medium"),
     }
     installed_models = {
         "anthropic": {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
@@ -169,7 +169,7 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
         "google": {"gemini-4-neon-medium", "gemini-4-neon-high",
                    "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
                    "claude-sonnet-5-5-high"},
-        "deepseek": {"default"},
+        "pi": {"default"},
     }
     assert config["roles"]["worker"]["models"]["google"]["model"] == "claude-sonnet-5-5-high"
     assert config["panels"]["arena_judge"] == ["google", "anthropic", "openai"]
@@ -194,7 +194,7 @@ def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
         "anthropic": "claude",
         "openai": "codex",
         "google": "agy",
-        "deepseek": "pi",
+        "pi": "pi",
     }
     for domain in ("codebase_readonly", "review"):
         profile = config["domains"][domain]

@@ -440,7 +440,7 @@ SCHEMA_JSON = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
 @pytest.mark.parametrize(
     "provider, model, guard_flag",
     [("anthropic", "sonnet", "--allowedTools"), ("openai", "codex", "--sandbox"),
-     ("deepseek", "deepseek-v4", "-e"), ("google", "gemini-flash", "--settings")],
+     ("pi", "deepseek-v4", "-e"), ("google", "gemini-flash", "--settings")],
 )
 def test_headless_commands(tmp_path, provider, model, guard_flag):
     worker = policy("scout", provider, model)
@@ -458,15 +458,15 @@ def test_headless_commands(tmp_path, provider, model, guard_flag):
                    *guard.cli_flags, *add_dir, "--model", model, "-p", instruction],
         "openai": ["codex", "exec", "--json", "--skip-git-repo-check", *guard.cli_flags, "--model", model,
                    "--output-schema", str(schema), "-o", str(last), "-"],
-        "deepseek": ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags,
-                     "--tools", "read,find,grep", "--no-mcp", "--model", model],
+        "pi": ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags,
+               "--tools", "read,find,grep", "--no-mcp", "--model", model],
     }[provider]
     assert command == expected and guard_flag in guard.cli_flags
-    if provider in ("openai", "deepseek"):  # the brief arrives on stdin: no path into .agent-swarm
+    if provider in ("openai", "pi"):  # the brief arrives on stdin: no path into .agent-swarm
         assert str(brief) not in command and str(brief.parent) not in command
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "openai", "deepseek", "google"])
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "pi", "google"])
 @pytest.mark.parametrize("model", ["default", "DEFAULT", " Default ", ""])
 def test_model_default_omits_the_model_flag_so_the_cli_picks_its_own(tmp_path, provider, model):
     worker = policy("scout", provider, "sonnet")
@@ -476,7 +476,7 @@ def test_model_default_omits_the_model_flag_so_the_cli_picks_its_own(tmp_path, p
                                      schema_path=tmp_path / "s.json", codex_output_path=tmp_path / "l.json",
                                      briefs_dir=brief.parent)
     assert "--model" not in command and model not in command
-    assert command[0] == {"anthropic": "claude", "openai": "codex", "deepseek": "pi", "google": "agy"}[provider]
+    assert command[0] == {"anthropic": "claude", "openai": "codex", "pi": "pi", "google": "agy"}[provider]
     named = policy("scout", provider, "gemini-flash")
     command = build_headless_command(named, compile_harness_guard(named, tmp_path), brief,
                                      schema_path=tmp_path / "s.json", codex_output_path=tmp_path / "l.json",
@@ -547,7 +547,7 @@ def test_spawn_writes_a_read_only_result_schema_and_passes_the_real_flags(missio
     wait_worker(record)
 
 
-@pytest.mark.parametrize("provider, model, piped", [("openai", "codex", True), ("deepseek", "pi", True),
+@pytest.mark.parametrize("provider, model, piped", [("openai", "codex", True), ("pi", "pi", True),
                                                     ("anthropic", "sonnet", False), ("google", "gemini", False)])
 def test_brief_is_piped_on_stdin_only_where_the_cli_reads_it(mission, tmp_path, monkeypatch, provider, model, piped):
     store, _ = mission
@@ -801,14 +801,14 @@ def spawn_args(flags, tmp_path, script, role="scout"):
 def test_cli_start_amend_records_pairs_budget_and_checklist(mission, capsys):
     store, flags = mission
     config = ["--config", str(REPO / "agentswarm.toml")]
-    code, _ = run_json(capsys, "start", "--amend", *flags, *config, "--pair", "anthropic:deepseek",
+    code, _ = run_json(capsys, "start", "--amend", *flags, *config, "--pair", "anthropic:pi",
                        "--max-spawns", "3", "--check", "repro", "--wave", "1")
     state = state_of(store)
     assert code == 0 and state.budget.max_spawns == 3 and state.wave == 1
     assert state.checklist == [
         {"id": "repro", "item": "repro", "required": True, "claim_id": None, "resolved": False}]
     assert store.events("m1")[-1].payload["cross_vendor_pairs"] == [
-        {"author": "anthropic", "reviewer": "deepseek"}]
+        {"author": "anthropic", "reviewer": "pi"}]
     code, status = run_json(capsys, "status", *flags)
     assert status["budget"]["max_spawns"] == 3
 
@@ -1630,7 +1630,7 @@ def worker_policy(provider, domain="codebase_readonly", effort=None, model="m"):
 @pytest.mark.parametrize(
     "provider, expected",
     [("anthropic", ["--effort", "high"]), ("google", ["--effort", "high"]),
-     ("deepseek", ["--thinking", "high"]), ("openai", ["-c", "model_reasoning_effort=high"])],
+     ("pi", ["--thinking", "high"]), ("openai", ["-c", "model_reasoning_effort=high"])],
 )
 def test_effort_is_forwarded_to_each_cli(tmp_path, provider, expected):
     worker, plain = worker_policy(provider, effort="high"), worker_policy(provider)
@@ -1649,16 +1649,16 @@ def test_invalid_effort_is_refused(tmp_path, effort):
 
 
 def test_pi_read_only_workers_get_pi_tool_names_and_no_mcp(tmp_path):
-    worker = worker_policy("deepseek")
+    worker = worker_policy("pi")
     command = build_headless_command(worker, compile_harness_guard(worker, tmp_path), tmp_path / "b.md")
     assert command[command.index("--tools") + 1] == "read,find,grep" and "--no-mcp" in command
     assert "Bash" not in " ".join(command)
-    writer = worker_policy("deepseek", "codebase_write")
+    writer = worker_policy("pi", "codebase_write")
     command = build_headless_command(writer, compile_harness_guard(writer, tmp_path), tmp_path / "b.md")
     assert "--tools" not in command and "--no-mcp" not in command
     assert "--tools" not in build_headless_command(
         worker_policy("anthropic"), compile_harness_guard(worker_policy("anthropic"), tmp_path), tmp_path / "b.md")
-    empty = build_worker_policy("scout", "codebase_readonly", "deepseek", "m", config=CONFIG, allowed_tools=[])
+    empty = build_worker_policy("scout", "codebase_readonly", "pi", "m", config=CONFIG, allowed_tools=[])
     command = build_headless_command(empty, compile_harness_guard(empty, tmp_path), tmp_path / "b.md")
     assert "--no-tools" in command and "--tools" not in command
 

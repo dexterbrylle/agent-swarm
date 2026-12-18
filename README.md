@@ -152,7 +152,7 @@ Every role (`lead`, `scout`, `worker`, `challenger`, and `judge`) defines a defa
 | `anthropic` | `claude` | `claude-sonnet-5-5`, `claude-haiku-5-5` | `--allowedTools`, `--permission-mode dontAsk`, and a fail-closed `PreToolUse` hook |
 | `openai` | `codex` | `gpt-6.2-sol`, `gpt-6.1-terra` | macOS Seatbelt `--sandbox read-only` or `--sandbox workspace-write` |
 | `google` | `agy` | `claude-sonnet-5-5-high`, `gemini-4-hydrogen-medium` | `--mode plan` for read-only, `--mode auto` or `--mode accept-edits` for writes, `--sandbox`, and an ephemeral `--settings` file |
-| `deepseek` | `pi` | `default` | Generated `pi.on("tool_call", ...)` extension |
+| `pi` | `pi` (Pi CLI on Vertex AI) | `default` | Generated `pi.on("tool_call", ...)` extension |
 
 Model and effort enforcement works across every launch path:
 
@@ -247,7 +247,7 @@ The `asw` package contains sixteen Python modules under `src/asw/` with zero run
             v                 v                 v                 v
      +------------+    +------------+    +------------+    +------------+
      | Claude Code|    |   Codex    |    |Antigravity |    |     Pi     |
-     | anthropic  |    |   openai   |    |   google   |    |  deepseek  |
+     | anthropic  |    |   openai   |    |   google   |    |     pi     |
      | PreToolUse |    | OS sandbox |    | --sandbox  |    | tool_call  |
      +------------+    +------------+    +------------+    +------------+
 ```

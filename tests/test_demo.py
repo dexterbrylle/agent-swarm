@@ -139,8 +139,8 @@ def test_run_demo_accepts_a_relative_dir(tmp_path):
 
 
 @pytest.mark.parametrize("author, reviewer, pair", [
-    ("claude", "pi", "anthropic:deepseek"), ("codex", "agy", "openai:google"),
-    ("agy", "claude", "google:anthropic"), ("pi", "codex", "deepseek:openai"),
+    ("claude", "pi", "anthropic:pi"), ("codex", "agy", "openai:google"),
+    ("agy", "claude", "google:anthropic"), ("pi", "codex", "pi:openai"),
 ])
 def test_run_demo_fast_accepts_any_cross_vendor_author_and_reviewer(tmp_path, author, reviewer, pair):
     work = tmp_path / "work"

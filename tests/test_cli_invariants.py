@@ -404,7 +404,7 @@ def test_i6_claim_flags_are_validated_and_the_single_form_still_works(mission, t
 
 def test_i7_a_reviewer_on_the_authors_provider_is_refused_before_launch(mission, tmp_path, capsys):
     store, flags = mission
-    assert asw(capsys, "start", "--amend", *flags, *CONFIG, "--pair", "anthropic:deepseek")[0] == 0
+    assert asw(capsys, "start", "--amend", *flags, *CONFIG, "--pair", "anthropic:pi")[0] == 0
     launch(capsys, flags, tmp_path, "pass", "coder", "--provider", "anthropic")
     before = kinds(store)
     for role, extra in (
@@ -412,15 +412,16 @@ def test_i7_a_reviewer_on_the_authors_provider_is_refused_before_launch(mission,
         ("judge", ["--provider", "anthropic"]),
         ("critic", ["--provider", "anthropic", "--reviewing", "coder"]),
         ("critic", ["--provider", "openai", "--reviewing", "coder"]),   # not the planned reviewer
-        ("critic", ["--provider", "deepseek", "--reviewing", "nobody"]),
+        ("critic", ["--provider", "pi", "--reviewing", "nobody"]),
+        ("critic", ["--provider", "deepseek"]),
     ):
         code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", role, *extra))
         assert code == 2 and out["ok"] is False, (role, extra)
     assert kinds(store) == before and set(state_of(store).workers) == {"coder"}  # nothing was launched
 
-    code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "challenger", "--provider", "deepseek"))
-    assert code == 0 and state_of(store).workers["challenger"]["details"]["provider_family"] == "deepseek"
-    code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "critic", "--provider", "deepseek",
+    code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "challenger", "--provider", "pi"))
+    assert code == 0 and state_of(store).workers["challenger"]["details"]["provider_family"] == "pi"
+    code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "critic", "--provider", "pi",
                                         "--reviewing", "coder"))
     assert code == 0
 

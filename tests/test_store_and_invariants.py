@@ -229,7 +229,7 @@ def mission_script(reverse: bool = False):
         (EventType.MISSION_PLAN, None, {"wave": 1, "checklist": [{"item": "repro", "required": True,
                                                                   "filled": True}],
                                         "cross_vendor_pairs": [{"author": "anthropic",
-                                                                 "reviewer": "deepseek"}]}),
+                                                                 "reviewer": "pi"}]}),
         (EventType.WORKER_SPAWNING, "scout", {"harness": "agy", "provider_family": "google"}),
         (EventType.WORKER_RUNNING, "scout", {"pid": 42, "pane": "p1"}),
         (EventType.WORKER_FAIL, "scout", {"reason": "timeout"}),
@@ -288,7 +288,7 @@ def test_i11_fold_is_pure_and_tracks_retries():
     assert state.claims[claim_key("scout", "c1")].verdict.value == "VERIFIED"
     assert state.claims[claim_key("scout", "c1")].summary == "race reproduced"
     assert state.status == "FINISHED" and state.wave == 1
-    assert state.cross_vendor_pairs == [("anthropic", "deepseek")]
+    assert state.cross_vendor_pairs == [("anthropic", "pi")]
     tsv = render_decisions_tsv(state).splitlines()
     assert len(tsv) == 2 and tsv[1].split("\t")[3:5] == ["use lock", "line1 line2"]
 
@@ -370,12 +370,12 @@ def test_i11_cross_vendor_pairs_are_normalized_deduplicated_and_sticky():
         ]
 
     planned = events([
-        {"author": " Anthropic ", "reviewer": "DeepSeek"},
-        ("anthropic", "deepseek"),
+        {"author": " Anthropic ", "reviewer": "Pi"},
+        ("anthropic", "pi"),
         {"author": "openai", "reviewer": "google"},
     ])
     state = fold_events(planned)
-    assert state.cross_vendor_pairs == [("anthropic", "deepseek"), ("openai", "google")]
+    assert state.cross_vendor_pairs == [("anthropic", "pi"), ("openai", "google")]
     assert fold_events(list(reversed(planned))).cross_vendor_pairs == state.cross_vendor_pairs
 
     def replan(pairs="missing"):

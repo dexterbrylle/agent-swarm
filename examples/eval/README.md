@@ -17,7 +17,7 @@ setup. Offline timings can overlap, so their sum can exceed the elapsed time of 
 
 A live run executes one row at a time and requires `--yes`, the selected vendor CLIs on PATH,
 and credentials the CLIs can read from the environment. Each row has an isolated home under
-the output directory. The DeepSeek arm uses Pi with `deepseek/deepseek-v4-pro`.
+the output directory. The `pi` arm uses the Pi CLI on Vertex AI with its default model.
 
 Read `results.json` or `results.md` for held-out tests passed over total, usage reported by each CLI,
 and elapsed seconds for the arm and scoring. CLIs that omit usage fields contribute zero for those

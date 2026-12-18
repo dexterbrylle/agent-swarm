@@ -17,7 +17,7 @@ from asw.cli import RESULT_CONTRACT
 
 ROOT = Path(__file__).resolve().parents[1]
 EVAL = ROOT / "examples" / "eval"
-PROVIDERS = ("anthropic", "openai", "google", "deepseek")
+PROVIDERS = ("anthropic", "openai", "google", "pi")
 VARIANTS = ("single", "current", "trimmed")
 COLUMNS = ("task", "provider", "variant", "score", "tokens", "usd", "wall_s")
 TOTALS = {"env-config": 6, "interval-merge": 5, "inventory-report": 6,
