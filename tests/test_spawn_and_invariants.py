@@ -1163,25 +1163,35 @@ def test_herdr_wait_read_label_commands(tmp_path, hc):
 def test_herdr_kill_and_remove(tmp_path, hc):
     tid = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role="r", spawn_token="t",
                                     runner=hc)["terminal_id"]
-    assert herdr.kill_and_remove_terminal(tid, runner=hc) == {"terminal_id": tid, "killed": True, "removed": True}
+    labels = herdr.launch_labels("m1", "r", "t")
+    assert herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc) == {
+        "terminal_id": tid, "killed": True, "removed": True}
     assert hc.calls[-1] == ["kill", tid, "--json"] and hc.terminals == {}  # it answered "was removed": no rm needed
-    assert herdr.kill_and_remove_terminal(tid, runner=hc) == {
-        "terminal_id": tid, "killed": False, "removed": False}  # already gone
+    assert herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc) == {
+        "terminal_id": tid, "killed": False, "removed": False, "skipped": "already removed"}
+
+    def fresh(role="r"):
+        address = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role=role,
+                                            spawn_token="t", auto_rm=False, runner=hc)["terminal_id"]
+        return address, herdr.launch_labels("m1", role, "t")
+
+    tid, labels = fresh("r1")
     hc.errors = {"kill": (11, "finished"), "rm": (3, "not_found")}
-    assert not herdr.kill_and_remove_terminal(tid, runner=hc)["removed"]
+    assert not herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc)["removed"]
+    tid, labels = fresh("r2")
     hc.errors = {"kill": (1, "internal")}
     with pytest.raises(herdr.HerdrError):
-        herdr.kill_and_remove_terminal(tid, runner=hc)
+        herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc)
+    tid, labels = fresh("r3")
     hc.errors = {"kill": (11, "finished"), "rm": (1, "internal")}
     with pytest.raises(herdr.HerdrError):
-        herdr.kill_and_remove_terminal(tid, runner=hc)
-    assert hc.verbs()[-3:] == ["rm", "wait", "rm"]  # one retry
+        herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc)
+    assert [v for v in hc.verbs()[-6:] if v in ("rm", "wait")][-3:] == ["rm", "wait", "rm"]  # one retry
     hc.errors = {}
-    kept = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role="k", spawn_token="t",
-                                     auto_rm=False, runner=hc)["terminal_id"]
-    assert herdr.kill_and_remove_terminal(kept, runner=hc) == {
+    kept, kept_labels = fresh("k")
+    assert herdr.kill_and_remove_terminal(kept, labels=kept_labels, runner=hc) == {
         "terminal_id": kept, "killed": True, "removed": True}
-    assert hc.terminals == {}
+    assert kept not in hc.terminals
 
 
 @pytest.mark.parametrize("bad", ["", None, "-t1", "--all", "scout", "t1 t2"])

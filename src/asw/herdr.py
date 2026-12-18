@@ -259,15 +259,23 @@ def launch_labels(mission_id: str, role: str, spawn_token: str) -> dict[str, str
     return {"asw.mission": mission_id, "asw.role": role, "asw.token": spawn_token}
 
 
-def _ownership(terminal_id: str, labels: Mapping[str, str] | None, runner: Runner | None) -> str:
+LAUNCH_LABEL_KEYS = ("asw.mission", "asw.role", "asw.token")
+
+
+def _require_launch_labels(labels: Mapping[str, str] | None) -> Mapping[str, str]:
+    if not isinstance(labels, Mapping) or any(
+        not isinstance(labels.get(key), str) or not labels.get(key) for key in LAUNCH_LABEL_KEYS
+    ):
+        raise ValueError(f"Terminal cleanup needs mission, role and token labels: {labels!r}")
+    return labels
+
+
+def _ownership(terminal_id: str, labels: Mapping[str, str], runner: Runner | None) -> str:
     """``ours``, ``gone`` or ``other`` as the terminal looks right now."""
-    if labels is None:
-        return "ours"
     terminal = get_terminal(terminal_id, runner=runner)
     if terminal is None:
         return "gone"
-    found = terminal.get("labels")
-    if not isinstance(found, dict) or any(key not in found or found[key] != value for key, value in labels.items()):
+    if not _labels_match(terminal, labels):
         return "other"
     return "ours"
 
@@ -278,14 +286,15 @@ def kill_and_remove_terminal(
 ) -> dict[str, Any]:
     """End the program and discard the terminal. Already ended or removed is success, so it can be repeated.
 
-    With ``labels`` the terminal is looked up before every kill and rm and left alone unless it still
-    carries all of them. The caller's own terminal is never touched.
+    ``labels`` must hold the launch's mission, role and token; the terminal is looked up before every
+    kill and rm and left alone unless it still carries all of them. The caller's own terminal is never touched.
     """
     terminal_id = _address(terminal_id)
     env = os.environ if env is None else env
     report: dict[str, Any] = {"terminal_id": terminal_id, "killed": False, "removed": False}
     if terminal_id == env.get("HC_TERMINAL_ID"):
         return {**report, "skipped": "own terminal"}
+    labels = _require_launch_labels(labels)
     ownership = _ownership(terminal_id, labels, runner)
     if ownership == "gone":
         return {**report, "skipped": "already removed"}

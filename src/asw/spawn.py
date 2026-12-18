@@ -375,13 +375,25 @@ def live_processes(events: list[LedgerEvent], role: str | None = None) -> list[d
 
 
 def end_processes(events: list[LedgerEvent], role: str | None = None) -> None:
-    """Kill every process group these launches left. Raises if one survives or cannot be identified."""
+    """Kill every process group these launches left, then report any whose identity is unknown."""
+    unknown: list[str] = []
     for process in recorded_processes(events):
+        if role not in (None, process["role"]):
+            continue
         identity = (process["pid"], process["pgid"], process["pid_start"], process["spawn_token"])
-        if role in (None, process["role"]) and owns_group(*identity):
+        try:
+            owned = owns_group(*identity)
+        except _UnknownOwner as exc:
+            message = str(exc)
+            if message not in unknown:
+                unknown.append(message)
+            continue
+        if owned:
             kill_process_group(process["pgid"])
             if owns_group(*identity):
                 raise RuntimeError(f"Process group {process['pgid']} survived SIGKILL; not reaped")
+    if unknown:
+        raise RuntimeError("; ".join(unknown))
 
 
 def _signal_group(pgid: int, signum: int) -> bool:
@@ -489,13 +501,21 @@ def _capture_processes(
             and (spawn_token is None or process.get("spawn_token") == spawn_token)]
 
 
-def discard_capture(log_path: Path, processes: Iterable[dict[str, Any]] = ()) -> bool:
-    """Delete one launch's raw capture, and only once its process group is confirmed gone."""
+def discard_capture(
+    log_path: Path, processes: Iterable[dict[str, Any]] = (), *, ended: bool = False
+) -> bool:
+    """Delete one launch's raw capture, and only once its process group is confirmed gone.
+
+    A launch with no recorded process is kept unless a terminal lifecycle event recorded it as ended.
+    """
+    processes = list(processes)
+    if not processes and not ended:
+        return False
     for process in processes:
         pid = process.get("pid")
         pgid = process.get("pgid", pid)
         if not isinstance(pgid, int) or pgid <= 1:
-            continue
+            return False
         try:
             if owns_group(pid, pgid, process.get("pid_start"), process.get("spawn_token")):
                 return False
@@ -505,11 +525,31 @@ def discard_capture(log_path: Path, processes: Iterable[dict[str, Any]] = ()) ->
     return True
 
 
+def _ended_launch_tokens(events: Iterable[LedgerEvent]) -> set[tuple[str | None, Any]]:
+    """``(role, spawn_token)`` pairs that recorded a terminal lifecycle event."""
+    ended: set[tuple[str | None, Any]] = set()
+    current: dict[str | None, Any] = {}
+    for event in sorted(events, key=lambda e: e.seq):
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        token = payload.get("spawn_token")
+        if event.event_type is EventType.WORKER_SPAWNING:
+            current[event.role] = token
+        elif event.event_type is EventType.WORKER_RUNNING:
+            if token is not None:
+                current[event.role] = token
+        elif event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP):
+            ended.add((event.role, token if token is not None else current.get(event.role)))
+    return ended
+
+
 def discard_launch_capture(
     events: Iterable[LedgerEvent], role: str, log_path: Path, *, spawn_token: Any = None
 ) -> bool:
     """The one raw-capture cleanup for a launch found in ``events``."""
-    return discard_capture(log_path, _capture_processes(events, role, log_path, spawn_token))
+    events = list(events)
+    processes = _capture_processes(events, role, log_path, spawn_token)
+    ended = (role, spawn_token) in _ended_launch_tokens(events)
+    return discard_capture(log_path, processes, ended=ended)
 
 
 def discard_captures(events: Iterable[LedgerEvent], role: str | None = None) -> None:
@@ -520,11 +560,12 @@ def discard_captures(events: Iterable[LedgerEvent], role: str | None = None) -> 
         log = event.payload.get("log_path")
         if event.event_type is not EventType.WORKER_RUNNING or not log or role not in (None, event.role):
             continue
-        key = (event.role, str(log), event.payload.get("spawn_token"))
+        token = event.payload.get("spawn_token")
+        key = (event.role, str(log), token)
         if key in seen:
             continue
         seen.add(key)
-        discard_launch_capture(events, event.role, Path(log), spawn_token=event.payload.get("spawn_token"))
+        discard_launch_capture(events, event.role, Path(log), spawn_token=token)
 
 
 def write_result_schema(directory: Path) -> Path:
@@ -1293,13 +1334,8 @@ def _launch_in_terminal(
     except BaseException as exc:
         herdr.kill_and_remove_terminal(terminal_id, labels=herdr.launch_labels(mission_id, role, token), runner=runner)
         _fail_launch(store, mission_id, role, token, f"launch_failed: {exc}")
-        launched = started.get("pid")
-        processes = []
-        if isinstance(launched, int) and launched > 0:
-            processes = [{"pid": launched, "pgid": launched, "pid_start": _group_leader_start(launched),
-                          "spawn_token": token}]
         try:
-            discard_capture(log_path, processes)
+            discard_launch_capture(store.events(mission_id), role, log_path, spawn_token=token)
         except (RuntimeError, OSError, ValueError):
             pass
         raise
@@ -1457,10 +1493,18 @@ def wait_worker(
             return info[0].startswith("Z") or (pid_start is not None and info[1] != pid_start)
         return not is_pid_alive(record.pid)
 
+    def group_owned() -> bool:
+        try:
+            return owns_group(record.pid, record.pgid, pid_start, record.spawn_token)
+        except _UnknownOwner:
+            if pid_start is None and not record.spawn_token:
+                return False  # a legacy row has no identity to check; leave it alone
+            raise
+
     timed_out = stalled = False
     while True:
         if exited():
-            if owns_group(record.pid, record.pgid, pid_start, record.spawn_token):
+            if group_owned():
                 kill_process_group(record.pgid)  # children the worker left behind
             break
         now = time.monotonic()
@@ -1470,7 +1514,7 @@ def wait_worker(
         timed_out = now - start >= wall_timeout_s
         stalled = not timed_out and now - last_output >= no_output_stall_s
         if timed_out or stalled:
-            if owns_group(record.pid, record.pgid, pid_start, record.spawn_token):
+            if group_owned():
                 kill_process_group(record.pgid)
                 if proc:
                     proc.wait(timeout=5)
@@ -1560,8 +1604,7 @@ def reap_worker(
         _kill_terminals_by_token(mission_id, _launch_identities(events, role), herdr_runner)
 
     end_processes(events, role)
-    discard_captures(events, role)
-
+    cleanup_events = None
     with store.transaction() as tx:
         recorded = tx.events(mission_id)
         current = mission_state(recorded)
@@ -1576,8 +1619,13 @@ def reap_worker(
             EventType.WORKER_SPAWNING, EventType.WORKER_REAP)), None)
         if not started:
             if latest is not EventType.WORKER_REAP:
-                tx.append(mission_id, EventType.WORKER_REAP, {"reason": redact_text(reason)}, role)
-            return
+                cleanup_events = [*recorded, tx.append(
+                    mission_id, EventType.WORKER_REAP, {"reason": redact_text(reason)}, role)]
+            else:
+                cleanup_events = recorded
+    if cleanup_events is not None:
+        discard_captures(cleanup_events, role)
+        return
     # The launch was recorded as running after this call had looked: end it, too.
     reap_worker(store, mission_id, role, reason, pgid=pgid, herdr_runner=herdr_runner,
                 spawn_token=launch_token)

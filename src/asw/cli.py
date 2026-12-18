@@ -1824,7 +1824,7 @@ def _record_if_current(
 
 def cmd_collect(args: argparse.Namespace) -> int:
     """Wait for a worker, then record its result (``WORKER_COMPLETE``) or its failure (``WORKER_FAIL``)."""
-    from asw.spawn import discard_captures
+    from asw.spawn import discard_launch_capture
     validate_role(args.role)
     if sum(bool(x) for x in (args.fail is not None, args.result_file is not None, args.no_block)) > 1:
         raise ValueError("Give at most one of --fail, --result-file and --no-block")
@@ -1845,7 +1845,14 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if worker is None and args.result_file is None and args.fail is None:
         raise ValueError(f"No such worker: {args.role}")
     details = (worker or {}).get("details", {})
+    start_token = details.get("spawn_token")
+    start_log = details.get("log_path")
     report: dict[str, Any] = {"mission_id": args.mission_id, "role": args.role}
+
+    def discard_started_capture() -> None:
+        if start_log:
+            discard_launch_capture(store.events(args.mission_id), args.role, Path(start_log),
+                                   spawn_token=start_token)
 
     def same_launch(found: dict[str, Any], token: Any, bound_log: Any) -> bool:
         return (found.get("spawn_token") == token
@@ -1960,7 +1967,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 end_processes(store.events(args.mission_id)[:state.event_count], args.role)
             except (RuntimeError, OSError, ValueError) as exc:
                 error = error or redact_text(str(exc))
-            discard_captures(store.events(args.mission_id), args.role)
+            discard_started_capture()
         if error:
             extra["cleanup_error"] = error
         return emit(error is None, "complete", None, current, event, wait, **extra)
@@ -1976,7 +1983,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             end_processes(store.events(args.mission_id)[:current.event_count], args.role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
-        discard_captures(store.events(args.mission_id), args.role)
+        discard_started_capture()
         cleanup = (_discard_worker_terminal(current, args.role)
                    if event is not None or herdr_terminal(current, args.role) else {})
         error = error or cleanup_error(cleanup)
@@ -1997,7 +2004,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             end_processes(store.events(args.mission_id)[:state.event_count], args.role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
-        discard_captures(store.events(args.mission_id), args.role)
+        discard_started_capture()
         if error:
             extra["cleanup_error"] = error
         return emit(done and error is None, "complete" if done else "failed",
