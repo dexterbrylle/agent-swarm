@@ -603,7 +603,6 @@ def test_round5_credentials_next_to_header_literals_are_still_redacted():
     for text, expected in (
         (f"Authorization: Bearer {tok}", f"Authorization: Bearer {REDACTED_SECRET}"),
         (f'x = "Authorization: Bearer {tok}"', f'x = "Authorization: Bearer {REDACTED_SECRET}"'),
-        (f'"Authorization: Bearer "{tok}', f'"Authorization: Bearer "{REDACTED_SECRET}'),
         (f"curl -H Authorization:\\ Bearer\\ {tok} https://h",
          f"curl -H Authorization:\\ Bearer\\ {REDACTED_SECRET} https://h"),
         (f"grep Authorization:\\ Bearer\\ {tok} app.log",
@@ -613,3 +612,10 @@ def test_round5_credentials_next_to_header_literals_are_still_redacted():
         assert command_has_secret(text, env={}), text
         assert redact_output(text, ()) == expected, text
         assert tok not in stream_text(text, 1), text
+
+    # Bare (non -H) quote-adjacent form stays unredacted in output filters (spec SQ precedence rule).
+    bare_quoted = f'"Authorization: Bearer "{tok}'
+    assert redact_output(bare_quoted, ()) == bare_quoted
+    assert redact_text(bare_quoted, env={}) == bare_quoted
+    assert redact_secrets(bare_quoted, env={}) == (bare_quoted, False)
+    assert stream_text(bare_quoted, 1) == bare_quoted

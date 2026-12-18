@@ -264,32 +264,99 @@ _CURL_SHORT_FLAG_OPTIONS = frozenset("aBfgGiIjJklLMnNOpqRsSvVZ012346#:")
 _CURL_SHORT_FLAG_CLASS = "".join(re.escape(option) for option in sorted(_CURL_SHORT_FLAG_OPTIONS))
 _HWS_Q = r"(?:\\?[ \t]|\\*[\"'])*"
 _HWS_ONE = r"(?:\\?[ \t]|\\t)+"
-# A header value is not empty, does not start with a quote or , ; ) ] } + . :, and ends at whitespace, a quote, a
-# JSON escape, or before trailing , ; ) ] }. After a name and scheme that end a literal, those characters are code
-# or JSON around it (``"Authorization: Bearer "+token``, ``"Authorization: Bearer ".strip()``, a key before its
-# colon), not a credential.
-_HEADER_VALUE = (r"(?P<value>(?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"',;)\]}+.:])"
-                 r"(?:(?:(?!\\[\"\\nrtbfu])[^ \t\r\n\"'])*(?<![,;)\]}]))?)")
+# A header value is not empty, does not start with a quote or , ; ) ] } . :, and ends at whitespace, a quote, a
+# JSON escape, or before trailing , ; ) ] }. Header boundaries are capped in a separate pass, so a value never
+# absorbs a following header. A leading + is a credential only when no quote directly precedes it and it still
+# has the old 12-character run: ``"Authorization: Bearer "+token`` is code concatenation, not a value.
+_HEADER_VALUE = (r"(?P<value>(?:(?<![\"'])\+(?=[^\s\"']{11})|(?!\\[\"\\nrtbfu])[^\s\"',;)\]}+.:])"
+                 r"(?:(?:(?!\\[\"\\nrtbfu])[^\s\"'])*(?<![,;)\]}]))?)")
 # Only the header name and scheme ignore case; the curl option letters before ``H`` do not.
 _AUTH_HEADER_PREFIX = (
     rf"(?:(?<![A-Za-z0-9_])(?:-[{_CURL_SHORT_FLAG_CLASS}]*H)?|(?i:(?<=\\[nrtbf])))"
-    + r"(?i:(?:Proxy-)?Authorization" + _HWS_Q + r"\\*[:=](?P<pre>" + _HWS_Q + "))"
+    + r"(?i:(?:Proxy-)?Authorization" + _HWS_Q + r"\\?[:=](?P<pre>" + _HWS_Q + "))"
 )
+_HEADER_START_RE = re.compile(_AUTH_HEADER_PREFIX)
 _ESCAPED_SPACE = re.compile(r"\\[ \t]")
 _JOINED_HEADER_VALUE = re.compile(r"[A-Za-z0-9._~+/=-]{12}")
 _BARE_AUTH_HEADER = re.compile(_AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)[ \t]*")
-_AUTH_BASIC_BEARER_HEADER_RE = re.compile(
-    _AUTH_HEADER_PREFIX + r"(?i:Bearer|Basic)(?P<gap>" + _HWS_ONE + r")(?:\\*[\"'])?" + _HEADER_VALUE
+# A quoted value outside ``curl -H`` / ``--header`` must either have a matching closing quote or be truncated
+# to end of line / input (or enclosing JSON string when escaped), and must not reuse a quote that opened the
+# header literal itself; shell-concatenated ``curl -H`` / ``--header`` values are parsed in ``_curl_spans_in``.
+_AUTH_BASIC_BEARER_TAIL_RE = re.compile(
+    r"(?i:Bearer|Basic)(?P<gap>" + _HWS_ONE + r")(?P<vq>\\*[\"'])?" + _HEADER_VALUE
+    + r"(?P<vq_end>(?(vq)(?P=vq)?))"
 )
-_AUTH_OTHER_HEADER_RE = re.compile(
-    _AUTH_HEADER_PREFIX + r"(?i:Token|ApiKey)(?P<gap>" + _HWS_ONE + r")(?P<value>[A-Za-z0-9._~+/=-]{12,})"
+_AUTH_OTHER_TAIL_RE = re.compile(
+    r"(?i:Token|ApiKey)(?P<gap>" + _HWS_ONE + r")(?P<value>[A-Za-z0-9._~+/=-]{12,})"
 )
 
 
-def _header_word_ends(match: re.Match[str]) -> bool:
-    """Whether the shell word that holds a header name ends before its value: ``Authorization:\\ Bearer app.log``
-    is one word, then a file name, but ``Authorization:\\ Bearer\\ token`` is one word."""
-    return _ESCAPED_SPACE.search(match["pre"]) is not None and "\\" not in match["gap"]
+def _opening_quote(text: str, start: int) -> str:
+    if start >= 2 and text[start - 2:start] in ('\\"', "\\'"):
+        return text[start - 2:start]
+    if start >= 1 and text[start - 1] in ('"', "'"):
+        return text[start - 1]
+    return ""
+
+
+def _advance_dq(text: str, pos: int, target: int, in_dq: bool, escaped: bool) -> tuple[int, bool, bool]:
+    while pos < target:
+        ch = text[pos]
+        if ch == "\n":
+            in_dq = False
+            escaped = False
+        elif escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            in_dq = not in_dq
+        pos += 1
+    return pos, in_dq, escaped
+
+
+def _header_secret_spans(
+    text: str, lowered: str, headers: bool = True
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    spans: list[tuple[int, int]] = []
+    header_ranges: list[tuple[int, int]] = []
+    if "authorization" not in lowered:
+        return spans, header_ranges
+    prefixes = list(_HEADER_START_RE.finditer(text))
+    check_other = "token" in lowered or "apikey" in lowered
+    q_pos, in_dq, escaped = 0, False, False
+    for idx, prefix in enumerate(prefixes):
+        start, body_start = prefix.start(), prefix.end()
+        limit = prefixes[idx + 1].start() if idx + 1 < len(prefixes) else len(text)
+        pre_escaped = "\\" in prefix["pre"] and _ESCAPED_SPACE.search(prefix["pre"]) is not None
+        m = _AUTH_BASIC_BEARER_TAIL_RE.match(text, body_start, limit)
+        if m is not None and not (pre_escaped and "\\" not in m["gap"]):
+            vq = m["vq"]
+            closed_literal = False
+            if vq is not None:
+                if vq == _opening_quote(text, start):
+                    closed_literal = True
+                elif vq == '"':
+                    q_pos, in_dq, escaped = _advance_dq(text, q_pos, m.start("vq"), in_dq, escaped)
+                    closed_literal = in_dq
+                if not closed_literal and not m["vq_end"]:
+                    trimmed = text[m.end():limit].lstrip(" \t")
+                    truncated = (not trimmed or trimmed[0] in "\r\n"
+                                 or (vq.startswith("\\") and trimmed.startswith(('"', "\\n", "\\r"))))
+                    if not truncated:
+                        closed_literal = True
+            if not closed_literal:
+                header_ranges.append((start, m.end()))
+                # In joined arguments a short value may be the next argument, so only a 12-character run counts.
+                if not _is_stand_in(m["value"]) and (headers or _JOINED_HEADER_VALUE.match(m["value"])):
+                    spans.append(m.span("value"))
+        if check_other:
+            m = _AUTH_OTHER_TAIL_RE.match(text, body_start, limit)
+            if m is not None and not (pre_escaped and "\\" not in m["gap"]):
+                header_ranges.append((start, m.end()))
+                if not _is_stand_in(m["value"]):
+                    spans.append(m.span("value"))
+    return spans, header_ranges
 _AUTH_STANDALONE_RE = re.compile(
     r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(Bearer|Basic)\s{1,8}(?=[a-z._~+/-]*[0-9=])([a-z0-9._~+/=-]{12,})"
 )
@@ -602,24 +669,15 @@ def _raw_secret_spans(text: str, secrets: tuple[str, ...], headers: bool = True)
     if "://" in text and "@" in text:
         spans += [m.span(1) for m in _URL_USERINFO_RE.finditer(text)]
     lowered = text.lower()
-    header_ranges: list[tuple[int, int]] = []
-    if "authorization" in lowered:
-        for m in _AUTH_BASIC_BEARER_HEADER_RE.finditer(text):
-            if _header_word_ends(m):
-                continue
-            header_ranges.append(m.span())
-            # In joined arguments a short value may be the next argument, so only a 12-character run counts.
-            if not _is_stand_in(m["value"]) and (headers or _JOINED_HEADER_VALUE.match(m["value"])):
-                spans.append(m.span("value"))
-        for m in _AUTH_OTHER_HEADER_RE.finditer(text):
-            if _header_word_ends(m):
-                continue
-            header_ranges.append(m.span())
-            if not _is_stand_in(m["value"]):
-                spans.append(m.span("value"))
+    header_spans, header_ranges = _header_secret_spans(text, lowered, headers)
+    spans += header_spans
     if "bearer" in lowered or "basic" in lowered:
+        cursor = 0
         for m in _AUTH_STANDALONE_RE.finditer(text):
-            if any(start <= m.start(1) < end for start, end in header_ranges):
+            position = m.start(1)
+            while cursor < len(header_ranges) and header_ranges[cursor][1] <= position:
+                cursor += 1
+            if cursor < len(header_ranges) and header_ranges[cursor][0] <= position:
                 continue
             if (m[1] or "").lower() != "basic" or _is_credentials(m[2]):
                 spans.append(m.span(2))
@@ -1062,19 +1120,50 @@ def _joined_words(text: str, words: list[tuple[str, list[int]]]) -> str:
     return "".join(out)
 
 
+def _curl_short_header_index(part: str) -> int | None:
+    """Index of ``H`` in a curl short-option cluster, or None when the cluster is not one."""
+    if not part.startswith("-") or part.startswith("--") or len(part) < 2:
+        return None
+    for index, option in enumerate(part[1:], 1):
+        if option == "H":
+            return index
+        if option not in _CURL_SHORT_FLAG_OPTIONS:
+            return None
+    return None
+
+
+def _curl_header_location(part: str, following: str, allow_short_h: bool) -> tuple[int, int, str] | None:
+    """``(which, offset, header_arg)`` of a curl ``-H`` / ``--header`` argument in ``part`` (0) or ``following`` (1)."""
+    if part == "--header":
+        return 1, 0, following
+    if part.startswith("--header="):
+        offset = len("--header=")
+        return 0, offset, part[offset:]
+    if not allow_short_h or part.startswith("--"):
+        return None
+    short = _curl_short_header_index(part)
+    if short is None:
+        return None
+    rest = part[short + 1:]
+    if rest:
+        return 0, short + 1, rest
+    return 1, 0, following
+
+
 def _curl_spans_in(text: str, absolute: list[int] | None, depth: int) -> list[tuple[int, int]]:
     tokens = _shell_tokens(text)
     spans: list[tuple[int, int]] = []
-    active = False
+    command_name = ""
     for index, (part, positions) in enumerate(tokens):
         at = (lambda position: position) if absolute is None else (lambda position: absolute[position])
-        if os.path.basename(part) in _CURL_COMMAND_NAMES:
-            active = True
+        base = os.path.basename(part)
+        if base in _CURL_COMMAND_NAMES:
+            command_name = base
             continue
         if part in (";", "&", "|", "&&", "||"):
-            active = False
+            command_name = ""
             continue
-        if active and positions:
+        if command_name and positions:
             following, following_positions = tokens[index + 1] if index + 1 < len(tokens) else ("", [])
             located = _curl_password_location(part, following)
             if located is not None:
@@ -1083,6 +1172,14 @@ def _curl_spans_in(text: str, absolute: list[int] | None, depth: int) -> list[tu
                 target = positions if which == 0 else following_positions
                 if target and _curl_password_is_secret(password):
                     spans.append((at(target[start]), at(target[end - 1]) + 1))
+            header_loc = _curl_header_location(part, following, allow_short_h=(command_name == "curl"))
+            if header_loc is not None:
+                which, offset, header_arg = header_loc
+                target = positions if which == 0 else following_positions
+                if target:
+                    header_spans, _ = _header_secret_spans(header_arg, header_arg.lower(), True)
+                    for start, end in header_spans:
+                        spans.append((at(target[offset + start]), at(target[offset + end - 1]) + 1))
         if depth and positions and any(char.isspace() for char in part) and ("curl" in part or "wget" in part):
             nested = [at(position) for position in positions] if absolute is not None else positions
             spans += _curl_spans_in(part, nested, depth - 1)

@@ -19,7 +19,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
-from typing import Any, ContextManager, Mapping
+from typing import Any, ContextManager, Iterable, Mapping
 
 from asw import herdr, resources, schema
 from asw.evidence import ClaimLedger, claim_coverage, claim_generations, replayed_claims
@@ -64,6 +64,7 @@ from asw.spawn import (
     codex_capture_path_for,
     collect_worker_result,
     discard_captures,
+    discard_launch_capture,
     discard_mission_terminals,
     end_processes,
     host_usage,
@@ -943,13 +944,14 @@ def _managed_worktrees(events: list[LedgerEvent], defaults: Mapping[str, Any]) -
 _DISPOSABLE_CACHES = frozenset({"__pycache__", ".pytest_cache"})
 
 
-def _worktree_content(path: Path) -> tuple[bool, list[str]]:
-    """Entries in a worktree worth keeping (untracked, ignored or modified); caches are ignored."""
+def _worktree_entries(path: Path) -> tuple[bool, list[str], list[str]]:
+    """Return ``(ok, kept, disposable)`` entries from ``git status`` for a worktree."""
     done = _git(path, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=traditional",
                 check=False)
     if done.returncode != 0:
-        return False, []
+        return False, [], []
     kept: list[str] = []
+    disposable: list[str] = []
     parts = done.stdout.split("\0")
     index = 0
     while index < len(parts):
@@ -965,9 +967,50 @@ def _worktree_content(path: Path) -> tuple[bool, list[str]]:
         # A cache directory is disposable only for what git calls untracked or ignored: a tracked,
         # modified, staged, deleted or renamed file there is work.
         if code in ("??", "!!") and any(part in _DISPOSABLE_CACHES for part in Path(name).parts):
+            disposable.append(name)
             continue
         kept.append(name)
-    return True, kept
+    return True, kept, disposable
+
+
+def _worktree_content(path: Path) -> tuple[bool, list[str]]:
+    """Entries in a worktree worth keeping (untracked, ignored or modified); caches are ignored."""
+    ok, kept, _ = _worktree_entries(path)
+    return ok, kept
+
+
+def _remove_disposable_caches(path: Path) -> None:
+    """Delete untracked/ignored disposable cache entries before non-forced ``git worktree remove``."""
+    ok, kept, disposable = _worktree_entries(path)
+    if not ok or kept or not disposable:
+        return
+    root = path.resolve()
+    for name in disposable:
+        rel = Path(name.rstrip("/"))
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+            continue
+        parent = root
+        safe = True
+        for part in rel.parts[:-1]:
+            parent = parent / part
+            try:
+                if not stat.S_ISDIR(os.lstat(parent).st_mode):
+                    safe = False
+                    break
+            except OSError:
+                safe = False
+                break
+        if not safe:
+            continue
+        target = parent / rel.parts[-1]
+        try:
+            mode = os.lstat(target).st_mode
+            if stat.S_ISDIR(mode):
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        except OSError:
+            pass
 
 
 def _path_identity(path: Path) -> dict[str, int] | None:
@@ -1099,12 +1142,20 @@ def _prune_worktrees(store: LedgerStore, mission_id: str) -> _PruneResult:
                     result.skipped.append({"path": path, "reason":
                         f"contains untracked or ignored files ({kept[0]}); remove them or keep the worktree"})
                     continue
-                done = _git(Path(base_repo), "worktree", "remove", "--force", path, check=False)
+                _remove_disposable_caches(resolved)
+                done = _git(Path(base_repo), "worktree", "remove", path, check=False)
                 if done.returncode == 0:
                     result.removed.append(path)
                 else:
                     detail = redact_text(one_line(done.stderr or done.stdout) or "git worktree remove failed")
-                    result.errors.append({"path": path, "error": detail})
+                    ok_after, kept_after = _worktree_content(resolved)
+                    if (ok_after and kept_after) or "contains modified or untracked files" in detail:
+                        why = (f"contains untracked or ignored files ({kept_after[0]})"
+                               if ok_after and kept_after else "contains modified or untracked files")
+                        result.skipped.append({"path": path,
+                                               "reason": f"{why}; remove them or keep the worktree"})
+                    else:
+                        result.errors.append({"path": path, "error": detail})
         except RuntimeError as exc:  # a spawn is using it at this moment
             result.errors.append({"path": path, "error": redact_text(str(exc))})
     _git(Path(base_repo), "worktree", "prune", check=False)
@@ -1185,6 +1236,90 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
     return None, g3_output
 
 
+def _capture_absent(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _capture_launches(events: Iterable[LedgerEvent],
+                      roles: Iterable[str] | None = None) -> list[tuple[str, Any, str]]:
+    """Unique ``(role, spawn_token, log_path)`` launches with captures in ``events``."""
+    allowed = None if roles is None else set(roles)
+    seen: set[tuple[str, Any, str]] = set()
+    launches: list[tuple[str, Any, str]] = []
+    for event in events:
+        log = event.payload.get("log_path")
+        if (event.event_type is EventType.WORKER_RUNNING and log and event.role
+                and (allowed is None or event.role in allowed)):
+            key = (event.role, event.payload.get("spawn_token"), str(log))
+            if key not in seen:
+                seen.add(key)
+                launches.append(key)
+    return launches
+
+
+def _scoped_launches_after(events_before: list[LedgerEvent], events_after: list[LedgerEvent],
+                           roles: Iterable[str],
+                           target_tokens: Mapping[str, Any]) -> list[tuple[str, Any, str]]:
+    """Launches seen before reap, plus a launch whose same ``spawn_token`` transitioned to running."""
+    launches = _capture_launches(events_before, roles)
+    seen = set(launches)
+    for role, token, log in _capture_launches(events_after, roles):
+        if token is not None and token == target_tokens.get(role) and (role, token, log) not in seen:
+            seen.add((role, token, log))
+            launches.append((role, token, log))
+    return launches
+
+
+def _capture_cleanup(events: list[LedgerEvent], roles: Iterable[str] | None = None, *,
+                     launches: Iterable[tuple[str, Any, str]] | None = None,
+                     retry_hint: str = "run reap again") -> dict[str, Any]:
+    """Discard raw captures (of ``launches``, ``roles``, or all) and report the same shape as finish."""
+    selected = None if roles is None else list(dict.fromkeys(roles))
+    scoped = None if launches is None else list(dict.fromkeys(launches))
+    error = None
+    try:
+        if scoped is not None:
+            discarded = True
+            for role, token, log in scoped:
+                try:
+                    if not discard_launch_capture(events, role, Path(log), spawn_token=token):
+                        discarded = False
+                except (OSError, RuntimeError, ValueError) as exc:
+                    discarded = False
+                    error = error or redact_text(str(exc))
+        elif selected is None:
+            discarded = discard_captures(events)
+        else:
+            discarded = True
+            for role in selected:
+                if not discard_captures(events, role):
+                    discarded = False
+    except (OSError, RuntimeError, ValueError) as exc:
+        discarded = False
+        error = redact_text(str(exc))
+    cleanup: dict[str, Any] = {"discarded": discarded}
+    if not discarded:
+        target_launches = scoped if scoped is not None else _capture_launches(events, selected)
+        candidates: list[str] = []
+        remaining: list[str] = []
+        for _role, _token, log in target_launches:
+            capture_dir = codex_capture_path_for(Path(log)).parent
+            text = str(capture_dir)
+            if text not in candidates:
+                candidates.append(text)
+            if (os.path.lexists(capture_dir) or not _capture_absent(capture_dir)) and text not in remaining:
+                remaining.append(text)
+        cleanup["remaining"] = remaining or candidates
+        cleanup["error"] = error or f"raw capture cleanup failed; {retry_hint}"
+    return cleanup
+
+
 def cmd_finish(args: argparse.Namespace) -> int:
     """Finish the mission once. On a finished one, complete what is left and report the same result."""
     store = LedgerStore(args.squad_dir)
@@ -1198,23 +1333,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
     state, coverage = publish(store, args.mission_id)
     prune_result = _prune_worktrees(store, args.mission_id)
     events = store.events(args.mission_id)
-    cleanup_error = None
-    try:
-        captures_discarded = discard_captures(events)
-    except (OSError, RuntimeError, ValueError) as exc:
-        captures_discarded = False
-        cleanup_error = redact_text(str(exc))
-    capture_cleanup: dict[str, Any] = {"discarded": captures_discarded}
-    if not captures_discarded:
-        remaining: list[str] = []
-        for event in events:
-            log = event.payload.get("log_path")
-            if event.event_type is EventType.WORKER_RUNNING and log:
-                capture_dir = codex_capture_path_for(Path(log)).parent
-                if os.path.lexists(capture_dir) and str(capture_dir) not in remaining:
-                    remaining.append(str(capture_dir))
-        capture_cleanup["remaining"] = remaining
-        capture_cleanup["error"] = cleanup_error or "raw capture cleanup failed; run finish again"
+    capture_cleanup = _capture_cleanup(events, retry_hint="run finish again")
     _clear_current(args.squad_dir, args.mission_id)
     out = _mission_dir(store, args.mission_id)
     report: dict[str, Any] = {
@@ -1796,6 +1915,8 @@ def _mission_lock(store: LedgerStore, mission_id: str, *, wait: bool = True) -> 
 
 def _make_worker_worktree(base_repo: Path, path: Path, branch: str, start_ref: str) -> None:
     """A fresh worktree on a new ``branch`` at ``start_ref``; an unused leftover one is replaced."""
+    # The post-checkout hook runs inside ``git worktree add``, so record the identity it created even
+    # when that command fails and leaves a registered worktree behind for rollback to check.
     start = _branch_tip(base_repo, start_ref)
     if start is None:
         raise ValueError(f"--from names no commit: {start_ref}")
@@ -1820,28 +1941,52 @@ def _make_worker_worktree(base_repo: Path, path: Path, branch: str, start_ref: s
     if tip is not None:
         _git(base_repo, "branch", "-D", branch)
     private_mkdir(path.parent)
-    _git(base_repo, "worktree", "add", "-b", branch, str(path), start)
+    done = _git(base_repo, "worktree", "add", "-b", branch, str(path), start, check=False)
+    identity = _path_identity(path)
+    if done.returncode != 0:
+        exc = RuntimeError(f"git worktree add -b {branch} {path} {start} failed: "
+                           f"{redact_text(one_line(done.stderr or done.stdout))}")
+        setattr(exc, "worktree_identity", identity)
+        raise exc
 
 
 def _rollback_worker_worktree(store: LedgerStore, mission_id: str, role: str, base_repo: Path,
-                              path: Path, before_seq: int) -> None:
-    """Remove a worktree this spawn made unless its launch was recorded after ``before_seq``."""
-    if path.is_symlink():
-        return
+                              path: Path, before_seq: int, *, expected_identity: dict[str, int] | None = None,
+                              expected_head: str | None = None) -> str | None:
+    """Remove a worktree this spawn made unless its launch was recorded after ``before_seq``.
+
+    Returns ``path`` (as created) when the worktree was kept because ownership or content could not be
+    proven, else None.
+    """
     try:
         events = store.events(mission_id)
     except (OSError, ValueError, sqlite3.Error):
-        return
+        return str(path) if os.path.lexists(path) else None
+    if path.is_symlink():
+        return str(path)
     resolved = path.resolve()
     for event in events:
         if (event.seq > before_seq and event.event_type is EventType.WORKER_SPAWNING
                 and event.role == role and event.payload.get("work_dir")
                 and Path(event.payload["work_dir"]).resolve() == resolved):
-            return
+            return None
     entry = _worktree_registrations(base_repo).get(resolved)
-    if entry is not None and entry.get("branch") == f"refs/heads/{mission_id}/{role}":
-        _git(base_repo, "worktree", "remove", "--force", str(path), check=False)
+    observed = _path_identity(resolved)
+    removable = (
+        entry is not None
+        and entry.get("branch") == f"refs/heads/{mission_id}/{role}"
+        and expected_head is not None and entry.get("head") == expected_head
+        and expected_identity is not None and observed == expected_identity
+    )
+    if removable:
+        ok, kept = _worktree_content(resolved)
+        removable = ok and not kept
+    if removable:
+        _remove_disposable_caches(resolved)
+        removed = _git(base_repo, "worktree", "remove", str(resolved), check=False)
+        removable = removed.returncode == 0
     _git(base_repo, "worktree", "prune", check=False)
+    return None if removable or not os.path.lexists(path) else str(path)
 
 
 def cmd_spawn(args: argparse.Namespace) -> int:
@@ -1922,12 +2067,21 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                                    f"`asw reap --role {args.role}` first")
             discard_mission_terminals(args.mission_id, earlier)
         worktree_before = _path_identity(work_dir) if managed is not None else None
+        created_path = work_dir
+        start_sha = (_branch_tip(Path(defaults["base_repo"]), managed["start"])
+                     if managed is not None else None)
+        created_identity: dict[str, int] | None = None
         created = False
         try:
             if managed is not None:
-                _make_worker_worktree(Path(defaults["base_repo"]), work_dir, managed["branch"],
-                                      managed["start"])
+                try:
+                    _make_worker_worktree(Path(defaults["base_repo"]), work_dir, managed["branch"],
+                                          managed["start"])
+                except BaseException as exc:
+                    created_identity = getattr(exc, "worktree_identity", None)
+                    raise
                 created = True
+                created_identity = _path_identity(created_path)
                 work_dir = work_dir.resolve()
                 policy = build_worker_policy(
                     args.role, domain, provider, model, config=config, role_profile=role_profile,
@@ -1962,10 +2116,15 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 env_policy=env_policy,
                 dispatch_mode=dispatch, limits=limits, extra_details=details,
             )
-        except BaseException:
+        except BaseException as exc:
+            preserved = None
             if managed is not None and (created or _path_identity(work_dir) != worktree_before):
-                _rollback_worker_worktree(store, args.mission_id, args.role, Path(defaults["base_repo"]),
-                                          work_dir, recorded_seq)
+                preserved = _rollback_worker_worktree(
+                    store, args.mission_id, args.role, Path(defaults["base_repo"]), created_path,
+                    recorded_seq, expected_identity=created_identity, expected_head=start_sha)
+            if preserved is not None:
+                detail = redact_text(str(exc)) or type(exc).__name__
+                raise RuntimeError(f"{detail}; preserved worktree {preserved}") from exc
             raise
     _emit({"ok": True, "spawn": record, "result_path": result_path, "work_dir": work_dir})
     return EXIT_OK
@@ -2026,9 +2185,19 @@ def cmd_collect(args: argparse.Namespace) -> int:
         nonlocal capture_cleanup
         if not start_log:
             return True
-        done = discard_launch_capture(store.events(args.mission_id), args.role, Path(start_log),
-                                      spawn_token=start_token)
-        capture_cleanup = None if done else {"discarded": False, "log_path": start_log}
+        try:
+            done = discard_launch_capture(store.events(args.mission_id), args.role, Path(start_log),
+                                          spawn_token=start_token)
+        except (OSError, RuntimeError, ValueError) as exc:
+            done, error = False, redact_text(str(exc))
+        else:
+            error = None
+        if done:
+            capture_cleanup = None
+        else:
+            capture_dir = codex_capture_path_for(Path(start_log)).parent
+            capture_cleanup = {"discarded": False, "log_path": start_log, "remaining": [str(capture_dir)],
+                               "error": error or "raw capture cleanup failed; run collect again"}
         return done
 
     def same_launch(found: dict[str, Any], token: Any, bound_log: Any) -> bool:
@@ -2276,6 +2445,8 @@ def _abort_mission(args: argparse.Namespace) -> int:
     max_rounds = 8
     pruned: list[str] = []
     skipped: list[dict[str, str]] = []
+    settled_events: list[LedgerEvent] = []
+    settled_launches: list[tuple[str, Any, str]] = []
     for _ in range(max_rounds):
         events = store.events(args.mission_id)
         active = list(active_workers(_known_state(args.mission_id, events)))
@@ -2313,14 +2484,19 @@ def _abort_mission(args: argparse.Namespace) -> int:
                     and e.payload.get("managed_worktree") and Path(e.payload["work_dir"]).exists()
                     for e in latest)
             if not unsettled:
+                settled_events = latest
+                settled_launches = _capture_launches(latest)
                 _clear_current(args.squad_dir, args.mission_id)
                 break
     else:
         raise RuntimeError(f"Mission {args.mission_id} did not settle after {max_rounds} abort rounds; "
                            "workers kept appearing; run reap --abort again")
+    capture_cleanup = _capture_cleanup(
+        settled_events, launches=settled_launches, retry_hint="run reap --abort again")
     report: dict[str, Any] = {"ok": True, "mission_id": args.mission_id, "reaped": reaped,
                               "reason": "aborted", "pruned": pruned,
-                              "prune_errors": [], "prune_skipped": skipped}
+                              "prune_errors": [], "prune_skipped": skipped,
+                              "capture_cleanup": capture_cleanup}
     _emit(report)
     return EXIT_OK
 
@@ -2336,8 +2512,16 @@ def cmd_reap(args: argparse.Namespace) -> int:
         return _reap_race_losers(args)
     if args.role is None:
         raise ValueError("Give --role, or --winner to end the losers of a race")
-    reap_worker(LedgerStore(args.squad_dir), args.mission_id, args.role, args.reason)
-    _emit({"ok": True, "mission_id": args.mission_id, "role": args.role, "reason": args.reason})
+    store = LedgerStore(args.squad_dir)
+    events_before = store.events(args.mission_id)
+    state_before = mission_state(events_before)
+    target_tokens = {args.role: state_before.workers.get(args.role, {}).get("details", {}).get("spawn_token")}
+    reap_worker(store, args.mission_id, args.role, args.reason)
+    events_after = store.events(args.mission_id)
+    launches = _scoped_launches_after(events_before, events_after, [args.role], target_tokens)
+    capture_cleanup = _capture_cleanup(events_after, [args.role], launches=launches)
+    _emit({"ok": True, "mission_id": args.mission_id, "role": args.role, "reason": args.reason,
+           "capture_cleanup": capture_cleanup})
     return EXIT_OK
 
 
@@ -2359,12 +2543,15 @@ def _reap_race_losers(args: argparse.Namespace) -> int:
     validate_role(args.winner)
     store = LedgerStore(args.squad_dir)
     with store.transaction() as tx:
-        state = _state_in(tx, args.mission_id)
+        events_before = tx.events(args.mission_id)
+        state = _known_state(args.mission_id, events_before)
     if state.status != "ACTIVE":
         raise ValueError(f"Mission already finished: {args.mission_id}")
     if args.winner not in state.workers:
         raise ValueError(f"No such worker: {args.winner}")
     losers = [role for role in active_workers(state) if role != args.winner]
+    loser_roles = [role for role in state.workers if role != args.winner]
+    target_tokens = {role: state.workers[role].get("details", {}).get("spawn_token") for role in loser_roles}
     terminated, reaped, failed = [], [], []
     for role in losers:
         try:
@@ -2379,8 +2566,12 @@ def _reap_race_losers(args: argparse.Namespace) -> int:
             reaped.append(role)
         except (RuntimeError, OSError, ValueError, sqlite3.Error) as exc:  # one loser must not stop the others
             failed.append({"role": role, "reason": redact_text(str(exc))})
+    events_after = store.events(args.mission_id)
+    launches = _scoped_launches_after(events_before, events_after, loser_roles, target_tokens)
+    capture_cleanup = _capture_cleanup(events_after, loser_roles, launches=launches)
     out = {"ok": not failed, "mission_id": args.mission_id, "winner": args.winner,
-           "terminated": terminated, "reaped": reaped, "reason": "race_loser"}
+           "terminated": terminated, "reaped": reaped, "reason": "race_loser",
+           "capture_cleanup": capture_cleanup}
     if failed:
         out["failed"] = failed
         _emit(out)
