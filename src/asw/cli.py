@@ -1982,12 +1982,14 @@ def cmd_collect(args: argparse.Namespace) -> int:
             event, current = record_explicit(EventType.WORKER_COMPLETE, payload)
         if event is not None or herdr_terminal(current, args.role):
             extra.update(_discard_worker_terminal(current, args.role))
-        error = cleanup_error(extra) if cleanup_processes else None
+        terminal_error = cleanup_error(extra)
+        error = terminal_error if cleanup_processes else None
         if cleanup_processes:
             try:
                 end_processes(store.events(args.mission_id)[:state.event_count], args.role)
             except (RuntimeError, OSError, ValueError) as exc:
                 error = error or redact_text(str(exc))
+        if terminal_error is None and error is None:
             discard_started_capture()
         if error:
             extra["cleanup_error"] = error
@@ -2004,10 +2006,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
             end_processes(store.events(args.mission_id)[:current.event_count], args.role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
-        discard_started_capture()
         cleanup = (_discard_worker_terminal(current, args.role)
                    if event is not None or herdr_terminal(current, args.role) else {})
         error = error or cleanup_error(cleanup)
+        if error is None:
+            discard_started_capture()
         extra = dict(cleanup)
         if error:
             extra["cleanup_error"] = error
@@ -2020,12 +2023,14 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if not live:  # already recorded: report it, record nothing more, finish a cleanup that failed earlier
         done = worker["state"] == "COMPLETED"
         extra = _discard_worker_terminal(state, args.role)
+        terminal_error = cleanup_error(extra)
         error = None
         try:
             end_processes(store.events(args.mission_id)[:state.event_count], args.role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
-        discard_started_capture()
+        if error is None and terminal_error is None:
+            discard_started_capture()
         if error:
             extra["cleanup_error"] = error
         return emit(done and error is None, "complete" if done else "failed",
@@ -2067,6 +2072,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 same_launch = latest.get("details", {}).get("spawn_token") == details.get("spawn_token")
                 if same_launch and latest.get("state") == "COMPLETED":
                     return emit(True, "complete", None, current, None, outcome)
+            if event is not None:
+                discard_started_capture()
             return emit(False, "failed", failure, current, event, outcome)
     try:
         return complete(outcome, details.get("spawn_token"))
@@ -2079,6 +2086,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
             same_launch = latest.get("details", {}).get("spawn_token") == details.get("spawn_token")
             if same_launch and latest.get("state") == "COMPLETED":
                 return emit(True, "complete", None, current, None, outcome)
+        if event is not None:
+            discard_started_capture()
         return emit(False, "failed", reason, current, event, outcome)
 
 
