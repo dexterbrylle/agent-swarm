@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,8 +29,8 @@ def readonly_tree(tmp_path):
     """Directories made read-only, always restored in teardown so pytest can clean tmp_path."""
     locked: list[Path] = []
 
-    def lock(path: Path) -> Path:
-        os.chmod(path, 0o500)
+    def lock(path: Path, mode: int = 0o500) -> Path:
+        os.chmod(path, mode)
         locked.append(path)
         return path
 
@@ -135,3 +136,105 @@ def test_sidecar_discard_failure_is_surfaced_and_sanitized_output_is_still_publi
     os.chmod(raw.parent, 0o700)
     assert sidecar.discard() is True
     assert not raw.parent.exists()
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o000])
+def test_remove_tree_and_capture_discard_report_a_nonsearchable_parent(
+    tmp_path, readonly_tree, mode
+):
+    store = LedgerStore.init(tmp_path / "squad")
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    log, capture = capture_with_raw(tmp_path)
+    store.append("m1", EventType.WORKER_SPAWNING,
+                 {"spawn_token": "t1", "harness": "codex", "dispatch_mode": "headless"}, "coder")
+    store.append("m1", EventType.WORKER_RUNNING,
+                 {"spawn_token": "t1", "pid": None, "pgid": None, "log_path": str(log),
+                  "harness": "codex"}, "coder")
+    store.append("m1", EventType.WORKER_REAP, {"reason": "cleanup"}, "coder")
+    events = store.events("m1")
+    readonly_tree(log.parent, mode)
+    try:
+        assert fsutil.remove_tree(capture.parent) is False
+        assert spawn.discard_capture(log, (), ended=True) is False
+        assert spawn.discard_captures(events, "coder") is False
+    finally:
+        os.chmod(log.parent, 0o700)
+    assert capture.is_file() and "synthetic raw output" in capture.read_text(encoding="utf-8")
+    assert spawn.discard_captures(events, "coder") is True
+    assert not capture.parent.exists()
+
+
+def test_sidecar_discard_reports_a_nonsearchable_grandparent(tmp_path, readonly_tree, capsys):
+    logs = tmp_path / "logs"
+    raw = logs / "coder.capture" / "last-message"
+    published = logs / "coder.last-message.json"
+    sidecar = logfilter._Sidecar(raw, published)
+    os.write(sidecar._writer, b'{"result": "synthetic raw output"}\n')
+    readonly_tree(logs, 0o600)
+    try:
+        assert sidecar.discard() is False
+        err = capsys.readouterr().err
+        assert "cleanup failed" in err and str(raw.parent) in err
+    finally:
+        os.chmod(logs, 0o700)
+    assert raw.exists()
+    assert sidecar.discard() is True
+    assert not raw.parent.exists()
+
+
+def test_sidecar_publish_guards_broken_stderr_and_writes_sanitized_output(
+    tmp_path, readonly_tree, monkeypatch
+):
+    raw = tmp_path / "capture" / "last-message"
+    published = tmp_path / "last-message.json"
+    secret = "synthetic-" + "sidecar-broken-stderr-98765"
+    sidecar = logfilter._Sidecar(raw, published)
+    os.write(sidecar._writer, f'{{"result": "uses {secret}"}}\n'.encode())
+    readonly_tree(raw.parent, 0o500)
+
+    class BrokenStderr:
+        def write(self, text: str) -> int:
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self) -> None:
+            raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(sys, "stderr", BrokenStderr())
+    try:
+        sidecar.publish((secret,))
+        assert published.is_file()
+        text = published.read_text(encoding="utf-8")
+        assert secret not in text and REDACTED_SECRET in text
+        assert raw.exists()
+    finally:
+        monkeypatch.undo()
+        os.chmod(raw.parent, 0o700)
+    assert sidecar.discard() is True
+    assert not raw.parent.exists()
+
+
+def test_reap_path_reports_a_blocked_capture_and_a_later_reap_retries(
+    tmp_path, readonly_tree
+):
+    store = LedgerStore.init(tmp_path / "squad")
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    log, capture = capture_with_raw(tmp_path)
+    store.append("m1", EventType.WORKER_SPAWNING,
+                 {"spawn_token": "t1", "harness": "claude", "dispatch_mode": "headless"}, "coder")
+    store.append("m1", EventType.WORKER_RUNNING,
+                 {"spawn_token": "t1", "pid": None, "pgid": None, "log_path": str(log),
+                  "harness": "claude"}, "coder")
+    readonly_tree(log.parent, 0o600)
+    try:
+        spawn.reap_worker(store, "m1", "coder", "cleanup")
+    finally:
+        os.chmod(log.parent, 0o700)
+    assert capture.is_file(), "reap claimed to discard a capture whose raw file remains"
+    readonly_tree(log.parent, 0o600)
+    try:
+        assert spawn.discard_captures(store.events("m1"), "coder") is False
+    finally:
+        os.chmod(log.parent, 0o700)
+    spawn.reap_worker(store, "m1", "coder", "cleanup")
+    assert not capture.parent.exists()
+    assert spawn.discard_captures(store.events("m1"), "coder") is True

@@ -178,16 +178,26 @@ def open_private_exclusive(path: Path | str, mode: int = PRIVATE_FILE) -> int:
     return fd
 
 
+def _tree_absent(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False  # e.g. a non-searchable parent: cannot prove the tree is gone
+    return False
+
+
 def remove_tree(path: Path | str) -> bool:
     """Remove a directory tree; True only when it is gone afterwards (missing counts as gone)."""
     target = Path(path)
-    if not os.path.lexists(target):
+    if _tree_absent(target):
         return True
     try:
         shutil.rmtree(target)
     except OSError:
         pass  # report failure by checking whether anything is left below
-    return not os.path.lexists(target)
+    return _tree_absent(target)
 
 
 # --- permission remediation -------------------------------------------------
