@@ -135,6 +135,10 @@ def replay_code_evidence(
         return result(ClaimVerdict.INCONCLUSIVE, "base or head directory does not exist")
     if base_dir.resolve() == head_dir.resolve():
         return result(ClaimVerdict.NOT_VERIFIED, "base and head are the same directory")
+    revisions = {"base": git_head(base_dir), "head": git_head(head_dir)}
+    for side, directory in (("base", base_dir), ("head", head_dir)):
+        if revisions[side] is None and _inside_repository(directory):
+            return result(ClaimVerdict.NOT_VERIFIED, f"{side} HEAD cannot be resolved inside a Git repository")
     try:
         base_code = _run(command, base_dir, timeout_s, env_policy=env_policy)[0]
         head_code = _run(command, head_dir, timeout_s, env_policy=env_policy)[0]
@@ -143,6 +147,13 @@ def replay_code_evidence(
     if base_code is None or head_code is None:
         side = "base" if base_code is None else "head"
         return result(ClaimVerdict.INCONCLUSIVE, f"{side} command timed out", base_code, head_code)
+    for side, directory, before in (("base", base_dir, revisions["base"]), ("head", head_dir, revisions["head"])):
+        after = git_head(directory)
+        if after is None and _inside_repository(directory):
+            return result(ClaimVerdict.NOT_VERIFIED, f"{side} HEAD cannot be resolved inside a Git repository",
+                          base_code, head_code)
+        if after != before:
+            return result(ClaimVerdict.NOT_VERIFIED, f"{side} HEAD changed during replay", base_code, head_code)
     if head_code != 0:
         return result(ClaimVerdict.NOT_VERIFIED, f"head command failed with exit {head_code}",
                       base_code, head_code)
@@ -387,19 +398,34 @@ def bundle_digest(bundle_dir: Path) -> str:
 # --- I3 + I5: clean-base G3 -------------------------------------------------
 
 
-def git_head(directory: Path) -> str | None:
-    """The commit checked out in ``directory``; uncommitted changes are not captured."""
-    if not (Path(directory) / ".git").exists():
-        return None
-    env = {k: v for k, v in git_helper_env().items() if not k.startswith("GIT_") or k == "GIT_CEILING_DIRECTORIES"}
+def _git_env() -> dict[str, str]:
+    return {k: v for k, v in git_helper_env().items() if not k.startswith("GIT_") or k == "GIT_CEILING_DIRECTORIES"}
+
+
+def _inside_repository(directory: Path) -> bool:
     try:
         done = subprocess.run(
-            ["git", "-C", str(directory), "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=30, env=env,
+            ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=30, env=_git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and bool(done.stdout.strip())
+
+
+def git_head(directory: Path) -> str | None:
+    """The commit checked out in ``directory`` (or its enclosing repository); uncommitted changes are not captured."""
+    path = Path(directory)
+    if not path.is_dir():
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=30, env=_git_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    return done.stdout.strip() if done.returncode == 0 else None
+    return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
 
 
 def _list_tree(root: Path) -> dict[str, tuple[str, str]]:
@@ -569,6 +595,7 @@ def run_clean_base_g3(
                 # casefold: the default macOS filesystem ignores case, and so does the import of these
                 or PurePosixPath(name).name.casefold() in RUNNER_FILES
                 or name.casefold().endswith(".pth")
+                or (before is not None and before[0] == "link")
                 or (after is not None and after[0] == "link")
             ):
                 tampered.append(name)
