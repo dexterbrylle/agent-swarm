@@ -835,3 +835,114 @@ def test_p2t_herdr_terminal_reuse_race_is_documented_in_limitations():
     limits = readme.split("## Known limits", 1)[1].split("\n## ", 1)[0]
     assert "herdr-core" in limits and "address" in limits
     assert "rechecks" in limits and "replacement" in limits
+
+
+def _usage_log(path: Path, tokens: int, cost: float) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "type": "result", "result": json.dumps(PASS),
+        "usage": {"input_tokens": tokens, "output_tokens": 0},
+        "total_cost_usd": cost,
+    }))
+
+
+@pytest.mark.parametrize("mode", ["result-file", "fail"])
+def test_p1a_manual_collect_reads_no_spend_from_newer_launch(tmp_path, monkeypatch, capsys, mode):
+    store = new_store(tmp_path)
+    old_log, new_log = tmp_path / "old.log", tmp_path / "new.log"
+    _usage_log(old_log, 11, 0.25)
+    _usage_log(new_log, 9001, 7.5)
+    store.append("m1", EventType.WORKER_SPAWNING,
+                 {"spawn_token": "old-token", "dispatch_mode": "headless", "harness": "claude"}, "coder")
+    store.append("m1", EventType.WORKER_RUNNING,
+                 {"spawn_token": "old-token", "log_path": str(old_log), "harness": "claude"}, "coder")
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps(PASS))
+    reads: list[Path] = []
+    real_read = spawn._read_host_output
+
+    def read(harness, path):
+        reads.append(Path(path))
+        return real_read(harness, path)
+
+    monkeypatch.setattr(spawn, "_read_host_output", read)
+    real_host_usage = cli.host_usage
+    observed: list[tuple[int, float]] = []
+    injected = [False]
+
+    def host_usage_with_relaunch(*args, **kwargs):
+        if not injected[0]:
+            injected[0] = True
+            store.append("m1", EventType.WORKER_FAIL, {"reason": "replaced"}, "coder")
+            store.append("m1", EventType.WORKER_SPAWNING,
+                         {"spawn_token": "new-token", "dispatch_mode": "headless", "harness": "claude"}, "coder")
+            store.append("m1", EventType.WORKER_RUNNING,
+                         {"spawn_token": "new-token", "log_path": str(new_log), "harness": "claude"}, "coder")
+        value = real_host_usage(*args, **kwargs)
+        observed.append(value)
+        return value
+
+    monkeypatch.setattr(cli, "host_usage", host_usage_with_relaunch)
+    extra = ["--result-file", str(result_file)] if mode == "result-file" else ["--fail", "no output"]
+    code = cli.main(["collect", "--squad-dir", str(store.squad_dir), "--mission-id", "m1", "coder", *extra])
+    capsys.readouterr()
+    assert injected[0] and code != 0
+    assert observed == [(0, 0.0)]
+    assert new_log not in reads
+    state = spawn.mission_state(store.events("m1"))
+    assert state.workers["coder"]["state"] == "RUNNING"
+    assert state.workers["coder"]["details"]["spawn_token"] == "new-token"
+    assert not (store.squad_dir / "m1" / "results" / "coder.json").exists()
+
+
+@pytest.mark.parametrize("source", ["log", "result-file"])
+def test_p01_prov_unknown_result_keys_are_dropped_and_flagged(tmp_path, monkeypatch, capsys, source):
+    store = new_store(tmp_path)
+    token = "a" * 32
+    payload = {
+        **PASS,
+        "spawn_token": token,
+        "provenance_note": "not-in-schema",
+        "claims": [{
+            "claim_id": "c1", "summary": "checked", "verdict": "VERIFIED",
+            "spawn_token": "b" * 32,
+            "evidence": {
+                "command": "true", "mode": "ARTIFACT_VERIFIED",
+                "spawn_token": "c" * 32,
+                "evidence_note": "also-not-in-schema",
+            },
+        }],
+    }
+    if source == "log":
+        script = f"print({json.dumps(payload)!r})"
+        record = spawn.spawn_worker(store, "m1", worker_policy(), "brief", tmp_path,
+                                    command_override=[sys.executable, "-c", script])
+        spawn._CHILDREN[record.pid].wait(timeout=15)
+        extra: list[str] = []
+    else:
+        old_log = tmp_path / "old.log"
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "old-token"}, "coder")
+        store.append("m1", EventType.WORKER_RUNNING,
+                     {"spawn_token": "old-token", "log_path": str(old_log), "harness": "claude"}, "coder")
+        result_file = tmp_path / "result.json"
+        result_file.write_text(json.dumps(payload))
+        extra = ["--result-file", str(result_file)]
+    code = cli.main(["collect", "--squad-dir", str(store.squad_dir), "--mission-id", "m1", "coder", *extra])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    event = next(e for e in reversed(store.events("m1")) if e.event_type is EventType.WORKER_COMPLETE)
+    persisted_docs = [json.dumps(event.payload["result"])]
+    if source == "log":
+        persisted_docs.append((store.squad_dir / "m1" / "results" / "coder.json").read_text())
+    for persisted in persisted_docs:
+        assert "spawn_token" not in persisted
+        assert "provenance_note" not in persisted
+        assert "evidence_note" not in persisted
+    flags = event.payload["anomaly_flags"]
+    paths = {flag["field_path"] for flag in flags}
+    assert {
+        "spawn_token", "provenance_note", "claims[0].spawn_token",
+        "claims[0].evidence.spawn_token", "claims[0].evidence.evidence_note",
+    } <= paths
+    serialized = json.dumps(flags)
+    assert token not in serialized and "b" * 32 not in serialized and "c" * 32 not in serialized
