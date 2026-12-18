@@ -517,3 +517,99 @@ def test_round4_empty_value_next_to_real_header_redacts_only_the_real_one():
     out = redact_output(text, ())
     assert tok not in out
     assert out.startswith("Authorization: Bearer , Authorization: Bearer ")
+
+
+# ---- round 5: header literals in code and JSON keys, escaped-space words, glued JSON curl strings ----
+
+# A header name and scheme that end a string literal, key or word: no value follows, the text stays as it is.
+HEADER_LITERALS = [
+    'header = "Authorization: Bearer "+token',
+    "header = 'Authorization: Bearer '+token",
+    "'Authorization: Bearer '.format(tok)",
+    '"Authorization: Bearer ".strip()',
+    'h = "Authorization: Basic "+encoded',
+    'h = "Proxy-Authorization: Bearer "+tok',
+    'Authorization = "Bearer "+tok',
+    '{"Authorization: Bearer ": 1}',
+    '{"Authorization: Bearer ": "description"}',
+    '{\n  "Authorization: Bearer ": "description",\n  "ok": true\n}',
+    '{\n  "Authorization: Basic ": true,\n  "ok": true\n}',
+    '{\n  "Proxy-Authorization: Bearer ": "prefix",\n  "ok": true\n}',
+    '{\n  "code": "h = \\"Authorization: Bearer \\"+token",\n  "ok": true\n}',
+    '{\n  "code": "h = \\"Authorization: Bearer \\".strip()",\n  "ok": true\n}',
+    'python3 -c \'h = "Authorization: Bearer ".strip()\'',
+    'python3 -c \'h = "Authorization: Bearer "+tok\'',
+    "Authorization: Bearer\nContent-Type: application/json",
+]
+
+# The shell passes the header as one word that ends at the first space that is not escaped.
+ESCAPED_WORD_COMMANDS = [
+    "grep HTTP\\ Authorization:\\ Bearer app.log",
+    "grep --regexp=Authorization:\\ Bearer app.log",
+    "grep Authorization:\\\tBearer app.log",
+    "rg --fixed-strings=Proxy-Authorization:\\ Basic src/",
+    "curl -HAuthorization:\\ Bearer https://h",
+    "curl -sSHAuthorization:\\ Bearer https://h",
+]
+
+# A curl user whose password is missing or a stand-in, with the next JSON item glued on by a missing space.
+GLUED_CURL_JSON = [
+    '{"cmd": "curl -Nu alice:","ok":true}',
+    '{\n  "cmd": "curl -Nu alice:","ok":true\n}',
+    '{"cmd": "curl -Nu alice:***","ok":true}',
+    '{\n  "cmd": "curl -Nu alice:***","ok":true\n}',
+    '[{"cmd": "curl -Nu alice:"},{"b": 1}]',
+    '("curl -Nu alice:","x")',
+    '{"cmd":"curl -Nu alice:","ok":true}',
+    '{"cmd": "curl -Nu alice:$PW","ok":true}',
+    '{"cmd": "curl -u alice:","ok":true}',
+]
+
+
+@pytest.mark.parametrize("text", HEADER_LITERALS, ids=repr)
+def test_round5_header_literal_without_a_value_is_not_a_credential(text):
+    assert_untouched(text)
+    for size in (1, 7, 4096):
+        assert stream_text(text, size) == text, size
+
+
+@pytest.mark.parametrize("text", ESCAPED_WORD_COMMANDS, ids=repr)
+def test_round5_escaped_space_header_word_ends_at_the_next_plain_space(text):
+    assert_untouched(text)
+    for size in (1, 7, 4096):
+        assert stream_text(text, size) == text, size
+
+
+@pytest.mark.parametrize("text", GLUED_CURL_JSON, ids=repr)
+def test_round5_curl_user_in_json_without_a_password_keeps_the_document(text):
+    assert_untouched(text)
+    for size in (1, 7, 4096):
+        assert stream_text(text, size) == text, size
+
+
+@pytest.mark.parametrize("flag", ["-Nu", "-u", "-sSU"])
+def test_round5_glued_json_curl_password_is_redacted_and_the_json_stays_valid(flag):
+    secret = synthetic()
+    text = '{\n  "cmd": "curl ' + flag + ' alice:' + secret + '","ok":true\n}'
+    expected = '{\n  "cmd": "curl ' + flag + ' alice:' + REDACTED_SECRET + '","ok":true\n}'
+    assert command_has_secret(text, env={})
+    for size in (1, 7, 4096):
+        assert stream_text(text, size) == expected, size
+    assert json.loads(redact_output(text, ()))["ok"] is True
+
+
+def test_round5_credentials_next_to_header_literals_are_still_redacted():
+    tok = bearer_value()
+    for text, expected in (
+        (f"Authorization: Bearer {tok}", f"Authorization: Bearer {REDACTED_SECRET}"),
+        (f'x = "Authorization: Bearer {tok}"', f'x = "Authorization: Bearer {REDACTED_SECRET}"'),
+        (f'"Authorization: Bearer "{tok}', f'"Authorization: Bearer "{REDACTED_SECRET}'),
+        (f"curl -H Authorization:\\ Bearer\\ {tok} https://h",
+         f"curl -H Authorization:\\ Bearer\\ {REDACTED_SECRET} https://h"),
+        (f"grep Authorization:\\ Bearer\\ {tok} app.log",
+         f"grep Authorization:\\ Bearer\\ {REDACTED_SECRET} app.log"),
+        (f'{{"Authorization": "Bearer {tok}"}}', f'{{"Authorization":"Bearer {REDACTED_SECRET}"}}'),
+    ):
+        assert command_has_secret(text, env={}), text
+        assert redact_output(text, ()) == expected, text
+        assert tok not in stream_text(text, 1), text
