@@ -355,6 +355,123 @@ def test_rp_remaining_never_empty_when_discard_fails_with_lexists_false(tmp_path
     assert cleanup["remaining"] == [str(capture.parent)], cleanup
 
 
+def test_rp_reap_role_keeps_newer_launch_capture_after_respawn(tmp_path, capsys, monkeypatch):
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    old_log = squad / "m1" / "logs" / "coder-old.log"
+    old_capture = spawn.codex_capture_path_for(old_log)
+    old_capture.parent.mkdir(parents=True)
+    old_capture.write_text("old launch evidence", encoding="utf-8")
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "old"}, "coder")
+    store.append("m1", EventType.WORKER_RUNNING, {
+        "spawn_token": "old", "pid": 0, "pgid": 0, "log_path": str(old_log), "harness": "codex",
+    }, "coder")
+
+    new_log = squad / "m1" / "logs" / "coder-new.log"
+    new_capture = spawn.codex_capture_path_for(new_log)
+
+    def reap_then_respawn(*_args, **_kwargs):
+        store.append("m1", EventType.WORKER_REAP, {"reason": "done"}, "coder")
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "new"}, "coder")
+        store.append("m1", EventType.WORKER_RUNNING, {
+            "spawn_token": "new", "pid": 12345, "pgid": 12345,
+            "log_path": str(new_log), "pid_start": "synthetic",
+        }, "coder")
+        new_capture.parent.mkdir(parents=True, exist_ok=True)
+        new_capture.write_text("new launch evidence", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "reap_worker", reap_then_respawn)
+    monkeypatch.setattr(spawn, "owns_group", lambda *a, **kw: False)
+    code, out = run(capsys, "reap", "--role", "coder", "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0, out
+    assert out["capture_cleanup"]["discarded"] is True
+    assert not old_capture.parent.exists()
+    assert new_capture.is_file()
+
+
+def test_rp_reap_role_without_prior_running_keeps_newer_launch_capture(tmp_path, capsys, monkeypatch):
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "old"}, "coder")
+
+    new_log = squad / "m1" / "logs" / "coder-new.log"
+    new_capture = spawn.codex_capture_path_for(new_log)
+
+    def reap_then_respawn(*_args, **_kwargs):
+        store.append("m1", EventType.WORKER_REAP, {"reason": "done"}, "coder")
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "new"}, "coder")
+        store.append("m1", EventType.WORKER_RUNNING, {
+            "spawn_token": "new", "pid": 12345, "pgid": 12345,
+            "log_path": str(new_log), "pid_start": "synthetic",
+        }, "coder")
+        new_capture.parent.mkdir(parents=True, exist_ok=True)
+        new_capture.write_text("new launch evidence", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "reap_worker", reap_then_respawn)
+    monkeypatch.setattr(spawn, "owns_group", lambda *a, **kw: False)
+    code, out = run(capsys, "reap", "--role", "coder", "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0, out
+    assert out["capture_cleanup"]["discarded"] is True
+    assert new_capture.is_file()
+
+
+def test_rp_reap_winner_keeps_newer_launch_capture(tmp_path, capsys, monkeypatch):
+    squad, captures = capture_mission(tmp_path, ("winner", "loser"))
+    store = LedgerStore(squad)
+    winner_capture = captures["winner"]
+    old_loser_capture = captures["loser"]
+    new_log = squad / "m1" / "logs" / "loser-new.log"
+    new_capture = spawn.codex_capture_path_for(new_log)
+
+    def reap_then_respawn(*_args, **_kwargs):
+        store.append("m1", EventType.WORKER_REAP, {"reason": "race_loser"}, "loser")
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "new"}, "loser")
+        store.append("m1", EventType.WORKER_RUNNING, {
+            "spawn_token": "new", "pid": 12345, "pgid": 12345,
+            "log_path": str(new_log), "pid_start": "synthetic",
+        }, "loser")
+        new_capture.parent.mkdir(parents=True, exist_ok=True)
+        new_capture.write_text("new launch evidence", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "reap_worker", reap_then_respawn)
+    monkeypatch.setattr(spawn, "owns_group", lambda *a, **kw: False)
+    code, out = run(capsys, "reap", "--winner", "winner", "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0, out
+    assert out["capture_cleanup"]["discarded"] is True
+    assert not old_loser_capture.parent.exists()
+    assert winner_capture.is_file()
+    assert new_capture.is_file()
+
+
+def test_rp_reap_abort_does_not_reread_newer_launch_after_settlement(tmp_path, capsys, monkeypatch):
+    squad, captures = capture_mission(tmp_path, ("coder",))
+    store = LedgerStore(squad)
+    old_capture = captures["coder"]
+    new_log = squad / "m1" / "logs" / "coder-new.log"
+    new_capture = spawn.codex_capture_path_for(new_log)
+    real_clear_current = cli._clear_current
+
+    def clear_then_spawn(squad_dir, mission_id):
+        real_clear_current(squad_dir, mission_id)
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "new"}, "coder")
+        store.append("m1", EventType.WORKER_RUNNING, {
+            "spawn_token": "new", "pid": 12345, "pgid": 12345,
+            "log_path": str(new_log), "pid_start": "synthetic",
+        }, "coder")
+        new_capture.parent.mkdir(parents=True, exist_ok=True)
+        new_capture.write_text("new launch evidence", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "_clear_current", clear_then_spawn)
+    monkeypatch.setattr(spawn, "owns_group", lambda *a, **kw: False)
+    code, out = run(capsys, "reap", "--abort", "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0, out
+    assert out["capture_cleanup"]["discarded"] is True
+    assert not old_capture.parent.exists()
+    assert new_capture.is_file()
+
+
 # --- PY: Python 3.10 parses compact offsets ------------------------------------------------------
 
 
