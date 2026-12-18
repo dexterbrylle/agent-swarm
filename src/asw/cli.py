@@ -757,6 +757,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         report = audit_ledger(
             Path(args.squad_dir) / DB_NAME, as_of=args.as_of,
             stale_hours=args.stale_after_hours, abandoned_hours=args.abandoned_after_hours,
+            random_key=args.random_key,
         )
     except ValueError:
         raise
@@ -2530,6 +2531,7 @@ def _build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--as-of", help="ISO-8601 time to judge staleness against (default: now; echoed back)")
     audit.add_argument("--stale-after-hours", type=float, default=DEFAULT_STALE_HOURS)
     audit.add_argument("--abandoned-after-hours", type=float, default=DEFAULT_ABANDONED_HOURS)
+    audit.add_argument("--random-key", action="store_true", help="pseudonymize identifiers with a fresh random HMAC key for this report")
     audit.add_argument("--fail-on-findings", action="store_true", help="exit 1 when any finding is reported, unreadable or damaged events included")
 
     install = add("install-skills", cmd_install_skills, "link the skill into each agent CLI", mission="none",

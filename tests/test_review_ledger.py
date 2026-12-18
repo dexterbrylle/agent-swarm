@@ -201,7 +201,8 @@ def test_audit_consistency_bad_finish_status(mission):
     code, audit = run("audit", "--as-of", WINDOW[1])
     assert code == 0 and not audit["ok"]
     assert audit["totals"]["malformed_payload_events"] == 1
-    assert audit["missions"][0]["lifecycle"]["status"] == "FINISHED"
+    assert audit["missions"][0]["lifecycle"]["status"] != "FINISHED"
+    assert audit["missions"][0]["lifecycle"]["has_finish_event"] is False
     code, finish = run("finish")
     assert code == 0 and finish["ok"] and finish["status"] == "FINISHED"
     assert (store.squad_dir / "m1" / "result.json").is_file()

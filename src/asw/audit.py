@@ -6,8 +6,9 @@ from the copy, so the original keeps its bytes, mode and modification time even 
 database that would otherwise gain an index or a ``-shm`` file on first open.
 
 All mission, role, and claim identifiers in audit output are pseudonymized with deterministic,
-report-scoped tokens by default. Output is constructed strictly from validated, approved fields
-and never contains summaries, commands, paths, URLs, emails, credentials, or raw malformed values.
+report-scoped tokens by default, or a fresh random key per report when ``random_key`` is set.
+Output is constructed strictly from validated, approved fields and never contains summaries,
+commands, paths, URLs, emails, credentials, or raw malformed values.
 """
 
 from __future__ import annotations
@@ -201,16 +202,17 @@ def audit_mission(
     abandoned_h: float,
     scope_key: bytes | None = None,
 ) -> dict[str, Any]:
-    kinds = [e.event_type for e in events]
-    raw = raw_spend(events)
-    effective = effective_spend(events)
-    bad_spend = malformed_spend_count(events)
-    parsed_times = [dt for e in events if (dt := _event_time(e)) is not None]
+    valid = [event for event in events if _well_formed(event)]
+    kinds = [e.event_type for e in valid]
+    raw = raw_spend(valid)
+    effective = effective_spend(valid)
+    bad_spend = malformed_spend_count(valid)
+    parsed_times = [dt for e in valid if (dt := _event_time(e)) is not None]
     first_ts = _format_utc(min(parsed_times)) if parsed_times else None
     last_ts = _format_utc(max(parsed_times)) if parsed_times else None
-    bad_ts = sum(_event_time(e) is None for e in events)
+    bad_ts = sum(_event_time(e) is None for e in valid)
     coverage = claim_coverage(
-        events,
+        valid,
         role_formatter=lambda r: safe_id(r, scope_key=scope_key, namespace="role"),
         claim_formatter=lambda c: safe_id(c, scope_key=scope_key, namespace="claim"),
     )
@@ -220,10 +222,10 @@ def audit_mission(
         "unreadable_events": unreadable,
         "malformed_timestamps": bad_ts,
         "malformed_spend_events": bad_spend,
-        "malformed_payload_events": sum(not _well_formed(e) for e in events),
+        "malformed_payload_events": len(events) - len(valid),
         "first_event": first_ts,
         "last_event": last_ts,
-        "lifecycle": _lifecycle(events, as_of, stale_h, abandoned_h),
+        "lifecycle": _lifecycle(valid, as_of, stale_h, abandoned_h),
         "launches": {
             "spawned": kinds.count(EventType.WORKER_SPAWNING),
             "completed": kinds.count(EventType.WORKER_COMPLETE),
@@ -232,7 +234,7 @@ def audit_mission(
         },
         "verification_events": kinds.count(EventType.CLAIM_VERIFIED),
         "coverage": coverage,
-        "checklist": _resolutions(events),
+        "checklist": _resolutions(valid),
         "spend": {
             "raw_usd": round(raw[0], 6),
             "raw_tokens": raw[1],
@@ -334,6 +336,7 @@ def audit_ledger(
     as_of: str | None = None,
     stale_hours: float = DEFAULT_STALE_HOURS,
     abandoned_hours: float = DEFAULT_ABANDONED_HOURS,
+    random_key: bool = False,
 ) -> dict[str, Any]:
     db_path = Path(db_path)
     stale_h = _validate_threshold(stale_hours, "stale_hours")
@@ -347,7 +350,7 @@ def audit_ledger(
         raise ValueError("--as-of must be an ISO-8601 time such as 2026-12-17T00:00:00Z")
 
     rows = _read_rows(db_path)
-    scope_key = _report_scope_key(rows)
+    scope_key = os.urandom(32) if random_key else _report_scope_key(rows)
     by_mission: dict[str, list[LedgerEvent]] = {}
     unreadable: dict[str, int] = {}
 
