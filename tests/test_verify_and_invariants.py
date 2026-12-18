@@ -696,7 +696,7 @@ def test_cli_pinned_bundle_cannot_be_swapped(mission, repos, tmp_path, capsys):
 def test_cli_finish_needs_every_g3_part(mission, repos, capsys):
     store, flags = mission
     code, out = run_json(capsys, "finish", *flags, "--base-repo", str(repos[0]))
-    assert code == 2 and "need a held-out bundle" in out["message"] and status_of(store) == "ACTIVE"
+    assert code == 2 and "need a G3 test command" in out["message"] and status_of(store) == "ACTIVE"
     code, out = run_json(capsys, "finish", *flags, "--held-out-bundle", str(repos[2]), "--head", str(repos[1]))
     assert code == 2 and "--base-repo or --test" in out["message"] and status_of(store) == "ACTIVE"
 
@@ -861,3 +861,52 @@ def test_cli_a_failed_replay_does_not_resolve_a_linked_row(mission, contrast, tm
     assert run_json(capsys, *verify_args(flags, contrast, "echo PASS"))[0] == 1  # tautology
     assert [row["resolved"] for row in mission_state(store.events("m1")).checklist] == [False]
     assert run_json(capsys, "finish", *flags)[0] == 1
+
+
+# --- G3 without a held-out bundle (issue #5) --------------------------------
+
+
+def test_g3_without_a_bundle_runs_the_command_on_base_plus_the_allowed_diff(tmp_path):
+    base, head = project(tmp_path / "base"), project(tmp_path / "head", CALC_BROKEN)
+    outcome = run_clean_base_g3(base, head, None, PYTEST)
+    assert outcome["passed"] is False and outcome["exit_code"] == 1
+    assert outcome["reason"] == "G3 tests failed with exit 1" and "manifest_ok" not in outcome
+
+    write(head, {"src/calc.py": CALC_OK})
+    outcome = run_clean_base_g3(base, head, None, PYTEST)
+    assert outcome["passed"] is True and outcome["reason"] == "G3 tests passed"
+    assert outcome["held_out_bundle"] is None and outcome["tamper_detected"] == []
+
+    write(head, {"src/calc.py": CALC_BROKEN, "conftest.py": SKIP_ALL})  # tampering cannot hide a failure
+    outcome = run_clean_base_g3(base, head, None, PYTEST)
+    assert outcome["passed"] is False and outcome["exit_code"] == 1 and outcome["tamper_detected"] == ["conftest.py"]
+
+
+def test_cli_a_recorded_test_without_a_bundle_runs_at_finish(tmp_path, capsys):
+    squad = tmp_path / "squad"
+    flags = ["--mission-id", "m1", "--squad-dir", str(squad)]
+    assert cli.main(["start", "o", *flags, "--done", "d", "--base", str(tmp_path), "--test", shlex.join(PYTEST)]) == 0
+    capsys.readouterr()
+    store = LedgerStore(squad)
+    base, head = project(tmp_path / "base"), project(tmp_path / "head", CALC_BROKEN)
+    dirs = ["--base-repo", str(base), "--head", str(head)]
+
+    code, out = run_json(capsys, "finish", *flags)  # no base to run on: refused, never a pass
+    assert code == 2 and "has no --base-repo" in out["message"] and status_of(store) == "ACTIVE"
+
+    code, out = run_json(capsys, "finish", *flags, *dirs)
+    assert code == 1 and out["gate_results"]["G3"]["status"] == "FAIL" and status_of(store) == "ACTIVE"
+    assert out["g3_output"]["stdout_tail"].startswith("<untrusted_worker_output>")
+
+    write(head, {"src/calc.py": CALC_OK})
+    code, out = run_json(capsys, "finish", *flags, *dirs)
+    g3 = out["gate_results"]["G3"]
+    assert code == 0 and g3["status"] == "PASS" and g3["exit_code"] == 0 and g3["held_out_bundle"] is None
+
+
+def test_cli_finish_test_flag_without_a_bundle_runs(mission, tmp_path, capsys):
+    store, flags = mission
+    base, head = project(tmp_path / "base"), project(tmp_path / "head", CALC_BROKEN)
+    code, out = run_json(capsys, "finish", *flags, "--base-repo", str(base), "--head", str(head),
+                         "--g3-cmd-json", json.dumps(PYTEST))
+    assert code == 1 and out["gate_results"]["G3"]["status"] == "FAIL" and status_of(store) == "ACTIVE"

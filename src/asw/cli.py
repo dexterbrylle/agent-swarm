@@ -129,7 +129,7 @@ DEFAULT_SESSION = "agent-swarm"
 EXIT_OK, EXIT_GATE_BLOCKED, EXIT_ERROR = 0, 1, 2
 BUNDLE_PIN = "held_out_bundle_sha256"
 G3_PERSISTED = (
-    "passed", "exit_code", "reason", "tamper_detected", "manifest_ok", "manifest_sha256",
+    "passed", "exit_code", "reason", "tamper_detected", "manifest_ok", "manifest_sha256", "held_out_bundle",
     "base_sha", "head_sha",
 )
 
@@ -931,19 +931,19 @@ def _allowed_prefixes(given: list[str], config_path: str | None) -> tuple[str, .
 def _g3_settings(args: argparse.Namespace, defaults: Mapping[str, Any]) -> dict[str, Any] | None:
     """Base, head, bundle, command, timeout and prefixes for G3: the flags, else the mission's defaults.
 
-    None when no held-out bundle is recorded or given. Once one is, every part must resolve.
+    None only when no held-out bundle and no test command is recorded or given. Once either is,
+    every part but the bundle must resolve: a configured G3 command always runs, bundle or not.
     """
     bundle = args.held_out_bundle or defaults.get("held_out_bundle")
     if args.test is not None and args.g3_cmd_json is not None:
         raise ValueError("Give --test or --g3-cmd-json, not both")
     refuse_secret_command("--test", args.test)
     refuse_secret_command("--g3-cmd-json", args.g3_cmd_json)
-    if bundle is None:
-        given = [flag for flag, value in (("--base-repo", args.base_repo), ("--head", args.head_repo),
-                                          ("--test", args.test), ("--g3-cmd-json", args.g3_cmd_json))
+    if bundle is None and args.test is None and args.g3_cmd_json is None and not defaults.get("g3_cmd"):
+        given = [flag for flag, value in (("--base-repo", args.base_repo), ("--head", args.head_repo))
                  if value is not None]
         if given:
-            raise ValueError(f"{', '.join(given)} need a held-out bundle (--held-out-bundle or asw start --held-out)")
+            raise ValueError(f"{', '.join(given)} need a G3 test command (--test, or asw start --test)")
         return None
     if args.g3_cmd_json is not None:
         command = json.loads(args.g3_cmd_json)
@@ -959,7 +959,8 @@ def _g3_settings(args: argparse.Namespace, defaults: Mapping[str, Any]) -> dict[
     head = args.head_repo or str(git_toplevel(Path.cwd()) or Path.cwd().resolve())
     missing = [name for name, value in (("--base-repo", base), ("--test", command)) if not value]
     if missing:
-        raise ValueError(f"G3 is configured by the held-out bundle but has no {' or '.join(missing)}")
+        source = "the held-out bundle" if bundle is not None else "the test command"
+        raise ValueError(f"G3 is configured by {source} but has no {' or '.join(missing)}")
     # --allowed-prefix, else [verify] of a --config given here, else as recorded at start.
     if args.allowed_prefix or args.config or not defaults.get("allowed_prefixes"):
         prefixes = _allowed_prefixes(args.allowed_prefix, args.config or defaults.get("config"))
@@ -1213,7 +1214,7 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
     defaults = state.defaults
     _, _, env_policy = _resolve_mission_config(args, defaults)
     settings = _g3_settings(args, defaults)
-    digest = bundle_digest(Path(settings["bundle"])) if settings is not None else None
+    digest = bundle_digest(Path(settings["bundle"])) if settings is not None and settings["bundle"] else None
     with store.transaction() as tx:
         state = _state_in(tx, args.mission_id)
         if state.status != "ACTIVE":
@@ -1238,7 +1239,8 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
         )
         # Clean-base G3 itself refuses to run anything unless G1 passed.
         full = run_clean_base_g3(
-            Path(settings["base"]), Path(settings["head"]), Path(settings["bundle"]), settings["command"],
+            Path(settings["base"]), Path(settings["head"]),
+            Path(settings["bundle"]) if settings["bundle"] else None, settings["command"],
             g1_result=g1, timeout_s=settings["timeout"], expected_manifest_sha256=pin,
             allowed_diff_prefixes=settings["prefixes"], env_policy=env_policy,
         )
@@ -2841,7 +2843,9 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="held-out file or directory to lock and pin (repeatable)")
     start.add_argument("--held-out-root", metavar="DIR", help="what --held-out paths are relative to")
     start.add_argument("--bundle-dir", metavar="DIR", help="where the locked bundle goes")
-    start.add_argument("--test", metavar="CMD", help="the held-out test command G3 runs (refused if it contains a credential)")
+    start.add_argument("--test", metavar="CMD",
+                       help="the test command G3 runs at finish, with the held-out bundle if there is one "
+                            "(refused if it contains a credential)")
     start.add_argument("--test-timeout", type=float, default=120.0, metavar="S")
     start.add_argument("--allowed-prefix", action="append", default=[],
                        help="directory prefix or exact file path G3 takes from the head "

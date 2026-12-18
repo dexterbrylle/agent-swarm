@@ -100,7 +100,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 
 1. **G1 Liveness.** No `SPAWNING` or `RUNNING` workers in the ledger and no live mission process groups.
 2. **G2 Coverage.** Every required checklist row is resolved and no claim is `INCONCLUSIVE`.
-3. **G3 Integrity.** The held-out tests run on a clean copy of base plus only the paths allowed by `--allowed-prefix`. Any change to runner files (`conftest.py`, `pyproject.toml`, `.pth`, symlinks) fails.
+3. **G3 Integrity.** The held-out tests run on a clean copy of base plus only the paths allowed by `--allowed-prefix`. Without a held-out bundle, the `--test` command runs the same way; a recorded command is never skipped. Any change to runner files (`conftest.py`, `pyproject.toml`, `.pth`, symlinks) fails.
 4. **G4 Evidence.** Every `VERIFIED` claim has an `asw verify` event with base-versus-head replay or a SHA-256 artifact hash and pinned time window. The latest verification wins.
 
 ## Invariants
