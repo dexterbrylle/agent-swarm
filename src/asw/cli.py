@@ -1845,7 +1845,8 @@ def _record_if_current(
 
 def cmd_collect(args: argparse.Namespace) -> int:
     """Wait for a worker, then record its result (``WORKER_COMPLETE``) or its failure (``WORKER_FAIL``)."""
-    from asw.spawn import discard_launch_capture
+    from asw.guard import AnomalyFlag
+    from asw.spawn import discard_launch_capture, strip_unknown_result_keys
     validate_role(args.role)
     if sum(bool(x) for x in (args.fail is not None, args.result_file is not None, args.no_block)) > 1:
         raise ValueError("Give at most one of --fail, --result-file and --no-block")
@@ -1882,24 +1883,32 @@ def cmd_collect(args: argparse.Namespace) -> int:
     def current_details() -> dict[str, Any]:
         return mission_state(store.events(args.mission_id)).workers.get(args.role, {}).get("details", {})
 
+    def dropped_key_flags(names: list[str]) -> list[Any]:
+        return [AnomalyFlag("unknown_key_dropped", "LOW",
+                            "Worker result contained keys outside the contract; dropped.", name)
+                for name in names]
+
     def guarded_result(token: Any, bound_log: Any) -> tuple[Any, list[str]]:
         def reject_constant(name: str) -> None:
             raise ValueError(f"Non-finite number in result file: {name}")
 
+        dropped: list[str] = []
         if args.result_file is None:
             _, data, _, _ = collect_worker_result(
                 store, args.mission_id, args.role, squad_dir=args.squad_dir,
-                spawn_token=token, log_path=bound_log)
+                spawn_token=token, log_path=bound_log, dropped_keys=dropped)
         else:
             if not same_launch(current_details(), token, bound_log):
                 raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
-            data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
-            tokens, cost = host_usage(store, args.mission_id, args.role)
+            raw = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
+            data, dropped = strip_unknown_result_keys(raw) if isinstance(raw, dict) else (raw, [])
+            tokens, cost = host_usage(store, args.mission_id, args.role, token, bound_log)
             if not same_launch(current_details(), token, bound_log):
                 raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
             if isinstance(data, dict) and (tokens or cost):
                 data = {**data, "tokens_used": tokens, "cost_usd": cost}
         result, flags = guard_worker_result(data)
+        flags.extend(dropped_key_flags(dropped))
         if result.role != args.role:
             raise ValueError(f"Result role {result.role!r} does not match role {args.role!r}")
         redacted_result, _ = redact_data(result)
@@ -1908,7 +1917,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     def fail_payload(reason: str, token: Any, bound_log: Any) -> dict[str, Any]:
         tokens, cost = 0, 0
         if same_launch(current_details(), token, bound_log):
-            tokens, cost = host_usage(store, args.mission_id, args.role)
+            tokens, cost = host_usage(store, args.mission_id, args.role, token, bound_log)
             if not same_launch(current_details(), token, bound_log):
                 tokens, cost = 0, 0
         return {"reason": redact_text(reason),

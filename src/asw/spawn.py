@@ -50,11 +50,14 @@ from asw.redact import (
 )
 from asw.schema import (
     BudgetConfig,
+    ClaimRecord,
     EnforcementGrade,
     EventType,
+    EvidenceRecord,
     LedgerEvent,
     MissionState,
     WORKER_RESULT_JSON_SCHEMA,
+    WorkerResult,
     WorkerRunState,
 )
 from asw.store import (
@@ -690,6 +693,48 @@ def _reject_constant(name: str) -> None:
 _OBJECT_START = re.compile(r"^[ \t]*\{", re.MULTILINE)
 _FENCE = re.compile(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n```\s*$", re.DOTALL)
 _RESULT_KEYS = ("role", "status", "summary")
+_RESULT_SCHEMA_KEYS = frozenset(item.name for item in dataclasses.fields(WorkerResult))
+_CLAIM_SCHEMA_KEYS = frozenset(item.name for item in dataclasses.fields(ClaimRecord))
+_EVIDENCE_SCHEMA_KEYS = frozenset(item.name for item in dataclasses.fields(EvidenceRecord))
+
+
+class _ResultDict(dict):
+    """A result dict that remembers the unknown keys removed from what the worker wrote."""
+
+    def __init__(self, *args: Any, dropped_keys: Iterable[str] = (), **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.dropped_keys = list(dropped_keys)
+
+
+def strip_unknown_result_keys(data: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Drop keys outside the WorkerResult/ClaimRecord/EvidenceRecord contract; return their paths."""
+    dropped: list[str] = []
+
+    def keep(mapping: dict[str, Any], allowed: frozenset[str], path: str) -> dict[str, Any]:
+        clean = {}
+        for key, value in mapping.items():
+            if key not in allowed:
+                dropped.append(f"{path}{key}")
+                continue
+            clean[key] = value
+        return clean
+
+    clean = keep(data, _RESULT_SCHEMA_KEYS, "")
+    claims = clean.get("claims")
+    if isinstance(claims, list):
+        cleaned_claims = []
+        for index, claim in enumerate(claims):
+            if not isinstance(claim, dict):
+                cleaned_claims.append(claim)
+                continue
+            claim_path = f"claims[{index}]."
+            clean_claim = keep(claim, _CLAIM_SCHEMA_KEYS, claim_path)
+            evidence = clean_claim.get("evidence")
+            if isinstance(evidence, dict):
+                clean_claim["evidence"] = keep(evidence, _EVIDENCE_SCHEMA_KEYS, f"{claim_path}evidence.")
+            cleaned_claims.append(clean_claim)
+        clean["claims"] = cleaned_claims
+    return clean, dropped
 
 
 def _json_objects(text: str, *, anywhere: bool = False) -> list[dict[str, Any]]:
@@ -714,9 +759,15 @@ def _json_objects(text: str, *, anywhere: bool = False) -> list[dict[str, Any]]:
 
 
 def _result_dict(value: Any) -> dict[str, Any] | None:
-    """A ``WorkerResult``-shaped dict from a dict, or from JSON text (fenced, or inside prose)."""
+    """A ``WorkerResult``-shaped dict from a dict, or from JSON text (fenced, or inside prose).
+
+    Keys outside the result schema are dropped here, keeping only their paths for anomaly flags.
+    """
     if isinstance(value, dict):
-        return value if all(key in value for key in _RESULT_KEYS) else None
+        if not all(key in value for key in _RESULT_KEYS):
+            return None
+        clean, dropped = strip_unknown_result_keys(value)
+        return _ResultDict(clean, dropped_keys=dropped)
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -730,7 +781,8 @@ def _result_dict(value: Any) -> dict[str, Any] | None:
             start = text.find("{", start + 1)
             continue
         if isinstance(parsed, dict) and all(key in parsed for key in _RESULT_KEYS):
-            found = parsed
+            clean, dropped = strip_unknown_result_keys(parsed)
+            found = _ResultDict(clean, dropped_keys=dropped)
         start = text.find("{", end)
     return found
 
@@ -853,8 +905,13 @@ def extract_host_result_and_usage(
             result, tokens, cost = retry, retry_tokens, retry_cost
     if result is None:
         return None, tokens, cost
-    result = {k: v for k, v in result.items() if k not in ("tokens_used", "cost_usd")}
-    return {**result, "tokens_used": tokens, "cost_usd": cost}, tokens, cost
+    return _result_with_host_usage(result, tokens, cost), tokens, cost
+
+
+def _result_with_host_usage(result: dict[str, Any], tokens: int, cost: float) -> dict[str, Any]:
+    dropped = list(getattr(result, "dropped_keys", ()))
+    clean = {k: v for k, v in result.items() if k not in ("tokens_used", "cost_usd")}
+    return _ResultDict({**clean, "tokens_used": tokens, "cost_usd": cost}, dropped_keys=dropped)
 
 
 # Pi repeats large snapshots in its compact JSONL progress events. Only completed
@@ -890,7 +947,7 @@ def _read_host_output(harness: str, path: Path) -> tuple[dict[str, Any] | None, 
     if harness == "pi" and (messages := _pi_messages(path)):
         result, tokens, cost = _pi_result(messages)
         if result is not None:
-            result = {**result, "tokens_used": tokens, "cost_usd": cost}
+            result = _result_with_host_usage(result, tokens, cost)
         return result, tokens, cost
     return extract_host_result_and_usage(
         harness, path.read_text(encoding="utf-8", errors="replace"),
@@ -903,7 +960,7 @@ _UNSET = object()
 
 def collect_worker_result(
     store: LedgerStore, mission_id: str, role: str, *, squad_dir: Path | None = None,
-    spawn_token: Any = _UNSET, log_path: Any = _UNSET,
+    spawn_token: Any = _UNSET, log_path: Any = _UNSET, dropped_keys: list[str] | None = None,
 ) -> tuple[Path, dict[str, Any], int, float]:
     """Read ``role``'s recorded output, and write ``<mission>/results/<role>.json`` from this process.
 
@@ -947,6 +1004,11 @@ def collect_worker_result(
             result, tokens, cost = extract_host_result_and_usage(harness, "", codex_output_path=codex_file)
         if result is None:
             raise ValueError(f"No WorkerResult JSON found in the output of {role}; pass --result-file")
+        dropped = list(getattr(result, "dropped_keys", ()))
+        result, more_dropped = strip_unknown_result_keys(result)
+        dropped.extend(more_dropped)
+        if dropped_keys is not None:
+            dropped_keys.extend(dropped)
         result, _ = redact_data(result)
         path = ledger_path(squad_dir or store.squad_dir, mission_id, "results") / f"{role}.json"
         # Hold the ledger write lock across the current-launch check and publication, so a relaunch
@@ -963,7 +1025,7 @@ def collect_worker_result(
 
 
 def host_usage(
-    store: LedgerStore, mission_id: str, role: str, *, spawn_token: Any = _UNSET, log_path: Any = _UNSET
+    store: LedgerStore, mission_id: str, role: str, spawn_token: Any = _UNSET, log_path: Any = _UNSET
 ) -> tuple[int, float]:
     """Spend observed in ``role``'s CLI output; ``(0, 0.0)`` when there is none to read."""
     try:
