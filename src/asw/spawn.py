@@ -110,6 +110,7 @@ class WaitOutcome:
     stalled: bool
     elapsed_s: float
     log_path: Path
+    ownership_unknown: bool = False
 
 
 # Children of this process, kept so that exited ones can be reaped (a zombie looks alive).
@@ -375,8 +376,13 @@ def live_processes(events: list[LedgerEvent], role: str | None = None) -> list[d
 
 
 def end_processes(events: list[LedgerEvent], role: str | None = None) -> None:
-    """Kill every process group these launches left, then report any whose identity is unknown."""
-    unknown: list[str] = []
+    """Kill every process group these launches left, then report any that failed or are unknown."""
+    errors: list[str] = []
+
+    def record(message: str) -> None:
+        if message not in errors:
+            errors.append(message)
+
     for process in recorded_processes(events):
         if role not in (None, process["role"]):
             continue
@@ -384,16 +390,24 @@ def end_processes(events: list[LedgerEvent], role: str | None = None) -> None:
         try:
             owned = owns_group(*identity)
         except _UnknownOwner as exc:
-            message = str(exc)
-            if message not in unknown:
-                unknown.append(message)
+            record(str(exc))
             continue
-        if owned:
+        if not owned:
+            continue
+        try:
             kill_process_group(process["pgid"])
-            if owns_group(*identity):
-                raise RuntimeError(f"Process group {process['pgid']} survived SIGKILL; not reaped")
-    if unknown:
-        raise RuntimeError("; ".join(unknown))
+        except (OSError, ValueError, RuntimeError) as exc:
+            record(redact_text(str(exc)))
+            continue
+        try:
+            survived = owns_group(*identity)
+        except _UnknownOwner as exc:
+            record(str(exc))
+            continue
+        if survived:
+            record(f"Process group {process['pgid']} survived SIGKILL; not reaped")
+    if errors:
+        raise RuntimeError("; ".join(errors))
 
 
 def _signal_group(pgid: int, signum: int) -> bool:
@@ -1477,9 +1491,7 @@ def wait_worker(
     proc = proc or _CHILDREN.get(record.pid)
     start = time.monotonic()
     pid_start = record.pid_start
-    if pid_start is None and not proc:  # older records: sample now
-        initial = _process_info(record.pid)
-        pid_start = initial[1] if initial else None
+    ownership_unknown = False
 
     signature = _log_signature(record.log_path)
     # Silence before this call counts too: date the last output from the log's mtime.
@@ -1494,11 +1506,13 @@ def wait_worker(
         return not is_pid_alive(record.pid)
 
     def group_owned() -> bool:
+        nonlocal ownership_unknown
         try:
             return owns_group(record.pid, record.pgid, pid_start, record.spawn_token)
         except _UnknownOwner:
             if pid_start is None and not record.spawn_token:
-                return False  # a legacy row has no identity to check; leave it alone
+                ownership_unknown = True  # legacy row: no identity to check; leave it alone
+                return False
             raise
 
     timed_out = stalled = False
@@ -1529,6 +1543,7 @@ def wait_worker(
         stalled=stalled,
         elapsed_s=time.monotonic() - start,
         log_path=record.log_path,
+        ownership_unknown=ownership_unknown,
     )
 
 

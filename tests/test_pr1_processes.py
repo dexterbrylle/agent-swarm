@@ -533,3 +533,179 @@ def test_p1a_manual_and_cleanup_paths_keep_relaunched_capture(tmp_path, monkeypa
     state = spawn.mission_state(store.events("m1"))
     assert state.workers["coder"]["state"] == "RUNNING"
     assert state.workers["coder"]["details"]["spawn_token"] == "new-token"
+
+
+# --- second-round residuals --------------------------------------------------
+
+
+def test_p02_wait_worker_leaves_untracked_legacy_group_alive_and_reports_unknown_ownership(tmp_path):
+    proc = live_group(None)
+    log = tmp_path / "legacy.log"
+    log.write_text("")
+    record = spawn.SpawnRecord("m1", "coder", None, "claude", "openai", proc.pid, proc.pid, (),
+                               log, tmp_path / "brief.md")
+    try:
+        outcome = spawn.wait_worker(record, wall_timeout_s=0.1, poll_interval_s=0.01)
+        assert proc.poll() is None, "wait_worker killed a group whose ownership it could not establish"
+        assert outcome.timed_out and outcome.ownership_unknown
+        assert spawn.is_group_alive(proc.pid)
+    finally:
+        kill_group(proc)
+
+
+@pytest.mark.parametrize("fault", ["survivor", "unknown"])
+def test_p02_end_processes_ends_remaining_owned_groups_before_reporting_error(tmp_path, monkeypatch, fault):
+    store = new_store(tmp_path)
+    first = live_group(f"owned-{fault}-first")
+    second = live_group(f"owned-{fault}-second")
+    spawn._CHILDREN[first.pid] = first
+    spawn._CHILDREN[second.pid] = second
+    for proc, token in ((first, "t-first"), (second, "t-second")):
+        store.append("m1", EventType.WORKER_RUNNING,
+                     {"pid": proc.pid, "pgid": proc.pid, "pid_start": spawn._process_info(proc.pid)[1],
+                      "spawn_token": token}, "coder")
+    real_kill, real_owns = spawn.kill_process_group, spawn.owns_group
+    first_rechecks = [0]
+
+    def kill(pgid, *args, **kwargs):
+        if fault == "survivor" and pgid == first.pid:
+            return
+        return real_kill(pgid, *args, **kwargs)
+
+    def owns(pid, pgid, pid_start, token=None):
+        if fault == "unknown" and pid == first.pid:
+            first_rechecks[0] += 1
+            if first_rechecks[0] > 1:
+                raise spawn._UnknownOwner(
+                    f"Cannot confirm identity of process group {pgid}; inspect and end it by hand")
+        return real_owns(pid, pgid, pid_start, token)
+
+    monkeypatch.setattr(spawn, "kill_process_group", kill)
+    monkeypatch.setattr(spawn, "owns_group", owns)
+    try:
+        with pytest.raises(RuntimeError, match="survived|identity|by hand"):
+            spawn.end_processes(store.events("m1"), "coder")
+        if fault == "survivor":
+            assert first.poll() is None
+        else:
+            assert first.poll() is not None
+        assert second.poll() is not None, "an owned group after the failing one was left running"
+    finally:
+        kill_group(first)
+        kill_group(second)
+
+
+class CompletingHerdr(FakeHerdr):
+    def __init__(self, screen: str, exit_code: int = 0) -> None:
+        super().__init__()
+        self.screen = screen
+        self.exit_code = exit_code
+
+    def __call__(self, command, **kwargs):
+        assert command[0] == "herdr-core" and kwargs["timeout"] > 0
+        if command[1] == "read":
+            self.calls.append(["read", *command[2:]])
+            return self.ok({"text": self.screen, "complete": True, "how": "screen"})
+        if command[1] == "wait":
+            self.calls.append(["wait", *command[2:]])
+            return self.ok({"terminal": command[2], "ended": True, "reason": "exit",
+                            "exit_code": self.exit_code})
+        return super().__call__(command, **kwargs)
+
+
+def test_p2r_fail_keeps_capture_when_terminal_kill_fails(tmp_path, monkeypatch, capsys):
+    real_kill = herdr.kill_and_remove_terminal
+    store = new_store(tmp_path)
+    hc = FakeHerdr()
+    monkeypatch.setattr(herdr, "_RUNNER", hc)
+    record = herdr_launch(store, tmp_path, hc)
+    capture = spawn.codex_capture_path_for(record.log_path)
+    capture.parent.mkdir(parents=True, exist_ok=True)
+    capture.write_text("raw capture")
+
+    def refuse(*args, **kwargs):
+        raise herdr.HerdrError("terminal kill refused")
+
+    monkeypatch.setattr(herdr, "kill_and_remove_terminal", refuse)
+    code = cli.main(["collect", "--squad-dir", str(store.squad_dir), "--mission-id", "m1",
+                     "coder", "--fail", "stopped"])
+    out = json.loads(capsys.readouterr().out)
+    assert code != 0 and out["cleanup_error"]
+    assert capture.parent.is_dir(), "capture was deleted although the terminal kill failed"
+    assert record.terminal_id in hc.terminals
+
+    monkeypatch.setattr(herdr, "kill_and_remove_terminal", real_kill)
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    ok_store = new_store(ok_dir)
+    ok_hc = FakeHerdr()
+    monkeypatch.setattr(herdr, "_RUNNER", ok_hc)
+    ok_record = herdr_launch(ok_store, ok_dir, ok_hc)
+    ok_capture = spawn.codex_capture_path_for(ok_record.log_path)
+    ok_capture.parent.mkdir(parents=True, exist_ok=True)
+    ok_capture.write_text("raw capture")
+    code = cli.main(["collect", "--squad-dir", str(ok_store.squad_dir), "--mission-id", "m1",
+                     "coder", "--fail", "stopped"])
+    capsys.readouterr()
+    assert code == 0 and not ok_capture.parent.exists(), "confirmed terminal still kept its capture"
+
+
+def test_p2r_normal_collect_discards_capture_after_completion(tmp_path, monkeypatch, capsys):
+    store = new_store(tmp_path)
+    hc = CompletingHerdr(json.dumps(PASS))
+    monkeypatch.setattr(herdr, "_RUNNER", hc)
+    record = herdr_launch(store, tmp_path, hc)
+    capture = spawn.codex_capture_path_for(record.log_path)
+    capture.parent.mkdir(parents=True, exist_ok=True)
+    capture.write_text("raw capture")
+    code = cli.main(["collect", "--squad-dir", str(store.squad_dir), "--mission-id", "m1", "coder"])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["state"] == "COMPLETED"
+    assert not capture.parent.exists(), "completed launch kept its raw capture"
+
+    real_kill = herdr.kill_and_remove_terminal
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    live_store = new_store(live_dir)
+    live_hc = CompletingHerdr(json.dumps(PASS))
+    monkeypatch.setattr(herdr, "_RUNNER", live_hc)
+    live_record = herdr_launch(live_store, live_dir, live_hc)
+    live_capture = spawn.codex_capture_path_for(live_record.log_path)
+    live_capture.parent.mkdir(parents=True, exist_ok=True)
+    live_capture.write_text("raw capture")
+
+    def refuse(*args, **kwargs):
+        raise herdr.HerdrError("terminal kill refused")
+
+    monkeypatch.setattr(herdr, "kill_and_remove_terminal", refuse)
+    code = cli.main(["collect", "--squad-dir", str(live_store.squad_dir), "--mission-id", "m1", "coder"])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["state"] == "COMPLETED" and out["herdr_cleanup"]["error"]
+    assert live_capture.parent.is_dir(), "capture was deleted while its terminal was still alive"
+    monkeypatch.setattr(herdr, "kill_and_remove_terminal", real_kill)
+
+
+@pytest.mark.parametrize("flags", [["--wall-timeout", "0.1"], ["--stall", "0.05"]])
+def test_p2r_timeout_and_stall_collect_discard_capture(tmp_path, monkeypatch, capsys, flags):
+    store = new_store(tmp_path)
+    hc = FakeHerdr()
+    monkeypatch.setattr(herdr, "_RUNNER", hc)
+    record = herdr_launch(store, tmp_path, hc)
+    capture = spawn.codex_capture_path_for(record.log_path)
+    capture.parent.mkdir(parents=True, exist_ok=True)
+    capture.write_text("raw capture")
+    real_record = cli._record_if_current
+    seen_before_record: list[bool] = []
+
+    def observe(store_, args_, token, event_type, payload):
+        if event_type is EventType.WORKER_FAIL:
+            seen_before_record.append(capture.parent.is_dir())
+        return real_record(store_, args_, token, event_type, payload)
+
+    monkeypatch.setattr(cli, "_record_if_current", observe)
+    code = cli.main(["collect", "--squad-dir", str(store.squad_dir), "--mission-id", "m1", "coder",
+                     *flags, "--poll-interval", "0.01"])
+    out = json.loads(capsys.readouterr().out)
+    assert code != 0 and out["outcome"] == "failed"
+    assert seen_before_record == [True], "capture was deleted before the failure was recorded"
+    assert not capture.parent.exists(), "failed launch kept its raw capture"
