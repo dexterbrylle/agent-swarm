@@ -12,13 +12,15 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
 from _isolation import git_ceiling  # noqa: F401
-from asw import cli
-from asw.schema import EventType
+from asw import cli, schema, spawn
+from asw.schema import EventType, MissionState
 from asw.spawn import mission_state
 from asw.store import LedgerStore
 
@@ -198,3 +200,204 @@ def test_or_spawn_write_rolls_back_a_worktree_when_finish_commits_first(
     assert not tree.exists()
     listing = git(repo, "worktree", "list", "--porcelain")
     assert str(tree.resolve()) not in listing and str(tree) not in listing
+
+
+def test_wt_prune_refuses_a_symlink_at_the_managed_path(tmp_path, capsys):
+    repo = make_repo(tmp_path / "repo")
+    trees = tmp_path / "trees"
+    config = write_config(tmp_path, trees)
+    squad = start_mission(capsys, tmp_path, repo, config)
+    code, spawned = run(capsys, "spawn", "coder", "do it", "--write", "--provider", "anthropic",
+                        "--model", "m", "--command-json", quick(), "--squad-dir", squad,
+                        "--mission-id", "m1", "--config", config)
+    assert code == 0, spawned
+    tree = Path(spawned["work_dir"])
+    code, collected = run(capsys, "collect", "coder", "--fail", "done", "--squad-dir", squad,
+                          "--mission-id", "m1")
+    assert code == 0, collected
+
+    saved_parent = tree.parent / "saved"
+    saved_parent.mkdir()
+    saved = saved_parent / "coder"
+    git(repo, "worktree", "move", str(tree), str(saved))
+    (saved / "keep.txt").write_text("precious\n", encoding="utf-8")
+    git(saved, "add", "keep.txt")
+    git(saved, "commit", "-qm", "keep")
+    os.symlink(saved, tree)
+
+    code, finished = run(capsys, "finish", "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0 and finished["status"] == "FINISHED", finished
+    assert (saved / "keep.txt").read_text() == "precious\n"
+    assert tree.is_symlink()
+    assert str(tree) not in finished["pruned"]
+    assert any(item["path"] == str(tree) for item in finished["prune_skipped"])
+    assert finished["prune_errors"] == []
+
+
+def test_ho_concurrent_amend_waits_for_mission_lock(tmp_path, capsys, monkeypatch):
+    repo = make_repo(tmp_path / "repo")
+    trees = tmp_path / "trees"
+    config = write_config(tmp_path, trees)
+    bundle_dir = tmp_path / "bundles" / "held-out"
+    squad = start_mission(capsys, tmp_path, repo, config, f"Check {bundle_dir}",
+                          f"done when {bundle_dir} passes", "--max-usd", "100")
+
+    amend_threads: list[threading.Thread] = []
+    tried_lock = threading.Event()
+    amend_done = threading.Event()
+    amend_result: dict[str, object] = {}
+    amend_output: list[dict] = []
+    real_lock = cli._mission_lock
+    real_make = cli._make_worker_worktree
+    real_emit = cli._emit
+    real_spawn = cli.spawn_worker
+
+    def lock_wrapper(store, mission_id, **kwargs):
+        if threading.current_thread() in amend_threads:
+            tried_lock.set()
+        return real_lock(store, mission_id, **kwargs)
+
+    monkeypatch.setattr(cli, "_mission_lock", lock_wrapper)
+
+    def emit_by_thread(data):
+        if threading.current_thread() in amend_threads:
+            amend_output.append(data)
+        else:
+            real_emit(data)
+
+    monkeypatch.setattr(cli, "_emit", emit_by_thread)
+
+    def run_amend() -> None:
+        try:
+            amend_result["code"] = cli.main([
+                "start", "--amend", "--held-out", "held.txt", "--bundle-dir", str(bundle_dir),
+                "--max-usd", "1.0", "--squad-dir", str(squad), "--mission-id", "m1",
+                "--config", str(config),
+            ])
+        finally:
+            amend_done.set()
+
+    def make_with_amend(*args, **kwargs):
+        thread = threading.Thread(target=run_amend)
+        amend_threads.append(thread)
+        thread.start()
+        if tried_lock.wait(2.0):
+            assert not amend_done.is_set(), "amend committed while spawn held _mission_lock"
+        else:  # an amend that ignores the lock finishes before spawn continues
+            amend_done.wait(5.0)
+        return real_make(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_make_worker_worktree", make_with_amend)
+    seen: dict[str, object] = {}
+
+    def capture(store, mission_id, policy, prompt, work_dir, **kwargs):
+        seen["prompt"] = prompt
+        seen["limits"] = kwargs.get("limits")
+        return real_spawn(store, mission_id, policy, prompt, work_dir, **kwargs)
+
+    monkeypatch.setattr(cli, "spawn_worker", capture)
+    try:
+        code, out = run(capsys, "spawn", "coder", f"look at {bundle_dir}", "--write",
+                        "--provider", "anthropic", "--model", "m", "--command-json", quick(),
+                        "--squad-dir", squad, "--mission-id", "m1", "--config", config)
+        assert amend_threads, "amend hook did not run"
+        amend_threads[0].join(timeout=10.0)
+        assert not amend_threads[0].is_alive()
+        assert code == 0, out
+        assert amend_result.get("code") != 0, amend_output
+        events = LedgerStore(squad).events("m1")
+        assert not any(e.event_type is EventType.MISSION_PLAN
+                       and e.payload.get("held_out_bundle_sha256") for e in events)
+        assert seen["limits"]["remaining_usd"] > 1.0
+    finally:
+        run(capsys, "collect", "coder", "--fail", "done", "--squad-dir", squad, "--mission-id", "m1")
+
+
+def test_or_spawn_write_rolls_back_worktree_when_git_add_fails_after_registering(tmp_path, capsys):
+    repo = make_repo(tmp_path / "repo")
+    trees = tmp_path / "trees"
+    config = write_config(tmp_path, trees)
+    squad = start_mission(capsys, tmp_path, repo, config)
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    code, out = run(capsys, "spawn", "coder", "do it", "--write", "--provider", "anthropic",
+                    "--model", "m", "--command-json", quick(), "--squad-dir", squad,
+                    "--mission-id", "m1", "--config", config)
+    assert code != 0, out
+    assert not any(e.event_type is EventType.WORKER_SPAWNING
+                   for e in LedgerStore(squad).events("m1"))
+    tree = trees / "m1" / "coder"
+    assert not tree.exists()
+    listing = git(repo, "worktree", "list", "--porcelain")
+    assert str(tree) not in listing and str(tree.resolve()) not in listing
+
+
+def test_rm_finish_discards_blocked_capture_reports_failure_and_retries(tmp_path, capsys):
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    log = squad / "m1" / "logs" / "coder-t1.log"
+    capture = spawn.codex_capture_path_for(log)
+    capture.parent.mkdir(parents=True)
+    capture.write_text("synthetic raw output", encoding="utf-8")
+    store.append("m1", EventType.WORKER_SPAWNING,
+                 {"spawn_token": "t1", "harness": "codex", "dispatch_mode": "headless"}, "coder")
+    store.append("m1", EventType.WORKER_RUNNING,
+                 {"spawn_token": "t1", "pid": None, "pgid": None, "log_path": str(log),
+                  "harness": "codex"}, "coder")
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps({
+        "role": "coder", "status": "PASS", "summary": "done", "claims": [],
+        "artifacts": [], "blocked_reason": None,
+    }), encoding="utf-8")
+
+    os.chmod(capture.parent, 0o500)
+    try:
+        code, collected = run(capsys, "collect", "--squad-dir", squad, "--mission-id", "m1",
+                              "coder", "--result-file", result_file)
+    finally:
+        os.chmod(capture.parent, 0o700)
+    assert code == 0, collected
+    assert collected["capture_cleanup"]["discarded"] is False
+    assert capture.is_file()
+
+    os.chmod(capture.parent, 0o500)
+    try:
+        code, finished1 = run(capsys, "finish", "--squad-dir", squad, "--mission-id", "m1")
+    finally:
+        os.chmod(capture.parent, 0o700)
+    assert code == 0 and finished1["status"] == "FINISHED", finished1
+    assert finished1["capture_cleanup"]["discarded"] is False
+    assert any(str(capture.parent) in str(item) for item in finished1["capture_cleanup"]["remaining"])
+    assert capture.is_file()
+
+    code, finished2 = run(capsys, "finish", "--squad-dir", squad, "--mission-id", "m1")
+    assert code == 0 and finished2["status"] == "FINISHED", finished2
+    assert finished2["capture_cleanup"]["discarded"] is True
+    assert not capture.parent.exists()
+
+
+def test_id_claim_id_validation_uses_shared_validator():
+    calls: list[object] = []
+    original = schema.valid_claim_id
+
+    def spy(value):
+        calls.append(value)
+        return original(value)
+
+    schema.valid_claim_id = spy
+    try:
+        with pytest.raises(ValueError):
+            cli.checklist_rows(['{"id": "x", "item": "check", "claim_id": "   "}'])
+        calls.clear()
+        args = Namespace(
+            claim=None, role="coder", claim_id="   ", command_line="true", base_dir=None,
+            head_dir=None, artifact=None, artifact_hash=None, t0=None, t1=None, timeout=10,
+        )
+        with pytest.raises(ValueError):
+            cli._claim_specs(args, MissionState("m1", "o", "d", "investigate"))
+        assert calls == ["   "]
+    finally:
+        schema.valid_claim_id = original
