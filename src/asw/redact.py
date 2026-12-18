@@ -257,9 +257,20 @@ _PEM_BODY = r"(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[A-Za-z0-9,
 _PEM_ONE_LINE = re.compile(r"(?:[ \t]+[A-Za-z0-9+/=]+)*[ \t]*" + PEM_END_RE.pattern)
 _PEM_LONG_RUN = re.compile(r"[^\r\n\\\"']{0,300}?[A-Za-z0-9+/=]{40,}")
 # A header names itself; on its own, "bearer" needs a value with a digit and "basic" one that decodes.
-_AUTH_RE = re.compile(
-    r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(?:Authorization\s{0,8}(?:\\*[\"'])?\s{0,8}[:=]\s{0,8}(?:\\*[\"'])?\s{0,8}"
-    r"(?:Bearer|Basic|Token|ApiKey)\s{1,8}|(Bearer|Basic)\s{1,8}(?=[a-z._~+/-]*[0-9=]))([a-z0-9._~+/=-]{12,})"
+# An explicit Basic/Bearer Authorization header establishes credential context at any value length;
+# Token and ApiKey headers keep the minimum length.
+_AUTH_HEADER_PREFIX = (
+    r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(?:Proxy-)?Authorization"
+    r"\s{0,8}(?:\\*[\"'])?\s{0,8}[:=]\s{0,8}(?:\\*[\"'])?\s{0,8}"
+)
+_AUTH_BASIC_BEARER_HEADER_RE = re.compile(
+    _AUTH_HEADER_PREFIX + r"(?:Bearer|Basic)\s{1,8}([a-z0-9._~+/=-]+)"
+)
+_AUTH_OTHER_HEADER_RE = re.compile(
+    _AUTH_HEADER_PREFIX + r"(?:Token|ApiKey)\s{1,8}([a-z0-9._~+/=-]{12,})"
+)
+_AUTH_STANDALONE_RE = re.compile(
+    r"(?i)(?:(?<![a-z0-9_])|(?<=\\[nrtbf]))(Bearer|Basic)\s{1,8}(?=[a-z._~+/-]*[0-9=])([a-z0-9._~+/=-]{12,})"
 )
 # Not a port in a list, as in ``http://localhost:3000,admin@example.com``.
 _URL_USERINFO_RE = re.compile(r"://(?![^:\s/@]*:[0-9]+,)([^:\s/@\"'<>\\]*:[^@\s/\"'<>]+"
@@ -564,8 +575,12 @@ def _raw_secret_spans(text: str, secrets: tuple[str, ...]) -> list[tuple[int, in
     if "://" in text and "@" in text:
         spans += [m.span(1) for m in _URL_USERINFO_RE.finditer(text)]
     lowered = text.lower()
-    if "bearer" in lowered or "basic" in lowered or "authorization" in lowered:
-        spans += [m.span(2) for m in _AUTH_RE.finditer(text)
+    if "authorization" in lowered:
+        spans += [m.span(1) for m in _AUTH_BASIC_BEARER_HEADER_RE.finditer(text)
+                  if not _NOT_A_VALUE.match(m[1]) and not _MASK.fullmatch(m[1])]
+        spans += [m.span(1) for m in _AUTH_OTHER_HEADER_RE.finditer(text)]
+    if "bearer" in lowered or "basic" in lowered:
+        spans += [m.span(2) for m in _AUTH_STANDALONE_RE.finditer(text)
                   if (m[1] or "").lower() != "basic" or _is_credentials(m[2])]
     if "curl" in lowered or "wget" in lowered:
         spans += _curl_credential_spans(text)
@@ -686,7 +701,7 @@ def _key_kind(key: str) -> str:
     lowered = name.lower()
     if is_sensitive_env_name(name) or lowered in ("x-api-key", "_authtoken"):
         return "credential"
-    return "authorization" if lowered == "authorization" else ""
+    return "authorization" if lowered in ("authorization", "proxy-authorization") else ""
 
 
 def _credential_item(key: Any, item: Any, secrets: tuple[str, ...], *, keep_identifier: bool = False) -> Any:
@@ -883,8 +898,21 @@ _COMMAND_ASSIGNMENT = re.compile(r"-*([A-Za-z_][A-Za-z0-9_-]*)(=|:\s*)(.+)", re.
 
 
 _CURL_USER_OPTIONS = ("--user", "--proxy-user")
-_CURL_SHORT_USER = re.compile(r"-[sSLkvfiIgGOq#]*[uU]")
+# Curl short options that take no argument; any other letter before u/U consumes the rest as its argument.
+_CURL_SHORT_FLAG_OPTIONS = frozenset("aBfgGiIjJklLMnNOpqRsSvVZ012346#:")
 _CURL_COMMAND_NAMES = frozenset({"curl", "wget"})
+
+
+def _curl_short_user_index(part: str) -> int | None:
+    """Index of the user option in a curl short-option cluster, or None when the cluster is not one."""
+    if not part.startswith("-") or part.startswith("--") or len(part) < 2:
+        return None
+    for index, option in enumerate(part[1:], 1):
+        if option in "uU":
+            return index
+        if option not in _CURL_SHORT_FLAG_OPTIONS:
+            return None
+    return None
 
 
 def _curl_password_location(part: str, following: str) -> tuple[int, int, int] | None:
@@ -897,9 +925,12 @@ def _curl_password_location(part: str, following: str) -> tuple[int, int, int] |
             value, which = part[len(option) + 1:], 0
             break
     else:
-        if part.startswith("--") or not (short := _CURL_SHORT_USER.match(part)):
+        if part.startswith("--"):
             return None
-        rest = part[short.end():]
+        short = _curl_short_user_index(part)
+        if short is None:
+            return None
+        rest = part[short + 1:]
         if rest:
             value, which = rest, 0
         else:
