@@ -141,4 +141,9 @@ def scan_untrusted_output(payload: str | dict[str, Any] | WorkerResult) -> list[
 
 def guard_worker_result(data: dict[str, Any]) -> tuple[WorkerResult, list[AnomalyFlag]]:
     result = worker_result_from_dict(data)
+    seen: set[str] = set()
+    for claim in result.claims:
+        if claim.claim_id in seen:
+            raise ValueError(f"Duplicate claim ID: {claim.claim_id!r}")
+        seen.add(claim.claim_id)
     return result, scan_untrusted_output(result)

@@ -4,18 +4,24 @@ worktree_root = "~/.local/share/agent-swarm/worktrees"
 default_lead = "claude"
 dispatch_mode = "headless" # Valid modes: "headless", "herdr-core", and "interactive".
 
+# Environment passed to workers and to replay/G3 runs, by variable name. Values are never stored.
+# [env]
+# passthrough = ["MY_PROJECT_VAR"]        # every worker and every verification run
+# [env.harness]
+# codex = ["MY_CODEX_ONLY_VAR"]           # one worker CLI only
+
 [harnesses]
 anthropic = "claude"
 openai = "codex"
 google = "agy"
-deepseek = "pi"
+pi = "pi"
 
 # --- Default model & effort per role ----------------------------------------
 
 [roles.lead]
 provider_family = "anthropic"
 model = "claude-opus-5-5"
-effort = "high"
+effort = "medium"
 
 [roles.scout]
 provider_family = "anthropic"
@@ -23,22 +29,22 @@ model = "claude-sonnet-5-5"
 effort = "medium"
 
 [roles.worker]
-provider_family = "anthropic"
-model = "claude-sonnet-5-5"
+provider_family = "pi"
+model = "default"
 effort = "high"
 
 [roles.challenger]
 provider_family = "google"
-model = "gemini-4-neon-high"
-effort = "high"
+model = "gemini-4-neon-medium"
+effort = "medium"
 
 [roles.judge]
-provider_family = "openai"
-model = "gpt-6.2-sol"
-effort = "low"
+provider_family = "google"
+model = "gemini-4-neon-medium"
+effort = "medium"
 
 [panels]
-arena = ["anthropic", "openai", "deepseek"]
+arena = ["anthropic", "openai", "pi"]
 arena_judge = ["google", "anthropic", "openai"]
 interrogate = ["anthropic", "openai", "google"]
 
@@ -80,7 +86,7 @@ effort = "low"
 model = "gemini-4-neon-medium"
 effort = "medium"
 
-[roles.lead.models.deepseek]
+[roles.lead.models.pi]
 model = "default"
 effort = "max"
 
@@ -96,7 +102,7 @@ effort = "medium"
 model = "gemini-4-hydrogen-medium"
 effort = "medium"
 
-[roles.scout.models.deepseek]
+[roles.scout.models.pi]
 model = "default"
 effort = "medium"
 
@@ -109,10 +115,10 @@ model = "gpt-6.2-sol"
 effort = "low"
 
 [roles.worker.models.google]
-model = "gemini-4-hydrogen-high"
+model = "claude-sonnet-5-5-high"
 effort = "high"
 
-[roles.worker.models.deepseek]
+[roles.worker.models.pi]
 model = "default"
 effort = "high"
 
@@ -128,7 +134,7 @@ effort = "low"
 model = "gemini-4-neon-high"
 effort = "high"
 
-[roles.challenger.models.deepseek]
+[roles.challenger.models.pi]
 model = "default"
 effort = "max"
 
@@ -144,6 +150,6 @@ effort = "low"
 model = "gemini-4-neon-high"
 effort = "high"
 
-[roles.judge.models.deepseek]
+[roles.judge.models.pi]
 model = "default"
 effort = "max"

@@ -25,7 +25,7 @@ from asw.store import LedgerStore
 
 REPO = Path(__file__).resolve().parents[1]
 VISIBLE = ["start", "spawn", "collect", "verify", "resolve", "finish", "status", "decide", "reap", "doctor",
-           "install-skills"]
+           "audit", "install-skills"]
 REMOVED = ["init", "plan", "bundle", "wait", "complete", "fail", "checklist", "log"]
 
 CONFIG = """\
@@ -37,7 +37,7 @@ dispatch_mode = "headless"
 anthropic = "claude"
 openai = "codex"
 google = "agy"
-deepseek = "pi"
+pi = "pi"
 
 [roles.worker]
 provider_family = "anthropic"
@@ -99,7 +99,7 @@ def isolated(tmp_path, monkeypatch):
         monkeypatch.setenv(f"GIT_{kind}_NAME", "asw test")
         monkeypatch.setenv(f"GIT_{kind}_EMAIL", "asw@example.invalid")
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
-    # tmp_path may sit inside another checkout (or its .squad): neither git nor asw may walk out of it.
+    # tmp_path may sit inside another checkout (or its .agent-swarm): neither git nor asw may walk out of it.
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
     assert cli.find_squad_dir(tmp_path / "cwd") is None and cli.git_toplevel(tmp_path) is None
     shims = tmp_path / "bin"
@@ -212,7 +212,7 @@ def test_readme_mission_runs_as_written_and_finishes_with_every_gate(tmp_path, m
         outputs.append(out)
 
     started, spawned, collected, verified, finished = outputs
-    squad = repo / ".squad"
+    squad = repo / ".agent-swarm"
     assert started["mission_id"] == "fix-token-race" and Path(started["squad_dir"]) == squad.resolve()
     assert spawned["work_dir"] == str((tmp_path / "worktrees" / "fix-token-race" / "coder").resolve())
     assert collected["outcome"] == "complete" and collected["state"] == "COMPLETED"
@@ -264,9 +264,9 @@ def test_start_creates_squad_at_the_git_toplevel_and_others_walk_up(repo, config
     sub = repo / "src"
     monkeypatch.chdir(sub)
     code, out = run(capsys, "start", "Fix token race", "--done", "d", "--config", config_path)
-    assert code == 0 and Path(out["squad_dir"]) == (repo / ".squad").resolve()
-    assert (repo / ".squad" / "current").read_text().strip() == "fix-token-race"
-    assert (repo / ".squad" / ".gitignore").read_text() == "*\n"
+    assert code == 0 and Path(out["squad_dir"]) == (repo / ".agent-swarm").resolve()
+    assert (repo / ".agent-swarm" / "current").read_text().strip() == "fix-token-race"
+    assert (repo / ".agent-swarm" / ".gitignore").read_text() == "*\n"
     code, out = run(capsys, "status")
     assert code == 0 and out["mission_id"] == "fix-token-race" and out["objective"] == "Fix token race"
     code, out = run(capsys, "status", "--events")
@@ -275,7 +275,7 @@ def test_start_creates_squad_at_the_git_toplevel_and_others_walk_up(repo, config
 
 def test_start_outside_git_uses_the_cwd_and_records_no_base(config_path, capsys):
     code, out = run(capsys, "start", "Look around", "--done", "d", "--config", config_path)
-    assert code == 0 and Path(out["squad_dir"]) == (Path.cwd() / ".squad").resolve()
+    assert code == 0 and Path(out["squad_dir"]) == (Path.cwd() / ".agent-swarm").resolve()
     assert out["defaults"]["base_repo"] is None and out["defaults"]["base_sha"] is None
     assert out["defaults"]["base_dir"] is None
 
@@ -284,7 +284,7 @@ def test_commands_without_a_squad_or_a_mission_exit_2(tmp_path, config_path, cap
     code, out = run(capsys, "status")
     assert code == 2 and "asw start" in out["message"]
     run(capsys, "start", "x", "--done", "d", "--mission-id", "m1", "--config", config_path)
-    (Path.cwd() / ".squad" / "current").unlink()
+    (Path.cwd() / ".agent-swarm" / "current").unlink()
     code, out = run(capsys, "status")
     assert code == 2 and out["message"] == "No active mission: run asw start"
     code, out = run(capsys, "status", "--mission-id", "m1")
@@ -298,7 +298,7 @@ def test_start_mission_ids_and_the_current_mission(config_path, capsys):
     code, out = run(capsys, "start", "Another", *flags)
     assert code == 2 and "still active" in out["message"]
     code, out = run(capsys, "start", "Another", *flags, "--mission-id", "m2")
-    assert code == 0 and (Path.cwd() / ".squad" / "current").read_text().strip() == "m2"
+    assert code == 0 and (Path.cwd() / ".agent-swarm" / "current").read_text().strip() == "m2"
     code, out = run(capsys, "start", "Again", *flags, "--mission-id", "m2")
     assert code == 2 and "already exists" in out["message"]
     code, out = run(capsys, "start", "!!!", *flags, "--mission-id", "m3")
@@ -332,7 +332,7 @@ def test_start_records_defaults_base_worktree_bundle_and_pin(repo, config_path, 
     assert subprocess.run(["git", "-C", str(base), "symbolic-ref", "-q", "HEAD"]).returncode != 0  # detached
     assert (Path(defaults["held_out_bundle"]) / "files" / "tests" / "test_auth.py").is_file()
     assert re.fullmatch(r"[0-9a-f]{64}", out["held_out_bundle_sha256"])
-    state = ledger_state(repo / ".squad", "fix-token-race")
+    state = ledger_state(repo / ".agent-swarm", "fix-token-race")
     assert state.defaults == defaults and state.budget.max_spawns == 4
     assert state.cross_vendor_pairs == [("openai", "anthropic")]
     assert [(r["id"], r["claim_id"]) for r in state.checklist] == [("repro", None), ("docs", "c2")]
@@ -342,7 +342,7 @@ def test_start_amend_keeps_the_old_plan_semantics(config_path, capsys):
     run(capsys, "start", "x", "--done", "d", "--mission-id", "m1", "--config", config_path)
     code, out = run(capsys, "start", "--amend", "--check", "a", "--wave", "1", "--max-spawns", "3")
     assert code == 0 and out["event"]["event_type"] == "mission_plan"
-    squad = Path.cwd() / ".squad"
+    squad = Path.cwd() / ".agent-swarm"
     state = ledger_state(squad, "m1")
     assert state.wave == 1 and state.budget.max_spawns == 3 and state.checklist[0]["id"] == "a"
     assert state.defaults["config"] == str(config_path.resolve())  # an amend never drops the defaults
@@ -364,7 +364,7 @@ def test_spawn_write_makes_a_worktree_and_branch_and_records_it(repo, config_pat
     path = (tmp_path / "worktrees" / "fix-token-race" / "coder").resolve()
     assert out["work_dir"] == str(path) and path.is_dir()
     assert git(path, "rev-parse", "--abbrev-ref", "HEAD").strip() == "fix-token-race/coder"
-    details = ledger_state(repo / ".squad", "fix-token-race").workers["coder"]["details"]
+    details = ledger_state(repo / ".agent-swarm", "fix-token-race").workers["coder"]["details"]
     assert details["work_dir"] == str(path) and details["managed_worktree"] is True
     assert details["branch"] == "fix-token-race/coder"
     assert run(capsys, "collect", "coder")[0] == 0
@@ -392,7 +392,7 @@ def test_spawn_from_ref_and_plain_work_dirs(repo, config_path, tmp_path, capsys)
     code, out = run(capsys, "spawn", "scout", "--provider", "anthropic", "--slice-file", repo / "NOTES",
                     "--command-json", worker(result("scout")))
     assert code == 0 and out["work_dir"] == str(repo.resolve())  # no --write: the cwd
-    details = ledger_state(repo / ".squad", "fix-token-race").workers["scout"]["details"]
+    details = ledger_state(repo / ".agent-swarm", "fix-token-race").workers["scout"]["details"]
     assert "managed_worktree" not in details and details["work_dir"] == str(repo.resolve())
     assert run(capsys, "spawn", "x", "a", "--slice-file", repo / "NOTES", "--provider", "anthropic")[0] == 2
 
@@ -407,7 +407,7 @@ def test_spawn_write_without_a_git_base_exits_2(config_path, capsys):
 @pytest.fixture
 def mission(config_path, capsys):
     run(capsys, "start", "x", "--done", "d", "--mission-id", "m1", "--config", config_path)
-    return Path.cwd() / ".squad"
+    return Path.cwd() / ".agent-swarm"
 
 
 def spawn_worker(capsys, command, role="scout"):
@@ -471,9 +471,10 @@ def test_verify_and_resolve_take_positionals_and_recorded_dirs(repo, config_path
     code, out = run(capsys, "verify", "--claim", "coder:c2:pytest -q tests/test_auth.py")
     assert code == 0 and out["results"][0]["replay"]["verdict"] == "VERIFIED"
     assert run(capsys, "verify", "coder", "repro")[0] == 2
-    code, out = run(capsys, "resolve", "docs", "--role", "coder")
-    assert code == 0 and out["event"]["payload"] == {"item_id": "docs", "resolved_by": "coder"}
-    assert run(capsys, "resolve", "nope")[0] == 2
+    code, out = run(capsys, "resolve", "docs", "--role", "coder", "--why", "tests cover it")
+    assert code == 0 and out["event"]["payload"] == {"item_id": "docs", "resolved_by": "coder",
+                                                      "why": "tests cover it"}
+    assert run(capsys, "resolve", "nope", "--why", "w")[0] == 2
 
 
 def test_a_blocked_finish_removes_nothing_and_abort_cleans_up(repo, config_path, capsys):
@@ -484,18 +485,18 @@ def test_a_blocked_finish_removes_nothing_and_abort_cleans_up(repo, config_path,
     run(capsys, "collect", "coder")
     code, out = run(capsys, "finish")  # nothing merged: the held-out test still fails
     assert code == 1 and not out["gate_results"]["G3"]["passed"]
-    state = ledger_state(repo / ".squad", "fix-token-race")
+    state = ledger_state(repo / ".agent-swarm", "fix-token-race")
     coder = Path(state.workers["coder"]["details"]["work_dir"])
     assert coder.is_dir() and Path(state.defaults["base_dir"]).is_dir()
-    assert (repo / ".squad" / "current").is_file()
+    assert (repo / ".agent-swarm" / "current").is_file()
 
     run(capsys, "spawn", "scout", "look", "--provider", "anthropic",
         "--command-json", json.dumps([sys.executable, "-c", "import time; time.sleep(30)"]))
     code, out = run(capsys, "reap", "--abort")
     assert code == 0 and out["reaped"] == ["scout"] and sorted(out["pruned"]) == sorted(
         [str(coder), state.defaults["base_dir"]])
-    assert not coder.exists() and not (repo / ".squad" / "current").exists()
-    assert ledger_state(repo / ".squad", "fix-token-race").workers["scout"]["state"] == "REAPED"
+    assert not coder.exists() and not (repo / ".agent-swarm" / "current").exists()
+    assert ledger_state(repo / ".agent-swarm", "fix-token-race").workers["scout"]["state"] == "REAPED"
 
 
 def test_finish_without_a_bundle_and_with_overrides(mission, capsys):
@@ -552,9 +553,9 @@ def test_spawned_briefs_never_contain_the_bundle_path(tmp_path, config_path, cap
     run(capsys, "spawn", "other", "--slice-file", slice_file, "--provider", "anthropic",
         "--command-json", worker(result("other")))
     for role in ("scout", "other"):
-        brief = (src / ".squad" / "m1" / "briefs" / f"{role}.md").read_text()
+        brief = (src / ".agent-swarm" / "m1" / "briefs" / f"{role}.md").read_text()
         assert str(resolved) not in brief and str(given) not in brief and str(real) not in brief
-    brief = (src / ".squad" / "m1" / "briefs" / "other.md").read_text()
+    brief = (src / ".agent-swarm" / "m1" / "briefs" / "other.md").read_text()
     assert "Keep [held-out bundle] and [held-out bundle] secret" in brief
     assert "tests in [held-out bundle]/files pass" in brief
     assert "Do not read [held-out bundle]/manifest.json or [held-out bundle]." in brief

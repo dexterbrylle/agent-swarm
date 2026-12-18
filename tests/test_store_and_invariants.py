@@ -207,6 +207,7 @@ def test_i1_detector_uses_longest_mount_prefix(monkeypatch, tmp_path):
 # --- I11 --------------------------------------------------------------------
 
 CLAIM = {"claim_id": "c1", "summary": "race reproduced", "verdict": "INCONCLUSIVE"}
+REPLAYED = {"command": "pytest", "mode": "REPLAY_VERIFIED", "exit_code": 0}
 
 
 def mission_script(reverse: bool = False):
@@ -228,7 +229,7 @@ def mission_script(reverse: bool = False):
         (EventType.MISSION_PLAN, None, {"wave": 1, "checklist": [{"item": "repro", "required": True,
                                                                   "filled": True}],
                                         "cross_vendor_pairs": [{"author": "anthropic",
-                                                                 "reviewer": "deepseek"}]}),
+                                                                 "reviewer": "pi"}]}),
         (EventType.WORKER_SPAWNING, "scout", {"harness": "agy", "provider_family": "google"}),
         (EventType.WORKER_RUNNING, "scout", {"pid": 42, "pane": "p1"}),
         (EventType.WORKER_FAIL, "scout", {"reason": "timeout"}),
@@ -236,7 +237,7 @@ def mission_script(reverse: bool = False):
         (EventType.WORKER_COMPLETE, "scout", {"result": result}),
         (EventType.WORKER_SPAWNING, "coder", {"harness": "codex"}),
         (EventType.WORKER_REAP, "coder", {}),
-        (EventType.CLAIM_VERIFIED, "scout", {"claim_id": "c1", "verdict": "VERIFIED"}),
+        (EventType.CLAIM_VERIFIED, "scout", {"claim_id": "c1", "verdict": "VERIFIED", "evidence": REPLAYED}),
         (EventType.DECISION, "lead", {"what": "use\tlock", "why": "line1\nline2", "evidence": "pytest",
                                       "result": "ok"}),
         (EventType.MISSION_FINISH, None, {"status": "FINISHED", "gate_results": {"G1": {"passed": True}}}),
@@ -287,7 +288,7 @@ def test_i11_fold_is_pure_and_tracks_retries():
     assert state.claims[claim_key("scout", "c1")].verdict.value == "VERIFIED"
     assert state.claims[claim_key("scout", "c1")].summary == "race reproduced"
     assert state.status == "FINISHED" and state.wave == 1
-    assert state.cross_vendor_pairs == [("anthropic", "deepseek")]
+    assert state.cross_vendor_pairs == [("anthropic", "pi")]
     tsv = render_decisions_tsv(state).splitlines()
     assert len(tsv) == 2 and tsv[1].split("\t")[3:5] == ["use lock", "line1 line2"]
 
@@ -340,13 +341,15 @@ def test_i11_checklist_resolved_event_marks_matching_rows():
 
 def test_i11_verified_claim_auto_resolves_linked_checklist_rows():
     def claimed(role="scout"):
-        return (EventType.CLAIM_VERIFIED, role, {"claim_id": "c2", "verdict": "VERIFIED"})
+        result = {"role": role, "status": "PASS", "summary": "s", "claims": [{**CLAIM, "claim_id": "c2"}]}
+        return [(EventType.WORKER_COMPLETE, role, {"result": result}),
+                (EventType.CLAIM_VERIFIED, role, {"claim_id": "c2", "verdict": "VERIFIED", "evidence": REPLAYED})]
 
-    state = fold_events(checklist_events(claimed()))
+    state = fold_events(checklist_events(*claimed()))
     assert [row["item"] for row in unfilled_checklist(state)] == ["repro", "docs"]
 
     gated = fold_events(checklist_events(
-        claimed(role="challenger"), plan=[{"item": "fix", "claim_id": "c2", "role": "scout"}]
+        *claimed(role="challenger"), plan=[{"item": "fix", "claim_id": "c2", "role": "scout"}]
     ))
     assert len(unfilled_checklist(gated)) == 1
 
@@ -367,12 +370,12 @@ def test_i11_cross_vendor_pairs_are_normalized_deduplicated_and_sticky():
         ]
 
     planned = events([
-        {"author": " Anthropic ", "reviewer": "DeepSeek"},
-        ("anthropic", "deepseek"),
+        {"author": " Anthropic ", "reviewer": "Pi"},
+        ("anthropic", "pi"),
         {"author": "openai", "reviewer": "google"},
     ])
     state = fold_events(planned)
-    assert state.cross_vendor_pairs == [("anthropic", "deepseek"), ("openai", "google")]
+    assert state.cross_vendor_pairs == [("anthropic", "pi"), ("openai", "google")]
     assert fold_events(list(reversed(planned))).cross_vendor_pairs == state.cross_vendor_pairs
 
     def replan(pairs="missing"):
@@ -683,3 +686,23 @@ def test_fold_sums_spend_across_a_failed_attempt_and_its_retry(tmp_path):
     assert worker["tokens_used"] == 1500
     assert worker["cost_usd"] == pytest.approx(0.65)
     assert worker["retries"] == 1
+    # Two launches, each counted once: the raw event total and the effective spend agree here.
+    from asw.store import effective_spend, raw_spend
+    assert raw_spend(store.events("m1")) == effective_spend(store.events("m1")) == (pytest.approx(0.65), 1500)
+
+
+def test_failure_and_completion_of_one_launch_count_once_in_fold_and_budget(tmp_path):
+    from asw.spawn import _spend
+    from asw.store import effective_spend, raw_spend
+
+    store = LedgerStore.init(tmp_path / "squad", clock=counter_clock())
+    done = {"role": "scout", "status": "PASS", "summary": "ok", "tokens_used": 1000, "cost_usd": 0.4}
+    store.append("m1", EventType.WORKER_SPAWNING, {"harness": "pi"}, "scout")
+    store.append("m1", EventType.WORKER_FAIL, {"reason": "x", "tokens_used": 1000, "cost_usd": 0.4}, "scout")
+    store.append("m1", EventType.WORKER_COMPLETE, {"result": done}, "scout")
+    events = store.events("m1")
+    assert raw_spend(events) == (pytest.approx(0.8), 2000)  # the ledger keeps both rows
+    assert effective_spend(events) == (pytest.approx(0.4), 1000)
+    worker = fold_events(events).workers["scout"]
+    assert (worker["cost_usd"], worker["tokens_used"]) == (pytest.approx(0.4), 1000)
+    assert _spend(events) == (pytest.approx(worker["cost_usd"]), worker["tokens_used"])

@@ -12,19 +12,25 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
+from urllib.parse import quote
 
+from asw.evidence import ClaimLedger, claim_key, refuse_result_identifiers
+from asw.fsutil import LEDGER_COLUMNS, LEDGER_TRIGGERS, private_mkdir, refuse_super_journal, write_private_text
+from asw.policy import system_helper_env
+from asw.redact import redact_data, redact_text, refuse_secret
 from asw.schema import (
     DECISIONS_TSV_HEADER,
     BudgetConfig,
-    ClaimRecord,
     ClaimVerdict,
     DecisionRow,
     EventType,
@@ -33,10 +39,12 @@ from asw.schema import (
     WorkerRunState,
     decision_row_to_tsv,
     to_canonical_json,
+    to_dict,
     worker_result_from_dict,
 )
 
 DB_NAME = "ledger.db"
+FINISHED_STATUS = "FINISHED"
 
 ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 MISSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -53,7 +61,7 @@ Clock = Callable[[], str]
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 # --- identifiers ------------------------------------------------------------
@@ -75,11 +83,6 @@ def validate_mission_id(mission_id: str) -> str:
     return mission_id
 
 
-def claim_key(role: str | None, claim_id: str) -> str:
-    """Injective for any pair of strings, so no claim can overwrite another's."""
-    return json.dumps([role, claim_id], separators=(",", ":"), ensure_ascii=False)
-
-
 # --- local-disk check -------------------------------------------------------
 
 
@@ -95,7 +98,10 @@ def _mount_table() -> list[tuple[str, str]]:
                     entries.append((point, parts[2]))
         return entries
     mount = "/sbin/mount" if os.path.exists("/sbin/mount") else "mount"
-    output = subprocess.run([mount], capture_output=True, text=True, check=True, timeout=10).stdout
+    output = subprocess.run(
+        [mount], capture_output=True, text=True, check=True, timeout=10,
+        env=system_helper_env(extra={"LC_ALL": "C"}),
+    ).stdout
     matches = (re.match(r"^.*? on (.+) \(([^,)]+)", line) for line in output.splitlines())
     return [(m.group(1), m.group(2).strip()) for m in matches if m]
 
@@ -143,11 +149,93 @@ _SCHEMA = (
         payload_json TEXT NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS events_mission ON events (mission_id, seq)",
+    "CREATE INDEX IF NOT EXISTS events_init ON events (seq) WHERE event_type = 'mission_init'",
     """CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
         BEGIN SELECT RAISE(ABORT, 'events is append-only'); END""",
     """CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
         BEGIN SELECT RAISE(ABORT, 'events is append-only'); END""",
 )
+
+
+_CREATING = threading.Lock()
+
+
+def _check_files(db_path: Path) -> bool:
+    """Whether the database exists. ``ValueError`` if it or a sidecar is a link or not a regular file.
+
+    SQLite would follow a symlink, and names the sidecars after the link it was given, so two names for one
+    database corrupt it. Only ``lstat`` is used: closing a descriptor of the database in this process would
+    drop the SQLite locks other threads hold on it. Links above the ledger directory are the caller's choice.
+    """
+    exists = False
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            info = os.lstat(f"{db_path}{suffix}")
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise ValueError(f"Refusing {db_path}{suffix}: it must be a regular file, not a symlink or a hard link")
+        exists = exists or not suffix
+        if suffix == "-journal" and info.st_size:
+            try:
+                fd = os.open(f"{db_path}{suffix}", os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            except FileNotFoundError:
+                continue
+            try:
+                refuse_super_journal(fd, f"{db_path}{suffix}")
+            finally:
+                os.close(fd)
+    return exists
+
+
+def _create_database(db_path: Path) -> None:
+    """Create an empty 0600 database if there is none. Only the process that creates it sets its mode."""
+    with _CREATING:  # see _check_files: no thread may open the new file before its descriptor is closed
+        if _check_files(db_path):
+            return
+        if db_path.parent.is_symlink():
+            raise ValueError(f"Refusing to create a ledger through a symlink: {db_path.parent}; "
+                             "pass the real directory as --squad-dir")
+        try:
+            fd = os.open(db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            _check_files(db_path)
+            return
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+
+
+def _open_database(db_path: Path, mode: str) -> sqlite3.Connection:
+    """Open an existing database; unlike a plain path, a ``rw`` or ``ro`` URI never creates one."""
+    _check_files(db_path)
+    prefix = "file://" if db_path.is_absolute() else "file:"
+    return sqlite3.connect(f"{prefix}{quote(os.fsencode(db_path))}?mode={mode}", uri=True, isolation_level=None)
+
+
+def _check_schema(conn: sqlite3.Connection, db_path: Path) -> bool:
+    """Whether the schema is initialized. Refuse unrecognized schemas before enabling WAL."""
+    objects = conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
+    if not objects:
+        if any(conn.execute(f"PRAGMA {field}").fetchone()[0] for field in ("application_id", "user_version")):
+            raise ValueError(f"{db_path} is another program's database, not an asw ledger")
+        return False
+    if not any(kind == "table" and name == "events" for kind, name, _, _ in objects):
+        raise ValueError(f"{db_path} is another program's database, not an asw ledger")
+    columns = tuple((r[1], r[2], r[3], r[5]) for r in conn.execute("PRAGMA table_info(events)"))
+    triggers = {name: " ".join(sql.split()) for kind, name, table, sql in objects
+                if kind == "trigger" and table == "events"}
+    if columns != LEDGER_COLUMNS or triggers != LEDGER_TRIGGERS:
+        raise ValueError(f"{db_path} has a damaged or unrecognized asw ledger schema")
+    return True
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    for statement in _SCHEMA:
+        conn.execute(statement)
+    conn.execute("COMMIT")
 
 
 def _select_events(conn: sqlite3.Connection, mission_id: str | None) -> list[LedgerEvent]:
@@ -189,7 +277,11 @@ class Transaction:
         validate_mission_id(mission_id)
         if role is not None:
             validate_role(role)
-        encoded = to_canonical_json(payload or {})
+        refuse_secret("The mission id or role", mission_id, role)
+        data = to_dict(payload or {})
+        _refuse_event_identifiers(event_type, data)
+        # Callers redact too. Here it holds for every event, because an appended event can never be corrected.
+        encoded = to_canonical_json(redact_data(data)[0])
         timestamp = self._clock()
         cursor = self._conn.execute(
             "INSERT INTO events (mission_id, event_type, role, timestamp, payload_json) VALUES (?, ?, ?, ?, ?)",
@@ -210,7 +302,7 @@ class LedgerStore:
 
     def __init__(
         self,
-        squad_dir: Path | str = ".squad",
+        squad_dir: Path | str = ".agent-swarm",
         *,
         fs_detector: FsDetector | None = None,
         clock: Clock | None = None,
@@ -220,34 +312,37 @@ class LedgerStore:
         self.db_path = self.squad_dir / DB_NAME
         self.clock = clock or utc_now
         assert_local_filesystem(self.db_path, fs_detector)
-        if not self.db_path.is_file():
+        if not _check_files(self.db_path):
             raise FileNotFoundError(f"No ledger at {self.db_path}; run `asw start` first")
 
     @classmethod
     def init(
         cls,
-        squad_dir: Path | str = ".squad",
+        squad_dir: Path | str = ".agent-swarm",
         *,
         fs_detector: FsDetector | None = None,
         clock: Clock | None = None,
     ) -> "LedgerStore":
-        """Create the ledger if needed. Rejects non-local filesystems before touching disk."""
+        """Create the ledger if needed. Rejects non-local filesystems before touching disk.
+
+        An existing ledger keeps its mode, and may be reached through a symlinked directory; a new one is
+        not created through one, because a checkout can contain a planted ``.agent-swarm`` link.
+        """
         db_path = Path(squad_dir) / DB_NAME
         assert_local_filesystem(db_path, fs_detector)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        private_mkdir(db_path.parent)
+        _create_database(db_path)
         # The first switch into WAL can report "locked" without invoking the busy handler.
         deadline = time.monotonic() + 5.0
         while True:
-            conn = sqlite3.connect(db_path, isolation_level=None)
+            conn = _open_database(db_path, "rw")
             try:
                 conn.execute("PRAGMA busy_timeout=5000")
+                _check_schema(conn, db_path)
                 mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
                 if mode.lower() != "wal":
                     raise ValueError(f"SQLite refused WAL mode (got {mode}) at {db_path}")
-                conn.execute("BEGIN IMMEDIATE")
-                for statement in _SCHEMA:
-                    conn.execute(statement)
-                conn.execute("COMMIT")
+                _create_schema(conn)
                 break
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) or time.monotonic() > deadline:
@@ -259,12 +354,19 @@ class LedgerStore:
 
     def connect(self) -> sqlite3.Connection:
         """A configured autocommit connection; the caller closes it."""
-        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        conn = _open_database(self.db_path, "rw")
         # busy_timeout first, so that the pragmas after it wait instead of failing.
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
-        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            initialized = _check_schema(conn, self.db_path)
+            conn.execute("PRAGMA journal_mode=WAL")
+            if not initialized:
+                _create_schema(conn)  # ``init`` was killed between creating the file and this
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     @contextmanager
@@ -299,6 +401,33 @@ class LedgerStore:
         finally:
             conn.close()
 
+    def status_events(
+        self, mission_id: str | None, previous: tuple[str, int] | None = None,
+    ) -> list[LedgerEvent]:
+        """Read one initialized mission, or return [] if its append-only tail is unchanged."""
+        # A disappearing ledger must never be recreated by a dashboard refresh.
+        conn = _open_database(self.db_path, "ro")
+        try:
+            if mission_id is None:
+                row = conn.execute(
+                    "SELECT mission_id FROM events WHERE event_type = 'mission_init' ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    raise ValueError("No mission in this ledger")
+                mission_id = row[0]
+            if previous is not None and previous[0] == mission_id:
+                latest = conn.execute(
+                    "SELECT MAX(seq) FROM events WHERE mission_id = ?", (mission_id,)
+                ).fetchone()[0]
+                if latest == previous[1]:
+                    return []
+            events = _select_events(conn, mission_id)
+            if not any(e.event_type is EventType.MISSION_INIT for e in events):
+                raise ValueError(f"Unknown mission: {mission_id}")
+            return events
+        finally:
+            conn.close()
+
 
 # --- deterministic fold -----------------------------------------------------
 
@@ -326,21 +455,89 @@ def _planned_checklist(items: list[Any]) -> list[dict[str, Any]]:
     return rows
 
 
-def _resolve_checklist(
-    checklist: list[dict[str, Any]],
-    *,
-    item_id: str | None = None,
-    claim_id: str | None = None,
-    role: str | None = None,
-) -> None:
-    """Mark rows matched by ``item_id`` or a verified ``claim_id`` as resolved."""
-    for row in checklist:
-        # A row that names no claim is resolved by a verified claim with the row's own id.
-        linked = claim_id is not None and (row.get("claim_id") or row.get("id")) == claim_id
-        if linked and row.get("role") and row["role"] != role:
-            continue
-        if linked or (item_id is not None and item_id in (row.get("id"), row.get("item"))):
-            row["resolved"] = True
+def _refuse_event_identifiers(kind: EventType, payload: dict[str, Any]) -> None:
+    if kind is EventType.WORKER_COMPLETE:
+        refuse_result_identifiers(payload)
+    elif kind is EventType.CLAIM_VERIFIED:
+        refuse_secret("The claim id", payload.get("claim_id"))
+    elif kind is EventType.MISSION_PLAN and isinstance(payload.get("checklist"), list):
+        for row in _planned_checklist(payload["checklist"]):
+            refuse_secret("A checklist id, claim id or role", row["id"], row["claim_id"], row.get("role"))
+    elif kind is EventType.CHECKLIST_RESOLVED:
+        refuse_secret("The checklist id, claim id or role", payload.get("item_id"), payload.get("id"),
+                      payload.get("claim_id"), payload.get("resolved_by"))
+
+
+@dataclass
+class _ChecklistRow:
+    row: dict[str, Any]
+    since: int  # seq of the plan that introduced this exact requirement
+    manual: LedgerEvent | None = None  # the manual resolution that currently stands
+
+
+class Checklist:
+    """The one rule for which planned rows are resolved, fed events in ``seq`` order.
+
+    A row is one requirement: its id, text, claim link and other planned fields. A later plan that
+    repeats it unchanged keeps it, with its resolution. A changed, or removed and re-added, row is a
+    new requirement with none. A row is resolved by a manual resolution recorded for it since then,
+    or while the claim it names stands verified by a verification made since then.
+    """
+
+    def __init__(self) -> None:
+        self._rows: list[_ChecklistRow] = []
+
+    @staticmethod
+    def _requirement(row: dict[str, Any]) -> str:
+        return to_canonical_json({**row, "required": row.get("required", True), "resolved": None})
+
+    def plan(self, items: list[Any], seq: int) -> None:
+        kept = {self._requirement(entry.row): entry for entry in self._rows}
+        self._rows = []
+        for row in _planned_checklist(items):
+            before = kept.get(self._requirement(row))
+            self._rows.append(_ChecklistRow(row, before.since if before else seq, before.manual if before else None))
+
+    def resolve(self, event: LedgerEvent) -> None:
+        item_id = event.payload.get("item_id", event.payload.get("id"))
+        claim_id = event.payload.get("claim_id")
+        if item_id is not None:  # an id names one row; only early ledgers named a row by its text
+            named = [e for e in self._rows if e.row["id"] == item_id] or [
+                e for e in self._rows if e.row.get("item") == item_id]
+            if len(named) > 1:
+                return  # an ambiguous historical resolution cannot establish which row was reviewed
+        else:
+            named = [e for e in self._rows if claim_id is not None and not e.row.get("role")
+                     and (e.row["claim_id"] or e.row["id"]) == claim_id]
+        for entry in named:
+            entry.manual = event
+
+    def manual_resolution(self, item_id: str) -> LedgerEvent | None:
+        """The manual resolution that currently stands for a row, or None."""
+        return next((entry.manual for entry in self._rows if entry.row["id"] == item_id), None)
+
+    def rows(self, claims: ClaimLedger) -> list[dict[str, Any]]:
+        return [
+            {**entry.row, "resolved": entry.row["resolved"] or entry.manual is not None or claims.verified_after(
+                # A row that names no claim is resolved by a verified claim with the row's own id.
+                entry.row["claim_id"] or entry.row["id"], entry.row.get("role"), entry.since)}
+            for entry in self._rows
+        ]
+
+
+def checklist_history(events: Iterable[LedgerEvent]) -> Checklist:
+    """The checklist as the fold tracks it, with the resolution behind each row."""
+    checklist = Checklist()
+    for event in sorted(events, key=lambda e: e.seq):
+        checklist_step(checklist, event)
+    return checklist
+
+
+def checklist_step(checklist: Checklist, event: LedgerEvent) -> None:
+    if event.event_type is EventType.MISSION_PLAN and "checklist" in event.payload:
+        checklist.plan(event.payload["checklist"], event.seq)
+    elif event.event_type is EventType.CHECKLIST_RESOLVED:
+        checklist.resolve(event)
 
 
 def _cross_vendor_pairs(value: Any) -> list[tuple[str, str]]:
@@ -369,8 +566,8 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
     """Fold one mission's events into its state. Pure: no I/O, clock, or randomness.
 
     Claims are keyed by ``claim_key(role, claim_id)`` so that one worker's VERIFIED
-    claim can never overwrite another worker's INCONCLUSIVE claim. A CLAIM_VERIFIED
-    event must carry the claim's role to update it.
+    claim can never overwrite another worker's INCONCLUSIVE claim. ``ClaimLedger`` decides
+    which claims are active and what verdict each has; ``Checklist`` decides which rows are resolved.
     """
     if not events:
         raise ValueError("No events to fold")
@@ -379,6 +576,7 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
     if any(event.mission_id != mission_id for event in ordered):
         raise ValueError("fold_events expects events from a single mission")
     state = MissionState(mission_id=mission_id, objective="", done_predicate="", playbook="")
+    claims, checklist = ClaimLedger(), Checklist()
 
     for event in ordered:
         payload = copy.deepcopy(event.payload)
@@ -387,6 +585,8 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
         if role is not None:
             validate_role(role)
         state.event_count += 1
+        claims.apply(event)
+        checklist_step(checklist, event)
 
         if kind is EventType.MISSION_INIT:
             state.objective = payload.get("objective", "")
@@ -395,18 +595,10 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
             state.budget = BudgetConfig(**payload.get("budget", {}))
         elif kind is EventType.MISSION_PLAN:
             state.wave = payload.get("wave", state.wave)
-            if "checklist" in payload:
-                state.checklist = _planned_checklist(payload["checklist"])
             if "cross_vendor_pairs" in payload:
                 state.cross_vendor_pairs = _cross_vendor_pairs(payload["cross_vendor_pairs"])
             if isinstance(payload.get("defaults"), dict):
                 state.defaults = payload["defaults"]
-        elif kind is EventType.CHECKLIST_RESOLVED:
-            _resolve_checklist(
-                state.checklist,
-                item_id=payload.get("item_id", payload.get("id")),
-                claim_id=payload.get("claim_id"),
-            )
         elif kind is EventType.DECISION:
             state.decisions.append(
                 DecisionRow(
@@ -419,34 +611,10 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                     result=payload.get("result", ""),
                 )
             )
-        elif kind is EventType.CLAIM_VERIFIED:
-            claim_id = payload["claim_id"]
-            key = claim_key(role, claim_id)
-            previous = state.claims.get(key)
-            evidence = previous.evidence if previous else None
-            if payload.get("evidence") is not None:
-                parsed = worker_result_from_dict(
-                    {
-                        "role": role or "",
-                        "status": "PASS",
-                        "summary": "",
-                        "claims": [
-                            {"claim_id": claim_id, "summary": "", "verdict": payload["verdict"],
-                             "evidence": payload["evidence"]}
-                        ],
-                    }
-                )
-                evidence = parsed.claims[0].evidence
-            state.claims[key] = ClaimRecord(
-                claim_id=claim_id,
-                summary=payload.get("summary", previous.summary if previous else ""),
-                verdict=ClaimVerdict(payload["verdict"]),
-                evidence=evidence,
-            )
-            if state.claims[key].verdict is ClaimVerdict.VERIFIED:
-                _resolve_checklist(state.checklist, claim_id=claim_id, role=role)
+        elif kind in (EventType.CLAIM_VERIFIED, EventType.CHECKLIST_RESOLVED):
+            pass  # applied above
         elif kind is EventType.MISSION_FINISH:
-            state.status = payload.get("status", "FINISHED")
+            state.status = FINISHED_STATUS
             state.gate_results = payload.get("gate_results", {})
         else:
             if not role:
@@ -471,22 +639,119 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                         "result_status": result.status.value,
                         "summary": result.summary,
                         "blocked_reason": result.blocked_reason,
-                        "tokens_used": int(worker.get("tokens_used", 0)) + result.tokens_used,
-                        "cost_usd": float(worker.get("cost_usd", 0.0)) + result.cost_usd,
                         "enforcement_grade": result.enforcement_grade.value,
                     }
                 )
-                for claim in result.claims:
-                    state.claims[claim_key(role, claim.claim_id)] = claim
             elif kind is EventType.WORKER_FAIL:
                 worker["state"] = WorkerRunState.FAILED.value
                 worker["failures"] += 1
                 worker["fail_reasons"].append(payload.get("reason", ""))
-                worker["tokens_used"] = int(worker.get("tokens_used", 0)) + int(payload.get("tokens_used", 0))
-                worker["cost_usd"] = float(worker.get("cost_usd", 0.0)) + float(payload.get("cost_usd", 0.0))
             elif kind is EventType.WORKER_REAP:
-                worker["state"] = WorkerRunState.REAPED.value
+                if worker["state"] != WorkerRunState.COMPLETED.value:  # cleaning up does not undo a completion
+                    worker["state"] = WorkerRunState.REAPED.value
+    state.claims = claims.records()
+    state.checklist = copy.deepcopy(checklist.rows(claims))
+    for role, (cost, tokens) in effective_spend_by_role(ordered).items():
+        state.workers[role]["cost_usd"], state.workers[role]["tokens_used"] = cost, tokens
     return state
+
+
+# --- spend ------------------------------------------------------------------
+
+
+MAX_COST_USD, MAX_TOKENS = 1e9, 10**15  # beyond these a figure is garbage, and could swamp every total
+
+
+def _parse_spend_fields(data: Any) -> tuple[float, int, bool]:
+    """Safely parse ``(cost_usd, tokens_used, malformed)`` without raising or leaking raw values."""
+    if not isinstance(data, dict):
+        return 0.0, 0, True
+    malformed = False
+    cost = 0.0
+    raw_cost = data.get("cost_usd", 0.0)
+    if raw_cost is None:
+        if "cost_usd" in data:
+            malformed = True
+    elif isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
+        malformed = True
+    elif not 0 <= raw_cost <= MAX_COST_USD:  # also false for NaN
+        malformed = True
+    else:
+        cost = float(raw_cost)
+
+    tokens = 0
+    raw_tokens = data.get("tokens_used", 0)
+    if raw_tokens is None:
+        if "tokens_used" in data:
+            malformed = True
+    elif isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int) or not 0 <= raw_tokens <= MAX_TOKENS:
+        malformed = True
+    else:
+        tokens = raw_tokens
+    return cost, tokens, malformed
+
+
+def malformed_spend_count(events: Iterable[LedgerEvent]) -> int:
+    """Count terminal worker events carrying invalid, negative, or non-finite spend values."""
+    bad = 0
+    for event in events:
+        if event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL):
+            data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
+            _, _, malformed = _parse_spend_fields(data if isinstance(data, dict) else {})
+            if malformed:
+                bad += 1
+    return bad
+
+
+def effective_spend_by_launch(events: Iterable[LedgerEvent]) -> dict[tuple[str | None, Any], tuple[float, int]]:
+    """``{(role, launch): (cost_usd, tokens)}``: what each launch spent, counted once.
+
+    A launch is a ``WORKER_SPAWNING`` event and everything the role records after it. A failure
+    followed by a completion of the same launch reads the same log, so both carry the same
+    figures: the larger of the launch's terminal events stands. A terminal event with no launch
+    before it is its own launch. Raw events are untouched; this is a view of them.
+    """
+    launches: dict[tuple[str | None, Any], tuple[float, int]] = {}
+    current: dict[str | None, Any] = {}
+    for event in sorted(events, key=lambda e: e.seq):
+        if event.event_type is EventType.WORKER_SPAWNING:
+            current[event.role] = event.seq
+            continue
+        if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL):
+            continue
+        data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
+        cost, tokens, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
+        key = (event.role, current.get(event.role, ("orphan", event.seq)))
+        prior = launches.get(key, (0.0, 0))
+        launches[key] = (max(prior[0], cost), max(prior[1], tokens))
+    return launches
+
+
+def effective_spend_by_role(events: Iterable[LedgerEvent]) -> dict[str, tuple[float, int]]:
+    totals: dict[str, tuple[float, int]] = {}
+    for (role, _), (cost, tokens) in effective_spend_by_launch(events).items():
+        if role is not None:
+            before = totals.get(role, (0.0, 0))
+            totals[role] = (before[0] + cost, before[1] + tokens)
+    return totals
+
+
+def effective_spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
+    """Total ``(cost_usd, tokens)``: the one rule behind budgets, status and audit."""
+    launches = effective_spend_by_launch(events).values()
+    return sum(c for c, _ in launches), sum(t for _, t in launches)
+
+
+def raw_spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
+    """Every terminal event's figures summed, as recorded: the pre-reconciliation total."""
+    cost, tokens = 0.0, 0
+    for event in events:
+        if event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL):
+            data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
+            c, t, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
+            cost += c
+            tokens += t
+    return cost, tokens
 
 
 # --- artifact projections ---------------------------------------------------
@@ -534,7 +799,7 @@ def _next_step(state: MissionState) -> str:
     return "Run `asw finish`."
 
 
-def render_resume_md(state: MissionState) -> str:
+def render_resume_md(state: MissionState, coverage: dict[str, Any] | None = None) -> str:
     lines = [
         f"# Resume: {one_line(state.mission_id)}",
         "",
@@ -567,6 +832,16 @@ def render_resume_md(state: MissionState) -> str:
         for key, claim in sorted(state.claims.items())
     ] or ["- none"]
     lines += ["", "## Next step", "", _next_step(state), ""]
+    if coverage is not None:
+        pct = coverage["independent_coverage_pct"]
+        lines += [
+            "",
+            "## Evidence coverage",
+            f"- Claims: {coverage['claims_total']}; independently verified: {coverage['independently_verified']}"
+            + (f" ({pct}%)" if pct is not None else ""),
+            f"- Self-reported only: {coverage['self_reported_verified']}; inconclusive: {coverage['inconclusive']}; "
+            f"not verified: {coverage['not_verified']}",
+        ]
     return "\n".join(lines)
 
 
@@ -576,33 +851,24 @@ def render_decisions_tsv(state: MissionState) -> str:
 
 
 def _write_atomic(path: Path, text: str) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp, path)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+    write_private_text(path, text, fsync=True)
 
 
-def write_resume_md(state: MissionState, path: Path) -> str:
-    text = render_resume_md(state)
+def write_resume_md(state: MissionState, path: Path, coverage: dict[str, Any] | None = None) -> str:
+    text = redact_text(render_resume_md(state, coverage))
     _write_atomic(path, text)
     return text
 
 
 def write_decisions_tsv(state: MissionState, path: Path) -> str:
-    text = render_decisions_tsv(state)
+    text = redact_text(render_decisions_tsv(state))
     _write_atomic(path, text)
     return text
 
 
-def write_result_json(state: MissionState, path: Path) -> str:
-    text = to_canonical_json(state)
+def write_result_json(state: MissionState, path: Path, coverage: dict[str, Any] | None = None) -> str:
+    payload = state if coverage is None else {**to_dict(state), "evidence_coverage": coverage}
+    redacted, _ = redact_data(to_dict(payload))
+    text = to_canonical_json(redacted)
     _write_atomic(path, text)
     return text

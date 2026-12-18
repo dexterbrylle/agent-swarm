@@ -40,7 +40,7 @@ def test_config_fallback_matches_standard_parser(monkeypatch):
 
 
 @pytest.mark.parametrize("role", ["lead", "scout", "worker", "challenger", "judge"])
-@pytest.mark.parametrize("provider", ["anthropic", "openai", "google", "deepseek"])
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "google", "pi"])
 def test_resolve_role_model_uses_provider_settings(role, provider):
     config = load_config(ROOT / "agentswarm.toml")
     settings = config["roles"][role]["models"][provider]
@@ -54,7 +54,7 @@ def test_load_config_uses_bundled_defaults_outside_the_repo(tmp_path, monkeypatc
     assert not (tmp_path / "agentswarm.toml").exists()
     config = load_config()
     assert config["runtime"]["worktree_root"] == "~/.local/share/agent-swarm/worktrees"
-    assert config["roles"]["worker"]["models"]["deepseek"]["effort"] == "high"
+    assert config["roles"]["worker"]["models"]["pi"]["effort"] == "high"
 
 
 def test_two_vendor_panels_parse_with_the_python_310_fallback(tmp_path, monkeypatch):
@@ -105,7 +105,7 @@ def test_build_worker_policy_resolves_configured_model_and_effort():
         "openai", "codex", "gpt-6.2-sol", "low",
     )
     policy = build_worker_policy("coder", "codebase_write", "google", role_profile="worker", effort="max")
-    assert (policy.role, policy.model, policy.effort) == ("coder", "gemini-4-hydrogen-high", "max")
+    assert (policy.role, policy.model, policy.effort) == ("coder", "claude-sonnet-5-5-high", "max")
 
 
 def test_strip_vendor_labels_redacts_configured_models():
@@ -118,7 +118,7 @@ def test_strip_vendor_labels_redacts_configured_models():
 
 
 @pytest.mark.parametrize(("family", "harness"), [
-    ("anthropic", "claude"), ("openai", "codex"), ("google", "agy"), ("deepseek", "pi"),
+    ("anthropic", "claude"), ("openai", "codex"), ("google", "agy"), ("pi", "pi"),
 ])
 def test_native_harness_resolution(family, harness):
     assert resolve_harness(f" {family.upper()} ", load_config()) == harness
@@ -128,8 +128,9 @@ def test_harness_resolution_routes_any_family_through_any_supported_cli():
     assert resolve_harness("openai", {"harnesses": {"openai": "pi"}}) == "pi"
     assert resolve_harness("anthropic", {"harnesses": {"anthropic": "codex"}}) == "codex"
     assert resolve_harness("anthropic", None, harness_override=" Pi ") == "pi"
-    with pytest.raises(ValueError, match="Unknown provider"):
-        resolve_harness("unknown")
+    for bad_provider in ("unknown", "deepseek"):
+        with pytest.raises(ValueError, match="Unknown provider"):
+            resolve_harness(bad_provider)
     for bad in ("bogus", " "):
         with pytest.raises(ValueError, match="Unknown harness"):
             resolve_harness("anthropic", {"harnesses": {"anthropic": bad}})
@@ -158,9 +159,9 @@ def test_claude_hook_blocks_disallowed_tools_and_commands(tmp_path):
         "--settings", str(artifact.config_path),
         "--permission-mode", "dontAsk",
     )
-    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o555
+    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o500
     for path in (artifact.config_path, artifact.policy_path):
-        assert stat.S_IMODE(path.stat().st_mode) == 0o444
+        assert stat.S_IMODE(path.stat().st_mode) == 0o400
 
     settings = json.loads(artifact.config_path.read_text())
     command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -229,7 +230,7 @@ def test_agy_read_only_uses_plan_mode_and_sandbox_without_invented_settings(tmp_
     assert agy.cli_flags == ("--mode", "plan", "--sandbox", "--settings", str(agy.config_path))
     assert agy.enforcement_grade is EnforcementGrade.HOOK
     assert json.loads(agy.config_path.read_text()) == {}
-    assert stat.S_IMODE(agy.config_path.stat().st_mode) == 0o444
+    assert stat.S_IMODE(agy.config_path.stat().st_mode) == 0o400
 
 
 def test_agy_write_is_sandboxed_but_not_os_isolated(tmp_path):
@@ -251,17 +252,17 @@ def test_agy_write_without_bash_uses_accept_edits_mode(tmp_path):
     ("codebase_write", EnforcementGrade.ADVISORY),
 ])
 def test_containment_grades_match_real_enforcement(domain, expected):
-    for family, model in (("anthropic", "haiku"), ("deepseek", "deepseek-v4"), ("google", "gemini")):
+    for family, model in (("anthropic", "haiku"), ("pi", "deepseek-v4"), ("google", "gemini")):
         assert build_worker_policy("reviewer", domain, family, model).enforcement_grade is expected
 
 
 def test_pi_emits_tool_call_extension(tmp_path):
-    policy = build_worker_policy("challenger", "review", "deepseek", "deepseek-v4")
+    policy = build_worker_policy("challenger", "review", "pi", "deepseek-v4")
     artifact = compile_harness_guard(policy, tmp_path)
     assert artifact.hook_path.name == "guard.mjs"
     assert artifact.cli_flags == ("-e", str(artifact.hook_path))
     assert artifact.enforcement_grade is EnforcementGrade.HOOK
-    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o444
+    assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o400
     assert 'pi.on("tool_call", ' in artifact.hook_path.read_text()
 
 
@@ -297,7 +298,7 @@ def test_cross_vendor_check_compares_provider_families_not_harnesses():
     assert reviewer.harness != author.harness
     with pytest.raises(ValueError, match="different provider families"):
         assert_cross_vendor(author.provider_family, reviewer.provider_family)
-    assert_cross_vendor("anthropic", "deepseek")
+    assert_cross_vendor("anthropic", "pi")
 
 
 def test_strip_vendor_labels_matches_models_and_preserves_other_words():
@@ -407,7 +408,7 @@ def test_pi_hook_inspects_shell_commands(tmp_path):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Pi extension runtime requires Node")
-    policy = build_worker_policy("coder", "codebase_write", "deepseek", "deepseek-v4")
+    policy = build_worker_policy("coder", "codebase_write", "pi", "deepseek-v4")
     extension = compile_harness_guard(policy, tmp_path).hook_path
     script = """
 import fs from "node:fs";
@@ -427,7 +428,7 @@ console.log(JSON.stringify(blocked));
 
 
 @pytest.mark.parametrize(("author", "reviewer"), [
-    ("claude", "deepseek"), ("anthropic", "anthropic\u200b"),
+    ("claude", "pi"), ("anthropic", "deepseek"), ("deepseek", "anthropic"), ("anthropic", "anthropic\u200b"),
 ])
 def test_cross_vendor_rejects_unknown_provider_labels(author, reviewer):
     with pytest.raises(ValueError, match="Unknown provider"):

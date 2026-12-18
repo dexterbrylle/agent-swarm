@@ -1,4 +1,5 @@
 # Runtime mission state & ledger
+.agent-swarm/
 .squad/
 
 # Local-only rendered HTML preview

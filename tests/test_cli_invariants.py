@@ -285,7 +285,7 @@ def test_i4_read_only_domains_get_a_hook_that_blocks_writes_and_shell(mission, t
                              ("Bash", {"command": "ls"}), ("WebFetch", {})):
         blocked = hook(guards, tool, tool_input)
         assert blocked.returncode == 2 and blocked.stderr, tool
-    assert (guards / "result_schema.json").stat().st_mode & 0o777 == 0o444
+    assert (guards / "result_schema.json").stat().st_mode & 0o777 == 0o400
 
 
 def test_i4_unknown_domains_launch_nothing(mission, tmp_path, capsys):
@@ -404,7 +404,7 @@ def test_i6_claim_flags_are_validated_and_the_single_form_still_works(mission, t
 
 def test_i7_a_reviewer_on_the_authors_provider_is_refused_before_launch(mission, tmp_path, capsys):
     store, flags = mission
-    assert asw(capsys, "start", "--amend", *flags, *CONFIG, "--pair", "anthropic:deepseek")[0] == 0
+    assert asw(capsys, "start", "--amend", *flags, *CONFIG, "--pair", "anthropic:pi")[0] == 0
     launch(capsys, flags, tmp_path, "pass", "coder", "--provider", "anthropic")
     before = kinds(store)
     for role, extra in (
@@ -412,15 +412,16 @@ def test_i7_a_reviewer_on_the_authors_provider_is_refused_before_launch(mission,
         ("judge", ["--provider", "anthropic"]),
         ("critic", ["--provider", "anthropic", "--reviewing", "coder"]),
         ("critic", ["--provider", "openai", "--reviewing", "coder"]),   # not the planned reviewer
-        ("critic", ["--provider", "deepseek", "--reviewing", "nobody"]),
+        ("critic", ["--provider", "pi", "--reviewing", "nobody"]),
+        ("critic", ["--provider", "deepseek"]),
     ):
         code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", role, *extra))
         assert code == 2 and out["ok"] is False, (role, extra)
     assert kinds(store) == before and set(state_of(store).workers) == {"coder"}  # nothing was launched
 
-    code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "challenger", "--provider", "deepseek"))
-    assert code == 0 and state_of(store).workers["challenger"]["details"]["provider_family"] == "deepseek"
-    code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "critic", "--provider", "deepseek",
+    code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "challenger", "--provider", "pi"))
+    assert code == 0 and state_of(store).workers["challenger"]["details"]["provider_family"] == "pi"
+    code, out = asw(capsys, *spawn_args(flags, tmp_path, "pass", "critic", "--provider", "pi",
                                         "--reviewing", "coder"))
     assert code == 0
 
@@ -598,8 +599,11 @@ def test_i11_status_is_the_canonical_fold_and_repeatable(mission, tmp_path, caps
     for _ in range(2):
         assert cli.main(["status", *flags]) == 0
         raw.append(capsys.readouterr().out)
-    assert raw[0] == raw[1] == to_canonical_json(state_of(store)) + "\n"
-    json.loads(raw[0], parse_constant=lambda name: pytest.fail(f"non-standard JSON constant {name}"))
+    assert raw[0] == raw[1]
+    shown = json.loads(raw[0], parse_constant=lambda name: pytest.fail(f"non-standard JSON constant {name}"))
+    coverage = shown.pop("evidence_coverage")  # derived from the same events; the fold itself is unchanged
+    assert coverage["claims_total"] == 0
+    assert to_canonical_json(shown) == to_canonical_json(state_of(store))
 
 
 def test_i11_finish_records_the_verified_commits_and_rewrites_identical_artifacts(mission, tmp_path, capsys):
@@ -656,6 +660,6 @@ def test_a_checklist_and_non_src_layout_mission_finishes_through_asw_alone(tmp_p
     command = f"{PY} -c \"import sys; sys.path.insert(0, 'pkg'); from calc import add; assert add(2, 3) == 5\""
     code, out = asw(capsys, "verify", *flags, "coder", "c1", command, "--base-dir", base, "--head-dir", head)
     assert code == 0, out
-    assert asw(capsys, "resolve", *flags, "docs")[0] == 0
+    assert asw(capsys, "resolve", *flags, "docs", "--why", "w")[0] == 0
     code, out = asw(capsys, "finish", *flags, *g3, "--allowed-prefix", "pkg/")
     assert code == 0 and all(g["passed"] for g in out["gate_results"].values())

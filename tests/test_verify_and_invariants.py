@@ -369,9 +369,10 @@ def test_i6_parallel_replay_overlaps_and_keeps_input_order(tmp_path):
         (EvidenceRecord("pytest", EvidenceMode.REPLAY_VERIFIED, 0), True),
         (EvidenceRecord("pytest", EvidenceMode.REPLAY_VERIFIED, 1), False),
         (EvidenceRecord("  ", EvidenceMode.REPLAY_VERIFIED, 0), False),
-        (EvidenceRecord("q", EvidenceMode.ARTIFACT_VERIFIED, artifact_hash="a" * 64), True),
-        (EvidenceRecord("q", EvidenceMode.ARTIFACT_VERIFIED, artifact_hash="a" * 63), False),
-        (EvidenceRecord("q", EvidenceMode.ARTIFACT_VERIFIED, artifact_hash="z" * 64), False),
+        (EvidenceRecord("q", EvidenceMode.ARTIFACT_VERIFIED, artifact_hash="a" * 64, time_window=WINDOW), True),
+        (EvidenceRecord("q", EvidenceMode.ARTIFACT_VERIFIED, artifact_hash="a" * 64), False),  # no pinned window
+        (EvidenceRecord("q", EvidenceMode.ARTIFACT_VERIFIED, artifact_hash="a" * 63, time_window=WINDOW), False),
+        (EvidenceRecord("q", EvidenceMode.ARTIFACT_VERIFIED, artifact_hash="z" * 64, time_window=WINDOW), False),
         (EvidenceRecord("q", EvidenceMode.ARTIFACT_VERIFIED), False),
     ],
 )
@@ -847,8 +848,8 @@ def test_cli_checklist_clears_g2_through_resolve_and_verify(mission, contrast, t
     assert code == 1 and not out["gate_results"]["G2"]["passed"]
     assert [row["id"] for row in out["gate_results"]["G2"]["unfilled_checklist"]] == ["write-docs"]
 
-    code, out = run_json(capsys, "resolve", *flags, "write-docs", "--role", "coder")
-    assert code == 0 and out["event"]["payload"] == {"item_id": "write-docs", "resolved_by": "coder"}
+    code, out = run_json(capsys, "resolve", *flags, "write-docs", "--role", "coder", "--why", "w")
+    assert code == 0 and out["event"]["payload"] == {"item_id": "write-docs", "resolved_by": "coder", "why": "w"}
     code, out = run_json(capsys, "finish", *flags)
     assert code == 0 and out["gate_results"]["G2"]["passed"] and status_of(store) == "FINISHED"
 

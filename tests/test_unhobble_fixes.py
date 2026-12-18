@@ -34,7 +34,7 @@ dispatch_mode = "headless"
 anthropic = "claude"
 openai = "codex"
 google = "agy"
-deepseek = "pi"
+pi = "pi"
 
 [roles.worker]
 provider_family = "anthropic"
@@ -145,14 +145,14 @@ MISSION = "fix-token-race"
 def git_mission(repo, config_path, capsys):
     code, out = run(capsys, "start", "Fix token race", "--done", "d", "--config", config_path)
     assert code == 0, out
-    return repo / ".squad"
+    return repo / ".agent-swarm"
 
 
 @pytest.fixture
 def plain_mission(config_path, capsys):
     code, out = run(capsys, "start", "x", "--done", "d", "--mission-id", "m1", "--config", config_path)
     assert code == 0, out
-    return Path.cwd() / ".squad"
+    return Path.cwd() / ".agent-swarm"
 
 
 # --- D1 ---------------------------------------------------------------------
@@ -173,14 +173,14 @@ def test_d1_spawn_write_refuses_the_role_that_would_replace_the_base_worktree(gi
 
 def test_d2_squad_walk_stops_at_the_git_toplevel(tmp_path, config_path, monkeypatch, capsys):
     outer = tmp_path / "outer"
-    (outer / ".squad").mkdir(parents=True)
+    (outer / ".agent-swarm").mkdir(parents=True)
     inner = make_repo(outer / "repo-b")
     monkeypatch.chdir(inner / "src")
     assert cli.find_squad_dir() is None
     code, out = run(capsys, "start", "inner", "--done", "d", "--config", config_path)
     assert code == 0, out
-    assert Path(out["squad_dir"]) == (inner / ".squad").resolve()
-    assert not (outer / ".squad" / "ledger.db").exists()
+    assert Path(out["squad_dir"]) == (inner / ".agent-swarm").resolve()
+    assert not (outer / ".agent-swarm" / "ledger.db").exists()
 
 
 # --- D3 ---------------------------------------------------------------------
@@ -190,7 +190,7 @@ def test_d2_squad_walk_stops_at_the_git_toplevel(tmp_path, config_path, monkeypa
 def test_d3_current_is_a_reserved_mission_id(config_path, capsys, argv):
     code, out = run(capsys, "start", *argv, "--done", "ok", "--config", config_path)
     assert code == 2 and "Reserved" in out["message"], out
-    assert not (Path.cwd() / ".squad" / "current").exists()
+    assert not (Path.cwd() / ".agent-swarm" / "current").exists()
 
 
 # --- D4 ---------------------------------------------------------------------

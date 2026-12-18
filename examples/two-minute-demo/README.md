@@ -31,7 +31,7 @@ Options:
 | `--keep` | Keep the work directory after a successful run. A failed run always keeps it. |
 | `--verbose` | Print the JSON of every `asw` call. |
 
-Each CLI belongs to one vendor family: `claude` is `anthropic`, `codex` is `openai`, `agy` is `google`, and `pi` is `deepseek`. The author and the reviewer must be from different families. The script exits with code 2, before it creates any file, if a CLI name is not valid or both are from the same family. In `--live` mode it also exits with code 2 if a chosen binary is not on `PATH`.
+Each CLI belongs to one vendor family: `claude` is `anthropic`, `codex` is `openai`, `agy` is `google`, and `pi` is `pi` (Pi CLI on Vertex AI). The author and the reviewer must be from different families. The script exits with code 2, before it creates any file, if a CLI name is not valid or both are from the same family. In `--live` mode it also exits with code 2 if a chosen binary is not on `PATH`.
 
 ```bash
 uv run bash examples/two-minute-demo/run_demo.sh --live --author codex --reviewer claude

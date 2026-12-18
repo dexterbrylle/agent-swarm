@@ -1,0 +1,511 @@
+"""The process between a worker and its log: no worker byte reaches permanent storage unsanitized.
+
+``asw`` starts this filter instead of the worker. The filter leads the process group, runs the
+worker inside it, reads the worker's stdout and stderr through pipes and writes the sanitized text to
+its own stdout, the log. Nothing depends on the ``asw`` command that started it, so sanitizing
+goes on after that command has exited, and raw output exists only in pipes and in this process.
+
+Text is released line by line, so a secret that arrives in pieces is whole when it is checked, and
+JSONL stays JSONL. Memory is bounded by ``MAX_LINE`` per stream: a longer line is released in parts,
+each cut where no secret can be. Output without a newline still counts as progress: it only moves
+the log's modification time.
+
+``codex exec -o FILE`` is given a FIFO in an owner-only directory. Its message goes straight into
+this process, and only the sanitized copy is published.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, BinaryIO, Callable
+
+from asw.redact import (
+    _strip_sequences,
+    PEM_BEGIN_RE,
+    REDACTED_SECRET,
+    key_end,
+    credential_value_state,
+    key_prefix,
+    redact_edges,
+    redact_output,
+    sensitive_env_values,
+)
+
+READ_SIZE = 256 * 1024
+MAX_LINE = 4 * 1024 * 1024
+OVERLAP = 64 * 1024  # longer than any credential, so one that starts before a cut ends before the buffer does
+MAX_WAITING = 1024 * 1024
+TAIL_WINDOW = 16 * 1024 * 1024
+MAX_SIDECAR = 64 * 1024 * 1024
+DRAIN_S = 1.0  # how long a background child may keep the pipes busy after the worker itself has exited
+START_FAILED = 127
+_CRASHES = {signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE, signal.SIGTRAP, signal.SIGQUIT}
+
+# Isolated from the worker's directory and PYTHON* variables; asw's own parent goes last on the path.
+_BOOT = ("import sys; sys.path.append(sys.argv[1]); from asw.logfilter import main; "
+         "raise SystemExit(main(sys.argv[2:]))")
+# Events that repeat a message as it grows. A secret in one is first seen cut off, where nothing can recognize it,
+# and the finished message follows in an event of its own. Only the type is kept.
+_PARTIAL_TYPES = ("message_update", "tool_execution_update")
+_PARTIAL_PREFIX = re.compile(r'[ \t]*\{\s*"type"\s*:\s*"(message_update|tool_execution_update)"\s*[,}]')
+_PARTIAL_MARKER = re.compile(r'"type"\s*:\s*"(message_update|tool_execution_update)"')
+
+
+def _partial_type(line: str) -> str | None:
+    if prefix := _PARTIAL_PREFIX.match(line):
+        return prefix[1]
+    if not line.lstrip().startswith("{"):
+        return None
+    if marker := _PARTIAL_MARKER.search(line):
+        return marker[1]
+    return None
+
+
+def _partial_event(line: str) -> str:
+    if prefix := _PARTIAL_PREFIX.match(line):
+        return '{"type":"' + prefix[1] + '"}'
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        if kind := _partial_type(line):
+            return '{"type":"' + kind + '"}'
+        return line
+    if isinstance(event, dict) and event.get("type") in _PARTIAL_TYPES:
+        return '{"type":"' + event["type"] + '"}'
+    return line
+
+
+def filter_command(
+    argv: list[str], *, secrets_fd: int | None = None, status_fd: int | None = None,
+    sidecar: tuple[Path, Path] | None = None, capture_output: bool = True,
+) -> list[str]:
+    """``argv`` run under the filter.
+
+    ``secrets_fd`` is a pipe carrying a JSON list of values to redact besides those in the filter's
+    own environment; they are never on a command line. On ``status_fd`` the filter reports whether the
+    worker started. ``sidecar`` is ``(raw, published)``: the path the worker is told to write, and the
+    sanitized copy. With ``capture_output`` False the worker keeps the terminal and only the sidecar is
+    handled.
+    """
+    options = {
+        "secrets_fd": secrets_fd, "status_fd": status_fd, "capture": capture_output,
+        "sidecar": [str(path) for path in sidecar] if sidecar else None,
+    }
+    return [sys.executable, "-I", "-S", "-c", _BOOT, str(Path(__file__).resolve().parents[1]),
+            json.dumps(options), *argv]
+
+
+class StreamSanitizer:
+    """Sanitize a byte stream incrementally. ``feed`` returns what is safe to write so far."""
+
+    def __init__(self, secrets: tuple[str, ...]) -> None:
+        self._secrets = secrets
+        self._overlap = max(OVERLAP, 2 * max((len(s) for s in secrets), default=0))
+        self._chunks: list[str] = []  # the unfinished line
+        self._held = 0
+        self._key: str | None = None  # the line prefix of a private key whose end has not been seen
+        self._dropping = False  # the remaining text on this line is unsafe to release
+        self._drop_newline = False
+        self._value_next: str | None = None  # "key"/"colon": the last line ended inside a credential's key: value
+        self._tail = b""  # an incomplete UTF-8 sequence
+
+    def feed(self, data: bytes) -> bytes:
+        data = self._tail + data
+        # Hold back a trailing partial UTF-8 sequence, or the character would be decoded as noise.
+        cut = len(data)
+        for back in range(1, min(4, len(data)) + 1):
+            byte = data[-back]
+            if byte >= 0xC0:
+                if back < (2 if byte < 0xE0 else 3 if byte < 0xF0 else 4):
+                    cut = len(data) - back
+                break
+            if byte < 0x80:
+                break
+        self._tail, text = data[cut:], data[:cut].decode("utf-8", "surrogateescape")
+        head, newline, rest = text.rpartition("\n")
+        out = []
+        if newline:
+            out.append(self._lines("".join([*self._chunks, head, "\n"])))
+            self._chunks, self._held = [], 0
+        if rest:
+            self._chunks.append(rest)
+            self._held += len(rest)
+        if self._held > MAX_LINE + self._overlap:
+            out.append(self._part_of_line())
+        return "".join(out).encode("utf-8", "surrogateescape")
+
+    def finish(self) -> bytes:
+        """The last, unterminated line. A stream that was cut off may end inside a known secret."""
+        text = "".join(self._chunks) + self._tail.decode("utf-8", "surrogateescape")
+        self._chunks, self._held, self._tail = [], 0, b""
+        text = redact_edges(self._lines(text), self._secrets) if text else ""
+        self._dropping = False
+        return text.encode("utf-8", "surrogateescape")
+
+    def _redact(self, text: str) -> str:
+        return redact_output(text, self._secrets)
+
+    def _lines(self, text: str) -> str:
+        separator = ""
+        if self._dropping:
+            head, newline, text = text.partition("\n")
+            if self._key is None:
+                self._remember_key(head)
+            separator = newline if self._drop_newline else ""
+            self._dropping = self._drop_newline = False
+        if "message_update" in text or "tool_execution_update" in text:
+            text = "\n".join(_partial_event(line)
+                             if ("message_update" in line or "tool_execution_update" in line)
+                             and line.lstrip().startswith("{") else line
+                             for line in text.split("\n"))
+        if self._key is not None:
+            text = self._skip_key(text)
+        self._remember_key(text)
+        text, self._value_next = credential_value_state(text, self._value_next)
+        return separator + self._redact(text)
+
+    def _remember_key(self, text: str) -> None:
+        if "PRIVATE KEY" not in text:
+            if "\x1b" not in text and "\x9b" not in text and "\x9d" not in text:
+                return
+            text = _strip_sequences(text)
+            if "PRIVATE KEY" not in text:
+                return
+        elif "\x1b" in text or "\x9b" in text or "\x9d" in text:
+            text = _strip_sequences(text)
+        for begin in PEM_BEGIN_RE.finditer(text):
+            prefix = key_prefix(text, begin.start())
+            if key_end(text, begin.end(), prefix)[1]:  # it may go on in what has not arrived yet
+                self._key = prefix
+
+    def _skip_key(self, text: str) -> str:
+        """Drop the rest of a private key whose beginning was already replaced."""
+        text = _strip_sequences(text)
+        end, unfinished = key_end("\n" + text, 0, self._key)
+        if unfinished:
+            return ""
+        self._key = None
+        rest = text[max(end - 1, 0):]
+        return rest[1:] if rest.startswith("\n") else rest  # the replacement already ended its line
+
+    def _part_of_line(self) -> str:
+        """Release most of an overlong line. A cut is safe where it does not change what is redacted."""
+        text = "".join(self._chunks)
+        started = not self._dropping
+        had_key = self._key is not None
+        event = _partial_type(text) if started and text.lstrip().startswith("{") else None
+        if not had_key:
+            self._remember_key(text)
+        if started and self._key is None and not text.lstrip().startswith(("{", "[", '"')):
+            whole = self._redact(text)
+            target = len(text) - self._overlap
+            # Also try a nearby word boundary or a cut just before the longest known value.
+            boundary = max(text.rfind(" ", max(0, target - self._overlap), target),
+                           text.rfind("\t", max(0, target - self._overlap), target))
+            for cut in (target, boundary + 1 if boundary >= 0 else target - self._overlap):
+                if cut <= 0:
+                    break
+                head = self._redact(text[:cut])
+                if head + self._redact(text[cut:]) == whole:
+                    self._chunks, self._held = [text[cut:]], len(text) - cut
+                    return head
+        self._dropping = True
+        # Keep enough of a discarded line to detect a PEM header across the next read.
+        self._chunks, self._held = [text[-self._overlap:]], self._overlap
+        if not started or had_key:
+            return ""
+        if event is not None:
+            return '{"type":"' + event + '"}\n'
+        self._drop_newline = True
+        return REDACTED_SECRET
+
+
+def sanitized_tail(stream: BinaryIO, limit: int, secrets: tuple[str, ...] | None = None) -> str:
+    """The last ``limit`` characters of a captured stream, redacted before it is cut. Memory stays bounded."""
+    sanitizer = StreamSanitizer(sensitive_env_values() if secrets is None else secrets)
+    stream.seek(max(0, stream.seek(0, os.SEEK_END) - TAIL_WINDOW))
+    tail = b""
+    while chunk := stream.read(READ_SIZE):
+        tail = (tail + sanitizer.feed(chunk))[-4 * limit:]
+    return (tail + sanitizer.finish()).decode("utf-8", errors="replace")[-limit:]
+
+
+class _Log:
+    """Interleave sanitized streams into one file without splitting a line of either."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._owner: Any = None  # the stream whose line is unfinished
+        self._ended: set[Any] = set()
+        self._waiting: list[tuple[Any, bytes]] = []
+        self._size = 0
+
+    def write(self, stream: Any, data: bytes) -> None:
+        if not data:
+            return self.touch()
+        if self._owner not in (None, stream) and self._owner in self._ended:
+            self._put(b"\n")  # its last line will never be finished
+            self._release()
+        if self._owner not in (None, stream):
+            self._waiting.append((stream, data))
+            self._size += len(data)
+            self.touch()
+            if self._size > MAX_WAITING:
+                self._put(b"\n")
+                self._release()
+            return
+        self._put(data)
+        self._owner = None if data.endswith(b"\n") else stream
+        if self._owner is None:
+            self._release()
+
+    def end(self, stream: Any) -> None:
+        self._ended.add(stream)
+        if self._owner == stream and self._waiting:
+            self._put(b"\n")
+            self._release()
+
+    def close(self) -> None:
+        if self._owner is not None and self._waiting:
+            self._put(b"\n")
+        self._release()
+
+    def touch(self) -> None:
+        """Output arrived that cannot be shown yet. The stall check reads the modification time."""
+        try:
+            os.utime(self._fd)
+        except OSError:
+            pass  # not a file
+
+    def _release(self) -> None:
+        waiting, self._waiting, self._size, self._owner = self._waiting, [], 0, None
+        for stream, data in waiting:
+            if self._owner not in (None, stream):
+                self._put(b"\n")
+            self._put(data)
+            self._owner = None if data.endswith(b"\n") else stream
+
+    def _put(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(self._fd, view):]
+
+
+class _Sidecar:
+    """Receive the file a worker writes without letting its raw text rest on disk."""
+
+    def __init__(self, raw: Path, published: Path) -> None:
+        self.raw, self.published = raw, published
+        self.data = bytearray()
+        raw.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(raw.parent, 0o700)
+        os.mkfifo(raw, 0o600)
+        self.fd: int | None = os.open(raw, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        # A writer of our own, so that the worker closing the file is not the end of it.
+        self._writer = os.open(raw, os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+
+    def receive(self) -> bool:
+        """Take what has been written so far. True if there was anything."""
+        before = len(self.data)
+        while self.fd is not None:
+            try:
+                chunk = os.read(self.fd, READ_SIZE)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            if len(self.data) + len(chunk) <= MAX_SIDECAR:
+                self.data += chunk
+        return len(self.data) > before
+
+    def publish(self, secrets: tuple[str, ...]) -> None:
+        """Write the sanitized copy and remove every trace of the raw one."""
+        from asw.fsutil import write_private_text
+
+        try:
+            self.receive()
+            info = os.lstat(self.raw)
+            if stat.S_ISREG(info.st_mode):  # the worker replaced the FIFO with a file of its own
+                fd = os.open(self.raw, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as stream:
+                    self.data = bytearray(stream.read(MAX_SIDECAR))
+        except OSError:
+            pass
+        finally:
+            self.discard()
+        if self.data:
+            text = self.data.decode("utf-8", "replace")
+            write_private_text(self.published, redact_output(text, secrets))
+
+    def discard(self) -> bool:
+        if self.fd is not None:
+            os.close(self.fd)
+            os.close(self._writer)
+            self.fd = None
+        from asw.fsutil import remove_tree
+        if remove_tree(self.raw.parent):
+            return True
+        try:
+            print(f"asw logfilter: raw capture cleanup failed: {self.raw.parent}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # a broken stderr must not hide the sanitized output
+        return False
+
+
+def _read_secrets(fd: int | None) -> tuple[str, ...]:
+    known = set(sensitive_env_values())
+    if fd is not None:
+        with os.fdopen(fd, "rb") as stream:
+            known.update(json.loads(stream.read()))  # nothing at all means the sender died: do not start without them
+    return tuple(sorted(known, key=lambda value: (-len(value), value)))
+
+
+def _pump(proc: subprocess.Popen[bytes], secrets: tuple[str, ...], sidecar: _Sidecar | None) -> None:
+    """Copy until the worker has exited and its pipes are drained."""
+    log = _Log(sys.stdout.fileno())
+    streams = {pipe.fileno(): StreamSanitizer(secrets) for pipe in (proc.stdout, proc.stderr) if pipe}
+    with selectors.SelectSelector() as selector:  # kqueue and poll miss data arriving in a FIFO on macOS
+        for fd in streams:
+            os.set_blocking(fd, False)
+            selector.register(fd, selectors.EVENT_READ)
+        if sidecar is not None:
+            selector.register(sidecar.fd, selectors.EVENT_READ, sidecar)
+        open_streams, deadline = set(streams), None
+        while open_streams or proc.poll() is None:
+            exited = proc.poll() is not None
+            if exited and deadline is None:
+                deadline = time.monotonic() + DRAIN_S
+            ready = selector.select(0 if exited else 0.05 if not open_streams else 0.5)
+            for key, _ in ready:
+                if key.data is not None:
+                    continue
+                try:
+                    chunk = os.read(key.fd, READ_SIZE)
+                except BlockingIOError:
+                    continue
+                if chunk:
+                    log.write(key.fd, streams[key.fd].feed(chunk))
+                else:
+                    selector.unregister(key.fd)
+                    open_streams.discard(key.fd)
+                    log.write(key.fd, streams[key.fd].finish())
+                    log.end(key.fd)
+            if sidecar is not None and sidecar.receive() and streams:  # without streams, stdout is a terminal
+                log.touch()
+            # A child the worker left behind may hold the pipes open. What is already in them is read; then stop.
+            if exited and (not ready or time.monotonic() > deadline):
+                break
+        for fd in open_streams:
+            log.write(fd, streams[fd].finish())
+    log.close()
+
+
+def main(argv: list[str]) -> int:
+    options, command = json.loads(argv[0]), argv[1:]
+    proc: subprocess.Popen[bytes] | None = None
+
+    def keep_running(number: int, frame: Any) -> None:
+        """The whole group was signalled. Stay until the worker is gone, so its last output is kept."""
+
+    # Handlers, not SIG_IGN: the worker must start with the default action, and exec resets only handlers.
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, keep_running)
+
+    def report(message: dict[str, Any]) -> None:
+        if options["status_fd"] is not None:
+            try:
+                os.write(options["status_fd"], json.dumps(message).encode("utf-8"))
+            except BrokenPipeError:
+                pass  # the caller no longer reads status
+            finally:
+                os.close(options["status_fd"])
+
+    sidecar = None
+    try:
+        secrets = _read_secrets(options["secrets_fd"])
+        if options["sidecar"]:
+            sidecar = _Sidecar(*map(Path, options["sidecar"]))
+        pipe = subprocess.PIPE if options["capture"] else None
+        proc = subprocess.Popen(command, stdout=pipe, stderr=pipe)  # stdin is the worker's
+    except Exception as exc:
+        if sidecar is not None:
+            sidecar.discard()
+        report({"error": type(exc).__name__, "errno": getattr(exc, "errno", None),
+                "strerror": getattr(exc, "strerror", None), "filename": getattr(exc, "filename", None)})
+        return START_FAILED
+    report({"pid": proc.pid})
+    try:
+        _pump(proc, secrets, sidecar)
+    finally:
+        if sidecar is not None:
+            sidecar.publish(secrets)
+    code = proc.wait()
+    if -code in _CRASHES:  # as a shell reports it; a second crash here would only produce a misleading report
+        return 128 - code
+    if code < 0:  # end the way the worker did, so that the caller sees the same status
+        signal.signal(-code, signal.SIG_DFL) if -code not in (signal.SIGKILL, signal.SIGSTOP) else None
+        os.kill(os.getpid(), -code)
+        time.sleep(1)
+    return code
+
+
+def start_filtered(
+    argv: list[str], *, secrets: tuple[str, ...], sidecar: tuple[Path, Path] | None = None,
+    before_start: Callable[[Any], None] = lambda proc: None,
+    popen: Callable[..., Any] = subprocess.Popen, **kwargs: Any,
+) -> Any:
+    """Start ``argv`` under the filter and return the filter's process.
+
+    The worker starts only once the filter has its secrets, which are sent after ``before_start(process)``
+    has returned. So a caller that records the process there cannot leave an unrecorded worker behind,
+    even if it is killed: the filter then reads an empty pipe and exits.
+
+    Raises the error the worker's own start would have raised: a missing program is still
+    ``FileNotFoundError``. The caller's file descriptors, environment and session arguments pass through.
+    """
+    secrets_read, secrets_write = os.pipe()
+    status_read, status_write = os.pipe()
+    try:
+        proc = popen(
+            filter_command(argv, secrets_fd=secrets_read, status_fd=status_write, sidecar=sidecar),
+            pass_fds=(secrets_read, status_write), stderr=subprocess.DEVNULL, **kwargs,
+        )
+    except BaseException:
+        for fd in (secrets_write, status_read):
+            os.close(fd)
+        raise
+    finally:
+        os.close(secrets_read)
+        os.close(status_write)
+    try:
+        before_start(proc)
+        os.set_blocking(secrets_write, True)
+        with os.fdopen(secrets_write, "wb", closefd=False) as stream:
+            stream.write(json.dumps(secrets).encode("utf-8"))
+    except BrokenPipeError:
+        pass  # it died first; the status says why
+    except BaseException:
+        os.close(secrets_write)
+        os.close(status_read)
+        proc.wait()
+        raise
+    os.close(secrets_write)
+    with os.fdopen(status_read, "rb") as stream:
+        answer = stream.read()
+    if answer and "pid" in (status := json.loads(answer)):
+        return proc
+    proc.wait()
+    if not answer:
+        raise RuntimeError("the output filter did not start")
+    if status["errno"] is not None:
+        raise OSError(status["errno"], status["strerror"], status["filename"])
+    raise RuntimeError(f"the worker did not start: {status['error']}")

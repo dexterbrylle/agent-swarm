@@ -17,7 +17,7 @@ from asw.cli import RESULT_CONTRACT
 
 ROOT = Path(__file__).resolve().parents[1]
 EVAL = ROOT / "examples" / "eval"
-PROVIDERS = ("anthropic", "openai", "google", "deepseek")
+PROVIDERS = ("anthropic", "openai", "google", "pi")
 VARIANTS = ("single", "current", "trimmed")
 COLUMNS = ("task", "provider", "variant", "score", "tokens", "usd", "wall_s")
 TOTALS = {"env-config": 6, "interval-merge": 5, "inventory-report": 6,
@@ -84,7 +84,7 @@ def test_fake_grid(isolated, tmp_path):
     assert table[1] == "| " + " | ".join("---" for _ in COLUMNS) + " |"
     assert table[2:] == ["| " + " | ".join(str(row[key]) for key in COLUMNS) + " |" for row in rows]
 
-    missions = list(out.glob("run-*/*/*/*/.squad/eval/result.json"))
+    missions = list(out.glob("run-*/*/*/*/.agent-swarm/eval/result.json"))
     assert len(missions) == 48
     for path in missions:
         result = json.loads(path.read_text())

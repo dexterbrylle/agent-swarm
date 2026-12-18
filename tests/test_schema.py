@@ -157,20 +157,21 @@ def test_karpathy_doctrine_exists_and_is_linked():
 def test_agentswarm_config_has_models_for_every_role_and_provider():
     config = load_config(ROOT / "agentswarm.toml")
     defaults = {
-        "lead": ("anthropic", "claude-opus-5-5", "high"),
+        "lead": ("anthropic", "claude-opus-5-5", "medium"),
         "scout": ("anthropic", "claude-sonnet-5-5", "medium"),
-        "worker": ("anthropic", "claude-sonnet-5-5", "high"),
-        "challenger": ("google", "gemini-4-neon-high", "high"),
-        "judge": ("openai", "gpt-6.2-sol", "low"),
+        "worker": ("pi", "default", "high"),
+        "challenger": ("google", "gemini-4-neon-medium", "medium"),
+        "judge": ("google", "gemini-4-neon-medium", "medium"),
     }
     installed_models = {
         "anthropic": {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
         "openai": {"gpt-6.2-sol", "gpt-6.1-terra"},
         "google": {"gemini-4-neon-medium", "gemini-4-neon-high",
-                   "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high"},
-        "deepseek": {"default"},
+                   "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
+                   "claude-sonnet-5-5-high"},
+        "pi": {"default"},
     }
-    assert config["roles"]["worker"]["models"]["google"]["model"] == "gemini-4-hydrogen-high"
+    assert config["roles"]["worker"]["models"]["google"]["model"] == "claude-sonnet-5-5-high"
     assert config["panels"]["arena_judge"] == ["google", "anthropic", "openai"]
     for role, (provider, model, effort) in defaults.items():
         role_config = config["roles"][role]
@@ -193,7 +194,7 @@ def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
         "anthropic": "claude",
         "openai": "codex",
         "google": "agy",
-        "deepseek": "pi",
+        "pi": "pi",
     }
     for domain in ("codebase_readonly", "review"):
         profile = config["domains"][domain]
@@ -295,7 +296,7 @@ def test_pyproject_bundles_defaults_and_limits_the_sdist():
     }
     only = set(targets["sdist"]["only-include"])
     assert {"pyproject.toml", "agentswarm.toml", "doctrine", "skills", "src", "tests"} <= only
-    assert not only & {"venv", ".venv", ".squad", "dist"}
+    assert not only & {"venv", ".venv", ".squad", ".agent-swarm", "dist"}
 
 
 def test_pyproject_has_zero_runtime_dependencies():

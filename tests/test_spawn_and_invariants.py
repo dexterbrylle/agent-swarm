@@ -29,6 +29,7 @@ from asw.spawn import (
     build_headless_command,
     check_budgets_before_spawn,
     check_g1_liveness,
+    codex_capture_path_for,
     codex_output_path_for,
     collect_worker_result,
     extract_host_result_and_usage,
@@ -265,8 +266,8 @@ def test_i2_earlier_attempt_still_running_blocks_finish(mission, tmp_path, capsy
     store, flags = mission
     first = start(store, tmp_path)
     store.append("m1", EventType.WORKER_FAIL, {"reason": "gave up"}, "scout")
-    second = start(store, tmp_path, script="pass")
-    wait_worker(second)
+    # A live earlier attempt refuses a new spawn, so record the second attempt as completed directly.
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "second"}, "scout")
     complete(store, "scout")
     code, out = run_json(capsys, "finish", *flags)
     assert code == 1 and out["gate_results"]["G1"]["live_pids"] == [first.pid]
@@ -439,7 +440,7 @@ SCHEMA_JSON = json.dumps(WORKER_RESULT_JSON_SCHEMA, separators=(",", ":"))
 @pytest.mark.parametrize(
     "provider, model, guard_flag",
     [("anthropic", "sonnet", "--allowedTools"), ("openai", "codex", "--sandbox"),
-     ("deepseek", "deepseek-v4", "-e"), ("google", "gemini-flash", "--settings")],
+     ("pi", "deepseek-v4", "-e"), ("google", "gemini-flash", "--settings")],
 )
 def test_headless_commands(tmp_path, provider, model, guard_flag):
     worker = policy("scout", provider, model)
@@ -457,15 +458,15 @@ def test_headless_commands(tmp_path, provider, model, guard_flag):
                    *guard.cli_flags, *add_dir, "--model", model, "-p", instruction],
         "openai": ["codex", "exec", "--json", "--skip-git-repo-check", *guard.cli_flags, "--model", model,
                    "--output-schema", str(schema), "-o", str(last), "-"],
-        "deepseek": ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags,
-                     "--tools", "read,find,grep", "--no-mcp", "--model", model],
+        "pi": ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags,
+               "--tools", "read,find,grep", "--no-mcp", "--model", model],
     }[provider]
     assert command == expected and guard_flag in guard.cli_flags
-    if provider in ("openai", "deepseek"):  # the brief arrives on stdin: no path into .squad
+    if provider in ("openai", "pi"):  # the brief arrives on stdin: no path into .agent-swarm
         assert str(brief) not in command and str(brief.parent) not in command
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "openai", "deepseek", "google"])
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "pi", "google"])
 @pytest.mark.parametrize("model", ["default", "DEFAULT", " Default ", ""])
 def test_model_default_omits_the_model_flag_so_the_cli_picks_its_own(tmp_path, provider, model):
     worker = policy("scout", provider, "sonnet")
@@ -475,7 +476,7 @@ def test_model_default_omits_the_model_flag_so_the_cli_picks_its_own(tmp_path, p
                                      schema_path=tmp_path / "s.json", codex_output_path=tmp_path / "l.json",
                                      briefs_dir=brief.parent)
     assert "--model" not in command and model not in command
-    assert command[0] == {"anthropic": "claude", "openai": "codex", "deepseek": "pi", "google": "agy"}[provider]
+    assert command[0] == {"anthropic": "claude", "openai": "codex", "pi": "pi", "google": "agy"}[provider]
     named = policy("scout", provider, "gemini-flash")
     command = build_headless_command(named, compile_harness_guard(named, tmp_path), brief,
                                      schema_path=tmp_path / "s.json", codex_output_path=tmp_path / "l.json",
@@ -539,14 +540,14 @@ def test_spawn_writes_a_read_only_result_schema_and_passes_the_real_flags(missio
     monkeypatch.setattr(spawn, "build_headless_command", fake)
     record = spawn_worker(store, "m1", policy(), "brief", tmp_path)
     schema = store.squad_dir.resolve() / "m1" / "guards" / record.spawn_token / "result_schema.json"
-    assert schema.stat().st_mode & 0o777 == 0o444
+    assert schema.stat().st_mode & 0o777 == 0o400
     assert json.loads(schema.read_text()) == WORKER_RESULT_JSON_SCHEMA
     assert seen["schema_path"] == schema and seen["briefs_dir"] == seen["prompt_path"].parent
-    assert seen["codex_output_path"] == codex_output_path_for(record.log_path)
+    assert seen["codex_output_path"] == codex_capture_path_for(record.log_path)
     wait_worker(record)
 
 
-@pytest.mark.parametrize("provider, model, piped", [("openai", "codex", True), ("deepseek", "pi", True),
+@pytest.mark.parametrize("provider, model, piped", [("openai", "codex", True), ("pi", "pi", True),
                                                     ("anthropic", "sonnet", False), ("google", "gemini", False)])
 def test_brief_is_piped_on_stdin_only_where_the_cli_reads_it(mission, tmp_path, monkeypatch, provider, model, piped):
     store, _ = mission
@@ -565,7 +566,10 @@ def test_herdr_terminal_gets_the_brief_by_redirect_only_for_stdin_clis(mission, 
     argv = runs()[0]
     wrapper = argv.index("/bin/sh")
     assert argv[wrapper + 1:wrapper + 3] == ["-c", 'exec "$@" < "$0"']
-    assert argv[wrapper + 3].endswith("briefs/scout.md") and argv[wrapper + 4] == "codex" and argv[-1] == "-"
+    assert argv[wrapper + 3].endswith("briefs/scout.md") and argv[-1] == "-"
+    worker = argv.index("codex")  # under the filter, which sanitizes the file codex is told to write
+    assert "asw.logfilter" in argv[wrapper + 8] and wrapper + 8 < worker
+    assert argv[argv.index("-o", worker) + 1].endswith(".capture/last-message")
 
     spawn_worker(store, "m1", policy("reviewer", "anthropic", "sonnet"), "brief", tmp_path,
                  dispatch_mode="herdr-core", herdr_runner=hc)
@@ -797,14 +801,14 @@ def spawn_args(flags, tmp_path, script, role="scout"):
 def test_cli_start_amend_records_pairs_budget_and_checklist(mission, capsys):
     store, flags = mission
     config = ["--config", str(REPO / "agentswarm.toml")]
-    code, _ = run_json(capsys, "start", "--amend", *flags, *config, "--pair", "anthropic:deepseek",
+    code, _ = run_json(capsys, "start", "--amend", *flags, *config, "--pair", "anthropic:pi",
                        "--max-spawns", "3", "--check", "repro", "--wave", "1")
     state = state_of(store)
     assert code == 0 and state.budget.max_spawns == 3 and state.wave == 1
     assert state.checklist == [
         {"id": "repro", "item": "repro", "required": True, "claim_id": None, "resolved": False}]
     assert store.events("m1")[-1].payload["cross_vendor_pairs"] == [
-        {"author": "anthropic", "reviewer": "deepseek"}]
+        {"author": "anthropic", "reviewer": "pi"}]
     code, status = run_json(capsys, "status", *flags)
     assert status["budget"]["max_spawns"] == 3
 
@@ -837,18 +841,20 @@ def test_checklist_rows_reject_bad_input(values):
 def test_cli_resolve(mission, capsys):
     store, flags = mission
     run_json(capsys, "start", "--amend", *flags, "--check", "repro", "--check", "docs=c2")
-    code, out = run_json(capsys, "resolve", *flags, "repro", "--role", "lead")
+    code, out = run_json(capsys, "resolve", *flags, "repro", "--role", "lead",
+                         "--why", "read the diff", "--evidence", "commit abc123")
     assert code == 0 and out["event"]["event_type"] == "checklist_resolved"
-    assert out["event"]["payload"] == {"item_id": "repro", "resolved_by": "lead"}
+    assert out["event"]["payload"] == {"item_id": "repro", "resolved_by": "lead", "why": "read the diff",
+                                       "evidence": "commit abc123"}
     rows = {row["id"]: row["resolved"] for row in state_of(store).checklist}
     assert rows == {"repro": True, "docs": False}
 
-    code, out = run_json(capsys, "resolve", *flags, "nope")
+    code, out = run_json(capsys, "resolve", *flags, "nope", "--why", "w")
     assert code == 2 and "No checklist item 'nope'" in out["message"] and "repro" in out["message"]
-    assert run_json(capsys, "resolve", *flags, "docs", "--role", "bad/role")[0] == 2
-    assert run_json(capsys, "resolve", *flags, "docs")[0] == 0
+    assert run_json(capsys, "resolve", *flags, "docs", "--role", "bad/role", "--why", "w")[0] == 2
+    assert run_json(capsys, "resolve", *flags, "docs", "--why", "w")[0] == 0
     assert run_json(capsys, "finish", *flags)[0] == 0
-    code, out = run_json(capsys, "resolve", *flags, "docs")
+    code, out = run_json(capsys, "resolve", *flags, "docs", "--why", "w")
     assert code == 2 and "already finished" in out["message"]
 
 
@@ -1095,9 +1101,10 @@ def test_herdr_terminal_names():
 
 def test_herdr_ls_parsing_and_working_roles():
     rows = [
-        {"address": "t1", "labels": {"asw.role": "b"}, "state": "live", "status": {"state": "idle"}, "pid": 7},
-        {"address": "t2", "labels": {}, "name": "named", "state": "live", "status": None},
-        {"address": "t3", "labels": {"asw.role": "done"}, "state": "finished"},
+        {"address": "t1", "labels": {"asw.mission": "m1", "asw.role": "b"}, "state": "live",
+         "status": {"state": "idle"}, "pid": 7},
+        {"address": "t2", "labels": {"asw.mission": "m1"}, "name": "named", "state": "live", "status": None},
+        {"address": "t3", "labels": {"asw.mission": "m1", "asw.role": "done"}, "state": "finished"},
     ]
     seen = []
 
@@ -1123,7 +1130,7 @@ def test_herdr_ls_looks_up_short_rows_and_skips_vanished_ones():
         if command[2] == "t2":
             return FakeHerdr.fail(3, "not_found")
         return FakeHerdr.ok({"address": "t1", "state": "live", "pid": 9,
-                             "labels": {"asw.role": "r", "asw.token": "k"}})
+                             "labels": {"asw.mission": "m1", "asw.role": "r", "asw.token": "k"}})
 
     listed = herdr.list_mission_terminals("m1", runner=runner)
     assert [(t["role"], t["token"], t["pid"]) for t in listed] == [("r", "k", 9)]
@@ -1131,7 +1138,10 @@ def test_herdr_ls_looks_up_short_rows_and_skips_vanished_ones():
 
 def test_herdr_run_takes_the_pid_from_get(tmp_path):
     def runner(command, **kwargs):
-        return FakeHerdr.ok({"address": "t1"} if command[1] == "run" else {"address": "t1", "pid": 42})
+        if command[1] == "run":
+            return FakeHerdr.ok({"address": "t1"})
+        return FakeHerdr.ok({"address": "t1", "pid": 42,
+                             "labels": {"asw.mission": "m", "asw.role": "r", "asw.token": "t"}})
 
     out = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m", role="r", spawn_token="t", runner=runner)
     assert out["pid"] == 42
@@ -1153,25 +1163,35 @@ def test_herdr_wait_read_label_commands(tmp_path, hc):
 def test_herdr_kill_and_remove(tmp_path, hc):
     tid = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role="r", spawn_token="t",
                                     runner=hc)["terminal_id"]
-    assert herdr.kill_and_remove_terminal(tid, runner=hc) == {"terminal_id": tid, "killed": True, "removed": True}
-    assert hc.calls[-2:] == [["kill", tid, "--json"], ["rm", tid, "--json"]]
-    assert herdr.kill_and_remove_terminal(tid, runner=hc) == {
-        "terminal_id": tid, "killed": False, "removed": False}  # already gone
+    labels = herdr.launch_labels("m1", "r", "t")
+    assert herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc) == {
+        "terminal_id": tid, "killed": True, "removed": True}
+    assert hc.calls[-1] == ["kill", tid, "--json"] and hc.terminals == {}  # it answered "was removed": no rm needed
+    assert herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc) == {
+        "terminal_id": tid, "killed": False, "removed": False, "skipped": "already removed"}
+
+    def fresh(role="r"):
+        address = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role=role,
+                                            spawn_token="t", auto_rm=False, runner=hc)["terminal_id"]
+        return address, herdr.launch_labels("m1", role, "t")
+
+    tid, labels = fresh("r1")
     hc.errors = {"kill": (11, "finished"), "rm": (3, "not_found")}
-    assert not herdr.kill_and_remove_terminal(tid, runner=hc)["removed"]
+    assert not herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc)["removed"]
+    tid, labels = fresh("r2")
     hc.errors = {"kill": (1, "internal")}
     with pytest.raises(herdr.HerdrError):
-        herdr.kill_and_remove_terminal(tid, runner=hc)
+        herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc)
+    tid, labels = fresh("r3")
     hc.errors = {"kill": (11, "finished"), "rm": (1, "internal")}
     with pytest.raises(herdr.HerdrError):
-        herdr.kill_and_remove_terminal(tid, runner=hc)
-    assert hc.verbs()[-3:] == ["rm", "wait", "rm"]  # one retry
+        herdr.kill_and_remove_terminal(tid, labels=labels, runner=hc)
+    assert [v for v in hc.verbs()[-6:] if v in ("rm", "wait")][-3:] == ["rm", "wait", "rm"]  # one retry
     hc.errors = {}
-    kept = herdr.run_worker_terminal(["p"], cwd=tmp_path, mission_id="m1", role="k", spawn_token="t",
-                                     auto_rm=False, runner=hc)["terminal_id"]
-    assert herdr.kill_and_remove_terminal(kept, runner=hc) == {
+    kept, kept_labels = fresh("k")
+    assert herdr.kill_and_remove_terminal(kept, labels=kept_labels, runner=hc) == {
         "terminal_id": kept, "killed": True, "removed": True}
-    assert hc.terminals == {}
+    assert kept not in hc.terminals
 
 
 @pytest.mark.parametrize("bad", ["", None, "-t1", "--all", "scout", "t1 t2"])
@@ -1208,8 +1228,9 @@ def test_herdr_spawn_is_write_ahead_and_records_the_terminal(mission, tmp_path, 
     assert (details["terminal_id"], details["dispatch_mode"], details["pid"]) == ("t1", "herdr-core", None)
     run = hc.calls[0]
     argv = run[run.index("--") + 1:]
-    assert argv[0] == "/usr/bin/env" and argv[-3:] == python(SLEEP)
-    assert f"ASW_SPAWN_TOKEN={record.spawn_token}" in argv and "ASW_ROLE=scout" in argv
+    assert argv[0] == sys.executable and argv[-3:] == python(SLEEP)  # the allowlist shim, then the worker command
+    isolation = json.loads(argv[argv.index("--") - 1])["set"]
+    assert isolation["ASW_SPAWN_TOKEN"] == record.spawn_token and isolation["ASW_ROLE"] == "scout"
 
     gate = check_g1_liveness(state_of(store), herdr_working_roles_fn=lambda: herdr.working_mission_roles("m1"))
     assert not gate["passed"] and gate["herdr_working"] == ["scout"]
@@ -1243,7 +1264,7 @@ def test_herdr_terminal_discarded_if_reaped_during_launch(mission, tmp_path, hc)
     hc.on_run = lambda: store.append("m1", EventType.WORKER_REAP, {"reason": "raced"}, "scout")
     with pytest.raises(RuntimeError, match="reaped or closed"):
         in_terminal(store, tmp_path, hc)
-    assert hc.terminals == {} and hc.verbs() == ["run", "get", "kill", "rm"]
+    assert hc.terminals == {} and hc.verbs() == ["run", "get", "get", "kill"]
     assert count(store, EventType.WORKER_RUNNING) == 0
 
 
@@ -1257,7 +1278,6 @@ def test_herdr_reap_discards_the_terminal(mission, tmp_path, hc):
     hc.errors = {}
     reap_worker(store, "m1", "scout", "r", herdr_runner=hc)
     assert hc.terminals == {} and ["kill", record.terminal_id, "--json"] in hc.calls
-    assert ["rm", record.terminal_id, "--json"] in hc.calls
     assert state_of(store).workers["scout"]["state"] == "REAPED"
 
 
@@ -1280,7 +1300,27 @@ def test_herdr_retry_while_the_old_terminal_is_still_live(mission, tmp_path, cap
     code, out = run_json(capsys, *herdr_spawn_args(flags, tmp_path))
     assert code == 0, out
     names = [call[call.index("--name") + 1] for call in hc.calls if call[0] == "run"]
-    assert len(set(names)) == 2 and list(hc.terminals) == ["t1", "t2"]
+    assert len(set(names)) == 2 and list(hc.terminals) == ["t2"]  # recording the failure ended the first one
+    complete(store, "scout")
+    code, out = run_json(capsys, "finish", *flags)
+    assert code == 1 and out["gate_results"]["G1"]["herdr_working"] == ["scout"]
+    assert run_json(capsys, "reap", *flags, "--role", "scout")[0] == 0 and hc.terminals == {}
+    assert run_json(capsys, "finish", *flags)[0] == 0
+
+
+def test_herdr_respawn_while_the_failed_launch_terminal_survives(mission, tmp_path, capsys, hc):
+    store, flags = mission
+    assert run_json(capsys, *herdr_spawn_args(flags, tmp_path))[0] == 0
+    hc.errors = {"kill": (1, "internal")}
+    code, out = run_json(capsys, "collect", *flags, "scout", "--fail", "gave up")
+    assert code == 1 and out["ok"] is False
+    assert state_of(store).workers["scout"]["state"] == "FAILED"
+    assert list(hc.terminals) == ["t1"]  # failure recorded, old terminal still alive
+    hc.errors = {}
+    code, out = run_json(capsys, *herdr_spawn_args(flags, tmp_path))
+    assert code == 0, out
+    names = [call[call.index("--name") + 1] for call in hc.calls if call[0] == "run"]
+    assert len(set(names)) == 2 and set(hc.terminals) == {"t1", "t2"}
     complete(store, "scout")
     code, out = run_json(capsys, "finish", *flags)
     assert code == 1 and out["gate_results"]["G1"]["herdr_working"] == ["scout"]
@@ -1304,7 +1344,8 @@ def test_herdr_wait_ignores_checkins_and_reports_exit(mission, tmp_path, hc):
     outcome = wait_worker(record, wall_timeout_s=30, poll_interval_s=0.01, herdr_runner=hc)
     assert time.monotonic() - began >= 1.0  # a pending message must not spin the loop
     assert (outcome.exit_code, outcome.timed_out, outcome.stalled) == (4, False, False)
-    assert [v for v in hc.verbs() if v != "read"] == ["run", "get", "wait", "wait", "wait", "kill", "rm"]
+    assert [v for v in hc.verbs() if v != "read"] == [
+        "run", "get", "wait", "get", "wait", "get", "wait", "get", "get", "kill"]
     assert hc.verbs().count("read") == 3 and hc.terminals == {}  # the screen is read after every wait
     assert record.log_path.read_text() == "screen"
     outcome = wait_worker(record, wall_timeout_s=30, herdr_runner=hc)  # already removed by --rm
@@ -1317,7 +1358,7 @@ def test_herdr_wait_timeout_kills_and_removes(mission, tmp_path, hc):
     began = time.monotonic()
     outcome = wait_worker(record, wall_timeout_s=0.2, poll_interval_s=0.02, herdr_runner=hc)
     assert outcome.timed_out and time.monotonic() - began < 5 and hc.terminals == {}
-    assert hc.verbs()[-2:] == ["kill", "rm"]
+    assert hc.verbs()[-2:] == ["get", "kill"]
 
 
 @pytest.fixture
@@ -1336,7 +1377,7 @@ def test_herdr_wait_expired_deadline_never_waits(mission, tmp_path, hc, wall):
     hc.calls.clear()
     outcome = wait_worker(record, wall_timeout_s=wall, herdr_runner=hc)
     assert outcome.timed_out and outcome.exit_code is None
-    assert hc.verbs() == ["kill", "rm"] and hc.terminals == {}
+    assert hc.verbs() == ["get", "kill"] and hc.terminals == {}
 
 
 def hanging_wait(hc, before=lambda: None):
@@ -1355,7 +1396,7 @@ def test_herdr_wait_subprocess_timeout_still_kills_and_removes(mission, tmp_path
     store, _ = mission
     record = in_terminal(store, tmp_path, hc)
     outcome = wait_worker(record, wall_timeout_s=wall, herdr_runner=hanging_wait(hc))
-    assert outcome.timed_out and hc.verbs()[-3:] == ["wait", "kill", "rm"] and hc.terminals == {}
+    assert outcome.timed_out and hc.verbs()[-3:] == ["wait", "get", "kill"] and hc.terminals == {}
 
 
 def test_herdr_wait_other_errors_kill_only_past_the_deadline(mission, tmp_path, hc):
@@ -1429,7 +1470,7 @@ def test_herdr_cli_complete_discards_the_terminal(mission, tmp_path, capsys, hc)
     assert code == 0 and out["spawn"]["terminal_id"] == "t1" and out["spawn"]["dispatch_mode"] == "herdr-core"
     code, out = run_json(capsys, "collect", *flags, "scout", "--result-file", result_file(tmp_path))
     assert code == 0 and out["herdr_cleanup"]["removed"] and hc.terminals == {}
-    assert hc.verbs()[-2:] == ["kill", "rm"]
+    assert hc.verbs()[-2:] == ["get", "kill"]
 
 
 @pytest.mark.parametrize("own, broken", [(True, False), (False, True)])
@@ -1443,9 +1484,12 @@ def test_herdr_cli_complete_survives_own_terminal_and_failures(
     if broken:
         hc.errors = {"kill": (1, "internal")}
     code, out = run_json(capsys, "collect", *flags, "scout", "--result-file", result_file(tmp_path))
-    assert code == 0 and state_of(store).workers["scout"]["state"] == "COMPLETED"
+    assert state_of(store).workers["scout"]["state"] == "COMPLETED"
     assert list(hc.terminals) == ["t1"]
-    assert out["herdr_cleanup"]["skipped" if own else "error"]
+    if own:
+        assert code == 0 and out["herdr_cleanup"]["skipped"] == "own terminal"
+    else:
+        assert code != 0 and out["ok"] is False and out["herdr_cleanup"]["error"]
 
 
 def test_herdr_cli_finish_asks_herdr_and_fails_closed(mission, tmp_path, capsys, hc):
@@ -1586,7 +1630,7 @@ def worker_policy(provider, domain="codebase_readonly", effort=None, model="m"):
 @pytest.mark.parametrize(
     "provider, expected",
     [("anthropic", ["--effort", "high"]), ("google", ["--effort", "high"]),
-     ("deepseek", ["--thinking", "high"]), ("openai", ["-c", "model_reasoning_effort=high"])],
+     ("pi", ["--thinking", "high"]), ("openai", ["-c", "model_reasoning_effort=high"])],
 )
 def test_effort_is_forwarded_to_each_cli(tmp_path, provider, expected):
     worker, plain = worker_policy(provider, effort="high"), worker_policy(provider)
@@ -1605,16 +1649,16 @@ def test_invalid_effort_is_refused(tmp_path, effort):
 
 
 def test_pi_read_only_workers_get_pi_tool_names_and_no_mcp(tmp_path):
-    worker = worker_policy("deepseek")
+    worker = worker_policy("pi")
     command = build_headless_command(worker, compile_harness_guard(worker, tmp_path), tmp_path / "b.md")
     assert command[command.index("--tools") + 1] == "read,find,grep" and "--no-mcp" in command
     assert "Bash" not in " ".join(command)
-    writer = worker_policy("deepseek", "codebase_write")
+    writer = worker_policy("pi", "codebase_write")
     command = build_headless_command(writer, compile_harness_guard(writer, tmp_path), tmp_path / "b.md")
     assert "--tools" not in command and "--no-mcp" not in command
     assert "--tools" not in build_headless_command(
         worker_policy("anthropic"), compile_harness_guard(worker_policy("anthropic"), tmp_path), tmp_path / "b.md")
-    empty = build_worker_policy("scout", "codebase_readonly", "deepseek", "m", config=CONFIG, allowed_tools=[])
+    empty = build_worker_policy("scout", "codebase_readonly", "pi", "m", config=CONFIG, allowed_tools=[])
     command = build_headless_command(empty, compile_harness_guard(empty, tmp_path), tmp_path / "b.md")
     assert "--no-tools" in command and "--tools" not in command
 
@@ -1732,7 +1776,7 @@ def test_herdr_silent_screen_is_a_stall_and_the_terminal_is_discarded(mission, t
     began = time.monotonic()
     outcome = wait_worker(record, wall_timeout_s=30, no_output_stall_s=1.5, poll_interval_s=0.01, herdr_runner=hc)
     assert outcome.stalled and not outcome.timed_out and time.monotonic() - began < 10
-    assert hc.verbs()[-2:] == ["kill", "rm"] and hc.terminals == {}
+    assert hc.verbs()[-2:] == ["get", "kill"] and hc.terminals == {}
 
 
 def test_herdr_changing_screen_keeps_the_stall_timer_from_firing(mission, tmp_path, hc):
@@ -1765,3 +1809,14 @@ def test_codex_result_is_collected_from_the_output_file_when_there_is_no_log(mis
     codex_output_path_for(log).write_text(json.dumps(worker_json(summary="from -o")))
     path, result, tokens, cost = collect_worker_result(store, "m1", "scout")
     assert result["summary"] == "from -o" and (tokens, cost) == (0, 0.0) and path.is_file()
+
+
+def test_resolve_requires_a_reason_and_old_rows_without_one_still_fold(mission, capsys):
+    store, flags = mission
+    run_json(capsys, "start", "--amend", *flags, "--check", "docs", "--check", "old")
+    code, out = run_json(capsys, "resolve", *flags, "docs")
+    assert code == 2 and "--why" in out["message"]
+    assert run_json(capsys, "resolve", *flags, "docs", "--why", "   ")[0] == 2
+    assert not any(e.event_type is EventType.CHECKLIST_RESOLVED for e in store.events("m1"))
+    store.append("m1", EventType.CHECKLIST_RESOLVED, {"item_id": "old", "resolved_by": None})  # a historical row
+    assert {r["id"]: r["resolved"] for r in state_of(store).checklist}["old"] is True

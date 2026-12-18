@@ -18,6 +18,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .policy import herdr_helper_env
+
 BINARY = "herdr-core"
 CALL_TIMEOUT_S = 30.0
 SETTLE_TIMEOUT_S = 5
@@ -61,7 +63,13 @@ def _address(terminal_id: Any) -> str:
 
 def _invoke(args: list[str], runner: Runner | None, timeout_s: float = CALL_TIMEOUT_S) -> Any:
     try:
-        return (runner or _RUNNER)([BINARY, *args], capture_output=True, text=True, timeout=timeout_s)
+        return (runner or _RUNNER)(
+            [BINARY, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=herdr_helper_env(),
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise HerdrError(f"herdr-core {args[0]} failed: {exc}") from exc
 
@@ -130,22 +138,30 @@ def run_worker_terminal(
     """
     if not argv:
         raise ValueError("argv must not be empty")
+    labels = launch_labels(mission_id, role, spawn_token)
     args = ["run", "--bg", *(["--rm"] if auto_rm else []), "--json",
             "--name", sanitize_terminal_name(mission_id, role, spawn_token), "--cwd", str(Path(cwd).resolve())]
-    for key, value in (("mission", mission_id), ("role", role), ("token", spawn_token)):
-        args += ["--label", f"asw.{key}={value}"]
+    for key, value in labels.items():
+        args += ["--label", f"{key}={value}"]
     raw = _call([*args, "--", *argv], runner)
     terminal = _terminal_object(raw)
     terminal_id = _terminal_id(terminal)
     if not isinstance(terminal_id, str) or not _ADDRESS.fullmatch(terminal_id):
         raise HerdrError(f"herdr-core run returned no terminal address: {terminal_id!r}")
     pid = terminal.get("pid")
-    if pid is None:  # ``run`` prints a short record without it
+    if pid is None:  # ``run`` prints a short record without it; the address may already be someone else's
         try:
-            pid = (get_terminal(terminal_id, runner=runner) or {}).get("pid")
+            found = get_terminal(terminal_id, runner=runner)
         except HerdrError:
-            pass  # the terminal runs; an unknown pid must not fail the launch
+            found = None  # the terminal runs; an unknown pid must not fail the launch
+        if found is not None and _labels_match(found, labels):
+            pid = found.get("pid")
     return {"terminal_id": terminal_id, "pid": pid if isinstance(pid, int) and pid > 0 else None, "raw": raw}
+
+
+def _labels_match(terminal: Mapping[str, Any], expected: Mapping[str, str]) -> bool:
+    found = terminal.get("labels")
+    return isinstance(found, dict) and all(key in found and found[key] == value for key, value in expected.items())
 
 
 def list_mission_terminals(
@@ -168,6 +184,8 @@ def list_mission_terminals(
                 continue
             row = full
         labels = row.get("labels") or {}
+        if not isinstance(labels, dict) or labels.get("asw.mission") != mission_id:
+            continue  # the address was reused by another mission's terminal
         status = row.get("status")
         state = row.get("state")
         terminals.append(
@@ -208,9 +226,19 @@ def wait_terminal(terminal_id: str, *, timeout_s: int = 180, runner: Runner | No
     raise error
 
 
-def read_terminal(terminal_id: str, *, lines: int = 80, runner: Runner | None = None) -> str:
-    """The screen plus ``lines`` of history. Worker output: treat it as untrusted."""
-    data = _call(["read", _address(terminal_id), "--lines", str(int(lines)), "--json"], runner)
+def read_terminal(
+    terminal_id: str, *, lines: int = 80, runner: Runner | None = None, labels: Mapping[str, str] | None = None
+) -> str:
+    """The screen plus ``lines`` of history. Worker output: treat it as untrusted.
+
+    With ``labels`` the terminal must still carry all of them, or the address was reused.
+    """
+    terminal_id = _address(terminal_id)
+    if labels is not None:
+        terminal = get_terminal(terminal_id, runner=runner)
+        if terminal is None or not _labels_match(terminal, labels):
+            raise HerdrError(f"herdr-core terminal {terminal_id} is not this launch's terminal", kind="not_found")
+    data = _call(["read", terminal_id, "--lines", str(int(lines)), "--json"], runner)
     text = data.get("text") if isinstance(data, dict) else None
     if not isinstance(text, str):
         raise HerdrError("herdr-core read returned no text")
@@ -226,18 +254,52 @@ def label_terminal(
     return _terminal_object(_call(["label", _address(terminal_id), *pairs, "--json"], runner))
 
 
-def kill_and_remove_terminal(
-    terminal_id: str, *, runner: Runner | None = None, env: Mapping[str, str] | None = None
-) -> dict[str, Any]:
-    """End the program and discard the terminal. Already ended or removed is success.
+def launch_labels(mission_id: str, role: str, spawn_token: str) -> dict[str, str]:
+    """The labels that tie a terminal to one launch. An address alone does not: herdr may give it out again."""
+    return {"asw.mission": mission_id, "asw.role": role, "asw.token": spawn_token}
 
-    The caller's own terminal is never touched.
+
+LAUNCH_LABEL_KEYS = ("asw.mission", "asw.role", "asw.token")
+
+
+def _require_launch_labels(labels: Mapping[str, str] | None) -> Mapping[str, str]:
+    if not isinstance(labels, Mapping) or any(
+        not isinstance(labels.get(key), str) or not labels.get(key) for key in LAUNCH_LABEL_KEYS
+    ):
+        raise ValueError(f"Terminal cleanup needs mission, role and token labels: {labels!r}")
+    return labels
+
+
+def _ownership(terminal_id: str, labels: Mapping[str, str], runner: Runner | None) -> str:
+    """``ours``, ``gone`` or ``other`` as the terminal looks right now."""
+    terminal = get_terminal(terminal_id, runner=runner)
+    if terminal is None:
+        return "gone"
+    if not _labels_match(terminal, labels):
+        return "other"
+    return "ours"
+
+
+def kill_and_remove_terminal(
+    terminal_id: str, *, labels: Mapping[str, str] | None = None, runner: Runner | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """End the program and discard the terminal. Already ended or removed is success, so it can be repeated.
+
+    ``labels`` must hold the launch's mission, role and token; the terminal is looked up before every
+    kill and rm and left alone unless it still carries all of them. The caller's own terminal is never touched.
     """
     terminal_id = _address(terminal_id)
     env = os.environ if env is None else env
     report: dict[str, Any] = {"terminal_id": terminal_id, "killed": False, "removed": False}
     if terminal_id == env.get("HC_TERMINAL_ID"):
         return {**report, "skipped": "own terminal"}
+    labels = _require_launch_labels(labels)
+    ownership = _ownership(terminal_id, labels, runner)
+    if ownership == "gone":
+        return {**report, "skipped": "already removed"}
+    if ownership == "other":
+        return {**report, "skipped": "not this launch's terminal"}
 
     try:
         result = _call(["kill", terminal_id, "--json"], runner)
@@ -246,13 +308,19 @@ def kill_and_remove_terminal(
             raise
         # Killing a live ``--rm`` terminal reports not_found "t7 was removed".
         if exc.kind == "not_found" and "was removed" in str(exc):
-            report.update(killed=True, removed=True)
+            return {**report, "killed": True, "removed": True}
     else:
         report["killed"] = True
         if isinstance(result, dict) and _terminal_object(result).get("state") == "live":
             wait_terminal(terminal_id, timeout_s=SETTLE_TIMEOUT_S, runner=runner)
 
     for attempt in (1, 2):
+        ownership = _ownership(terminal_id, labels, runner)
+        if ownership == "gone":
+            report["removed"] = True
+            break
+        if ownership == "other":
+            return {**report, "skipped": "not this launch's terminal"}
         try:
             _call(["rm", terminal_id, "--json"], runner)
         except HerdrError as exc:

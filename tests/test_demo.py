@@ -122,7 +122,7 @@ def test_run_demo_fast_exits_zero_with_every_gate_passing(tmp_path):
         assert f"{gate} PASS" in done.stdout
     assert "Wall-clock time:" in done.stdout and "Tokens used: 0" in done.stdout and "Cost: $0.0000" in done.stdout
 
-    result = json.loads((work / ".squad" / "demo" / "result.json").read_text())
+    result = json.loads((work / ".agent-swarm" / "demo" / "result.json").read_text())
     assert result["status"] == "FINISHED" and all(g["passed"] for g in result["gate_results"].values())
     assert result["gate_results"]["G3"]["status"] == "PASS"
     assert (work / "head" / "pkg" / "rate_limiter.py").read_text() == setup.FIXED_SOURCE
@@ -139,8 +139,8 @@ def test_run_demo_accepts_a_relative_dir(tmp_path):
 
 
 @pytest.mark.parametrize("author, reviewer, pair", [
-    ("claude", "pi", "anthropic:deepseek"), ("codex", "agy", "openai:google"),
-    ("agy", "claude", "google:anthropic"), ("pi", "codex", "deepseek:openai"),
+    ("claude", "pi", "anthropic:pi"), ("codex", "agy", "openai:google"),
+    ("agy", "claude", "google:anthropic"), ("pi", "codex", "pi:openai"),
 ])
 def test_run_demo_fast_accepts_any_cross_vendor_author_and_reviewer(tmp_path, author, reviewer, pair):
     work = tmp_path / "work"
@@ -149,7 +149,7 @@ def test_run_demo_fast_accepts_any_cross_vendor_author_and_reviewer(tmp_path, au
     assert f"Author: {author}" in done.stderr and f"Reviewer: {reviewer}" in done.stderr
     assert "G1 PASS" in done.stdout and "G3 PASS" in done.stdout and "G4 PASS" in done.stdout
     status = json.loads(subprocess.run([sys.executable, "-m", "asw.cli", "status", "--mission-id", "demo",
-                                        "--squad-dir", str(work / ".squad")],
+                                        "--squad-dir", str(work / ".agent-swarm")],
                                        capture_output=True, text=True, check=True).stdout)
     assert status["cross_vendor_pairs"] == [pair.split(":")]
     families = {role: w["details"]["provider_family"] for role, w in status["workers"].items()}
