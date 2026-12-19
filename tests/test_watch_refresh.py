@@ -40,7 +40,7 @@ def test_idle_refresh_keeps_clock_and_liveness_live(tmp_path):
             patch.object(cli, "utc_now", side_effect=times):
         first, second, third = watch(tmp_path, lambda: None,
                                      lambda: store.append("m", EventType.WORKER_FAIL, {}, "coder"))
-    assert "1s" in first and "2s" in second and "FAILED" in third
+    assert "1s" in first and "2s" in second and "Next: failed coder" in third
     assert gates.call_count == 3
     assert fold.call_count == 2
 

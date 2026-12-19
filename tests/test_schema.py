@@ -157,33 +157,32 @@ def test_karpathy_doctrine_exists_and_is_linked():
 def test_agentswarm_config_has_models_for_every_role_and_provider():
     config = load_config(ROOT / "agentswarm.toml")
     defaults = {
-        "lead": ("anthropic", "high"),
+        "lead": ("anthropic", "medium"),
         "scout": ("anthropic", "medium"),
         "worker": ("pi", "high"),
-        "challenger": ("google", "high"),
-        "judge": ("google", "high"),
-    }
-    strongest = {
-        "anthropic": "claude-opus-5-5",
-        "openai": "gpt-6.2-sol",
-        "google": "gemini-4-neon-high",
-        "pi": "deepseek/deepseek-v4-pro",
-    }
-    fast = {
-        "anthropic": "claude-sonnet-5-5",
-        "openai": "gpt-6.1-terra",
-        "google": "gemini-4-hydrogen-medium",
-        "pi": "deepseek/deepseek-flash",
+        "challenger": ("openai", "medium"),
+        "reviewer": ("openai", "medium"),
+        "judge": ("google", "medium"),
     }
     assert config["panels"]["arena_judge"] == ["google", "anthropic", "openai"]
+    assert set(config["panels"]["arena_judge"]) - set(config["panels"]["arena"])
     for role, (provider, effort) in defaults.items():
         role_config = config["roles"][role]
         assert (role_config["provider_family"], role_config["effort"]) == (provider, effort)
         assert "model" not in role_config  # one source of truth: the per-provider table
-        expected = fast if role == "scout" else strongest
-        assert {family: entry for family, entry in role_config["models"].items()} == {
-            family: {"model": model} for family, model in expected.items()
-        }
+        models = role_config["models"]
+        assert set(models) == {"anthropic", "openai", "google", "pi"}
+        assert models["pi"]["model"] == "default"
+        google = models["google"]
+        assert google["model"].startswith(("gemini-4-neon-", "gemini-helium-"))
+        assert google["model"].rsplit("-", 1)[-1] == google.get("effort", effort)
+        if role == "scout":
+            assert models["anthropic"]["model"] == "claude-sonnet-5-5"
+            assert models["openai"]["model"] == "gpt-6.1-terra"
+        else:
+            assert models["anthropic"]["model"] == "claude-opus-5-5"
+            assert models["openai"]["model"] == "gpt-6.2-sol"
+    assert config["roles"]["worker"]["models"]["openai"]["effort"] == "low"
 
 
 def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
@@ -285,19 +284,14 @@ def test_skill_playbook_links_resolve_inside_the_skill_directory():
     ]
 
 
-def test_pyproject_bundles_defaults_and_limits_the_sdist():
+def test_pyproject_uses_only_setuptools_to_build():
     tomllib = pytest.importorskip("tomllib")
-    targets = tomllib.loads(
-        (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    )["tool"]["hatch"]["build"]["targets"]
-    assert targets["wheel"]["force-include"] == {
-        "agentswarm.toml": "asw/data/agentswarm.toml",
-        "doctrine": "asw/data/doctrine",
-        "skills/agent-swarm-skill": "asw/data/skills/agent-swarm-skill",
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["build-system"] == {
+        "requires": ["setuptools>=77"],
+        "build-backend": "setuptools.build_meta",
     }
-    only = set(targets["sdist"]["only-include"])
-    assert {"pyproject.toml", "agentswarm.toml", "doctrine", "skills", "src", "tests"} <= only
-    assert not only & {"venv", ".venv", ".squad", ".agent-swarm", "dist"}
+    assert "hatch" not in pyproject["tool"]
 
 
 def test_pyproject_has_zero_runtime_dependencies():

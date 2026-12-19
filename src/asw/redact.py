@@ -473,9 +473,37 @@ def _userinfo_secrets(value: str) -> list[str]:
     return [userinfo, password, unquote(password)] if password else []
 
 
+def _newline_spellings(value: str) -> set[str]:
+    lf = value.replace("\r\n", "\n")
+    return {value, lf, lf.replace("\n", "\r\n")}
+
+
+def _multiline_pattern(lines: list[str], cr: str = "\r", lf: str = "\n") -> re.Pattern[str]:
+    # The CR is optional independently at each break. The LF must follow it directly.
+    separator = "(?:" + re.escape(cr) + ")?" + re.escape(lf)
+    return re.compile(separator.join(map(re.escape, lines)))
+
+
+@lru_cache(maxsize=128)
+def _multiline_patterns(secret: str) -> tuple[tuple[re.Pattern[str], str], ...]:
+    """Patterns and their longest spellings, before and after JSON escaping."""
+    lines = secret.split("\n")
+    patterns = [(_multiline_pattern(lines), "\r\n".join(lines))]
+    for ascii_only in (True, False):
+        parts = [*lines, "\r", "\n"]
+        for _ in range(2):
+            parts = [json.dumps(part, ensure_ascii=ascii_only)[1:-1] for part in parts]
+            *encoded_lines, cr, lf = parts
+            entry = (_multiline_pattern(encoded_lines, cr, lf), (cr + lf).join(encoded_lines))
+            if entry not in patterns:
+                patterns.append(entry)
+    return tuple(patterns)
+
+
 def _spellings(value: str) -> set[str]:
     """``value`` as output may show it: itself, its longer lines, JSON-escaped once or twice, percent-encoded."""
-    plain = {value, *(line.strip() for line in value.splitlines() if len(line.strip()) >= 2 * MIN_SECRET_VALUE_LEN)}
+    plain = _newline_spellings(value)
+    plain.update(line.strip() for line in value.splitlines() if len(line.strip()) >= 2 * MIN_SECRET_VALUE_LEN)
     out = set(plain)
     for text in plain:
         for ascii_only in (True, False):
@@ -647,6 +675,9 @@ def _is_credentials(value: str) -> bool:
 def _raw_secret_spans(text: str, secrets: tuple[str, ...], headers: bool = True) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for secret in secrets:
+        if "\n" in secret:
+            spans.extend(_multiline_secret_spans(text, secret))
+            continue
         start = text.find(secret)
         while start != -1:
             spans.append((start, start + len(secret)))
@@ -687,6 +718,18 @@ def _raw_secret_spans(text: str, secrets: tuple[str, ...], headers: bool = True)
     return spans
 
 
+def _multiline_secret_spans(text: str, secret: str, *, escaped: bool = True) -> Iterator[tuple[int, int]]:
+    for index, (pattern, _) in enumerate(_multiline_patterns(secret.replace("\r\n", "\n"))):
+        if index and not escaped:
+            break
+        if ("\n" if index == 0 else "\\n") not in text:
+            continue
+        match = pattern.search(text)
+        while match is not None:
+            yield match.span()
+            match = pattern.search(text, match.start() + 1)
+
+
 def _secret_spans(text: str, secrets: tuple[str, ...], headers: bool = True) -> list[tuple[int, int]]:
     """Where ``text`` holds a secret: sorted, disjoint ``(start, end)`` pairs. ``headers=False`` is for text made
     by joining arguments: a Basic or Bearer header value then needs 12 characters, as before short values counted."""
@@ -696,12 +739,15 @@ def _secret_spans(text: str, secrets: tuple[str, ...], headers: bool = True) -> 
         if original is not None:
             spans += [(original(start), original(end - 1) + 1)
                       for start, end in _raw_secret_spans(clean, secrets, headers)]
-    if not spans:
-        return spans
+    return _merge_spans(text, spans)
+
+
+def _merge_spans(text: str, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     spans.sort()
     merged: list[tuple[int, int]] = []
     for start, end in spans:
-        if text.startswith(_PLACEHOLDER, start):  # already redacted
+        if (text.startswith(_PLACEHOLDER, start)
+                and text.find("\n", start, end) == -1 and text.find("\\n", start, end) == -1):
             continue
         if merged and start <= merged[-1][1]:
             merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
@@ -881,6 +927,13 @@ def _redact_output(text: str, secrets: tuple[str, ...]) -> str:
         return redacted
     if _parsed(text) is not None:
         return _redact_json_text(text, secrets)
+    # Redact multiline literals before trying to read individual JSON lines.
+    if changed and "\n" in text:
+        spans = [span for secret in secrets if "\n" in secret
+                 for span in _multiline_secret_spans(text, secret, escaped=False)]
+        if spans:
+            text = _replace_spans(text, _merge_spans(text, spans))
+            redacted = _redact_secrets_with_values(text, secrets)[0]
     # Pieces of a document, such as the lines of a pretty-printed one, are handled before the text is split.
     pieces = _redact_fragments(text)
     if pieces != text:

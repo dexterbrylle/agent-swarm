@@ -1,0 +1,489 @@
+/* Dashboard theme for the mission summary page (dark and light). Load it after the to-html styles. */
+
+:root {
+  color-scheme: light dark;
+
+  /* Exact board.css palette tokens */
+  --bg: light-dark(#f5f5f3, #060606);
+  --panel: light-dark(#ffffff, #0c0c0c);
+  --card: linear-gradient(
+    180deg,
+    light-dark(#ffffff, #0f0f0f),
+    light-dark(#ffffff, #090909)
+  );
+  --line: light-dark(#ebeae6, #1c1c1b);
+  --line2: light-dark(#dedcd6, #262624);
+  --text: light-dark(#1d1c1a, #f3f2ee);
+  --muted: light-dark(#77756f, #8d8b84);
+  --faint: light-dark(#a9a7a0, #5e5c55);
+  --track: light-dark(#f2f1ed, #141413);
+  --segOn: light-dark(#ffffff, #1f1f1d);
+  --ok: light-dark(#286e33, #5fe08a);
+  --okbg: light-dark(#e8f5e9, #122016);
+  --bad: light-dark(#b4401b, #ff6b5b);
+  --badbg: light-dark(#fcebe4, #2a1210);
+  --warn: light-dark(#946200, #f1c96b);
+  --warnbg: light-dark(#fbf2d7, #2a2412);
+  --nonebg: light-dark(#f2f1ed, #161615);
+  --tint: light-dark(0.12, 0.2);
+  --shadow:
+    inset 0 1px 0 light-dark(transparent, rgba(255, 255, 255, 0.035)),
+    0 1px 2px light-dark(rgba(25, 25, 15, 0.05), transparent),
+    0 20px 50px light-dark(transparent, rgba(0, 0, 0, 0.35));
+
+  /* Renderer token mappings (>= 4.5:1 text contrast in both themes) */
+  --surface: var(--panel);
+  --surface-elevated: var(--panel);
+  --ink: var(--text);
+  --ink-muted: light-dark(#62605a, #8d8b84);
+  --ink-subtle: light-dark(#62605a, #8d8b84);
+  --border: var(--line);
+  --border-strong: var(--line2);
+  --accent-soft: var(--track);
+  --ok-bg: var(--okbg);
+  --warn-bg: var(--warnbg);
+
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --radius: 22px;
+  --sidebar-w: 268px;
+  --content-w: 1060px;
+}
+
+html,
+body {
+  overflow-x: clip;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+/* Layout shell & sidebar */
+.shell {
+  max-width: 1400px;
+  padding: 0;
+  gap: 0;
+}
+
+.sidebar {
+  background: var(--bg);
+  border-right: 1px solid var(--line);
+  padding: 24px 16px;
+}
+
+.brand {
+  padding: 0 10px 20px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.brand-title {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.03em;
+}
+
+.toc-label {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--ink-subtle);
+  padding: 6px 10px 0;
+  margin-bottom: 8px;
+}
+
+.toc {
+  gap: 2px;
+}
+
+.toc a {
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.toc a:hover,
+.toc a[aria-current="true"] {
+  background: var(--track);
+  color: var(--text);
+}
+
+.sidebar-footer {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+
+.source-link {
+  color: var(--ink-subtle);
+  font-size: 12px;
+}
+
+.theme-btn {
+  border: 1px solid var(--line2);
+  background: var(--track);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  padding: 6px 12px;
+  border-radius: 10px;
+}
+
+.theme-btn:hover {
+  border-color: var(--ink-muted);
+  color: var(--text);
+}
+
+main {
+  min-width: 0;
+  width: 100%;
+  max-width: var(--content-w);
+  margin: 0 auto;
+  padding: 26px 32px 56px;
+}
+
+/* Header & typography */
+.doc-header {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 24px;
+  margin-bottom: 24px;
+}
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: var(--ink-subtle);
+}
+
+h1 {
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  margin: 2px 0 8px;
+}
+
+.lead {
+  font-size: 14.5px;
+  color: var(--ink-muted);
+  margin: 0 0 20px;
+  max-width: 72ch;
+}
+
+section {
+  min-width: 0;
+  margin-bottom: 34px;
+}
+
+h2 {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+  margin: 0 0 14px;
+}
+
+p {
+  color: var(--text);
+  margin: 0 0 12px;
+}
+
+ul,
+ol {
+  margin: 0 0 16px;
+  padding-left: 20px;
+}
+
+li {
+  margin-bottom: 6px;
+  color: var(--text);
+}
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--track);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--text);
+}
+
+/* Status banner */
+blockquote {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--warn);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  padding: 14px 18px;
+  margin: 0 0 24px;
+  color: var(--text);
+}
+
+blockquote p {
+  margin: 0;
+  color: var(--text);
+}
+
+/* Large monospaced metric tiles matching board.css .kpis / .kpi */
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 20px;
+}
+
+.metric {
+  --k: #7c8cff;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 18px 20px;
+}
+
+.metric:nth-child(2) {
+  --k: var(--warn);
+}
+
+.metric:nth-child(3) {
+  --k: var(--ok);
+}
+
+.metric:nth-child(4) {
+  --k: #5ec2f0;
+}
+
+.metric::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 75%;
+  background: radial-gradient(120% 100% at 50% 135%, var(--k), transparent 70%);
+  opacity: 0.14;
+  pointer-events: none;
+}
+
+.metric-label {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.metric-label::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--k);
+  box-shadow: 0 0 10px var(--k);
+}
+
+.metric-val {
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+  font-size: 26px;
+  font-weight: 500;
+  line-height: 1.15;
+  color: var(--text);
+  margin: 0;
+  white-space: nowrap;
+}
+
+/* Cards */
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+/* Tables: board.css card styling + horizontal scroll inside own box */
+.table-wrapper {
+  container-type: normal;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  max-inline-size: 100%;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  margin: 16px 0 22px;
+}
+
+table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+thead {
+  display: table-header-group;
+}
+
+tbody {
+  display: table-row-group;
+}
+
+tr {
+  display: table-row;
+}
+
+thead th {
+  display: table-cell;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+  color: var(--ink-muted);
+  font-weight: 500;
+  font-size: 12px;
+  text-align: left;
+  padding: 13px 12px 11px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+tbody th,
+tbody td {
+  display: table-cell;
+  text-align: left;
+  vertical-align: middle;
+  padding: 11px 12px;
+  border-top: 1px solid var(--line);
+  border-bottom: 0;
+  background: transparent;
+  color: var(--text);
+}
+
+tbody tr:first-child th,
+tbody tr:first-child td {
+  border-top: 0;
+}
+
+tbody th {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+th:first-child,
+td:first-child {
+  padding-left: 20px;
+}
+
+th:last-child,
+td:last-child {
+  padding-right: 20px;
+}
+
+/* Monospace alignment for numeric / cost columns */
+tbody td:nth-last-child(1),
+tbody td:nth-last-child(2),
+tbody tr:has(td:nth-child(5)) td:nth-child(4) {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+tbody td[data-label]::before {
+  content: none;
+}
+
+/* Mobile bar & responsive breakpoints (including 390px) */
+.mobile-bar {
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  padding: 10px 16px;
+  max-width: 100%;
+}
+
+.mobile-nav {
+  min-width: 0;
+  flex: 1;
+}
+
+.mobile-nav a {
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+@media (max-width: 1160px) {
+  .metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 960px) {
+  .shell {
+    padding: 0 16px;
+  }
+
+  main {
+    padding: 20px 0 56px;
+  }
+}
+
+@media (max-width: 520px) {
+  .metrics {
+    gap: 10px;
+  }
+
+  .metric {
+    padding: 14px;
+    border-radius: 16px;
+  }
+
+  .metric-label {
+    font-size: 12px;
+  }
+
+  .metric-val {
+    font-size: 18px;
+  }
+
+  .table-wrapper {
+    border-radius: 16px;
+  }
+
+  th:first-child,
+  td:first-child {
+    padding-left: 14px;
+  }
+
+  th:last-child,
+  td:last-child {
+    padding-right: 14px;
+  }
+
+  tbody td {
+    white-space: nowrap;
+  }
+}

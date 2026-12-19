@@ -19,7 +19,7 @@ from asw.schema import EventType
 from asw.spawn import mission_state
 from asw.store import LedgerStore, Transaction
 
-DOMAINS = "".join((Path(__file__).parents[1] / "agentswarm.toml").read_text().partition("[domains")[1:])
+DOMAINS = "".join((Path(__file__).parents[1] / "agentswarm.toml").read_text().partition("\n[domains.")[1:])
 
 
 def git(*args, cwd):

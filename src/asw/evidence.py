@@ -21,7 +21,9 @@ from asw.schema import (
     EvidenceRecord,
     LedgerEvent,
     MissionState,
+    _claim_from_dict,
     evidence_from_dict,
+    valid_claim_id,
 )
 
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
@@ -77,6 +79,28 @@ def parse_iso_instant(value: Any) -> datetime:
         return parsed.astimezone(timezone.utc)
     except OverflowError as exc:
         raise ValueError("instant is out of range") from exc
+
+
+def parse_ledger_time(text: Any) -> datetime | None:
+    """Parse a ledger time, including older rows without an explicit offset."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    candidate = text.strip()
+    try:
+        return parse_iso_instant(candidate)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(candidate[:-1] + "+00:00" if candidate.endswith("Z") else candidate)
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def event_time(event: LedgerEvent) -> datetime | None:
+    """When the event was recorded, or None for a time no asw ledger can hold."""
+    moment = parse_ledger_time(event.timestamp)
+    return moment if moment is not None and 2000 <= moment.year < 2100 else None
 
 
 def unusable_command(command: Any) -> str | None:
@@ -205,23 +229,29 @@ class ClaimLedger:
     def apply(self, event: LedgerEvent) -> None:
         payload = event.payload if isinstance(event.payload, dict) else {}
         if event.event_type is EventType.WORKER_COMPLETE and event.role:
-            self._complete(event.role, _claims_of(payload), event.seq)
+            self._complete(event.role, _claims_of(payload), event.seq, event_time(event) is not None)
         elif event.event_type is EventType.CLAIM_VERIFIED:
-            self._verify(event.role, payload, event.seq)
+            self._verify(event.role, payload, event.seq, event_time(event) is not None)
 
-    def _complete(self, role: str, claims: list[dict[str, Any]], seq: int) -> None:
+    def _complete(self, role: str, claims: list[dict[str, Any]], seq: int, dated: bool) -> None:
         for pair in [pair for pair in self.active if pair[0] == role]:
             self.stale += self.active.pop(pair).checked
         for claim in claims:
-            verdict = claim.get("verdict")
-            self.active[role, claim["claim_id"]] = ActiveClaim(
-                claim["claim_id"], seq, verdict, claim.get("summary", ""),
-                verdict if verdict in VERDICTS else ClaimVerdict.INCONCLUSIVE.value, claim.get("evidence"),
-            )
+            claim_id = claim["claim_id"]
+            if not valid_claim_id(claim_id):
+                continue
+            try:
+                record = _claim_from_dict(claim)
+            except (ValueError, TypeError, KeyError):
+                verdict, summary, evidence = ClaimVerdict.INCONCLUSIVE.value, "", None
+            else:
+                verdict, summary = record.verdict.value, record.summary
+                evidence = claim.get("evidence") if dated else None
+            self.active[role, claim_id] = ActiveClaim(claim_id, seq, verdict, summary, verdict, evidence)
 
-    def _verify(self, role: str | None, payload: dict[str, Any], seq: int) -> None:
+    def _verify(self, role: str | None, payload: dict[str, Any], seq: int, dated: bool) -> None:
         claim_id = payload.get("claim_id")
-        if not role or not isinstance(claim_id, str):
+        if not role or not valid_claim_id(claim_id):
             self.invalid += 1
             return
         claim = self.active.get((role, claim_id))
@@ -230,7 +260,7 @@ class ClaimLedger:
             return
         verdict, evidence = payload.get("verdict"), payload.get("evidence")
         verified = verdict == ClaimVerdict.VERIFIED.value
-        if verdict not in VERDICTS:
+        if not dated or verdict not in VERDICTS or not isinstance(payload.get("summary", ""), str):
             valid = False
         elif verified:
             valid = (validate_evidence(evidence, verdict, require_explicit_exit_code=True)[0]

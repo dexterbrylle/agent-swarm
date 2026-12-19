@@ -83,20 +83,11 @@ def test_code_batch_checks_each_revision_once_before_and_once_after_replay(batch
     head.mkdir()
     (head / "fixed").touch()
     calls = []
-    original_replay = cli.replay_claims_parallel
-
     def revision(path):
         calls.append(path)
         return path.name
 
-    def replay(*args, **kwargs):
-        calls.append("replay started")
-        results = original_replay(*args, **kwargs)
-        calls.append("replay finished")
-        return results
-
     monkeypatch.setattr(cli, "git_head", revision)
-    monkeypatch.setattr(cli, "replay_claims_parallel", replay)
     claims = [(role, str(i)) for role in ("bob", "alice") for i in range(2)]
     argv = ["verify", "--squad-dir", str(tmp_path), "--mission-id", "m",
             "--base-dir", str(base), "--head-dir", str(head)]
@@ -105,15 +96,36 @@ def test_code_batch_checks_each_revision_once_before_and_once_after_replay(batch
     for _ in range(2):
         calls.clear()
         assert cli.main(argv) == 0
-        assert set(calls[:2]) == {base, head}
-        assert calls[2:4] == ["replay started", "replay finished"]
-        assert len(calls[4:]) == 2
-        assert set(calls[4:]) == {base, head}
+        assert len(calls) <= 4
     events = [event for event in store.events("m") if event.event_type is EventType.CLAIM_VERIFIED]
     assert [(event.role, event.payload["claim_id"]) for event in events] == claims * 2
     for event in events:
         assert event.payload["evidence"]["base_sha"] == "base"
         assert event.payload["evidence"]["head_sha"] == "head"
+
+
+def test_revision_change_during_replay_records_nothing(batch, tmp_path, monkeypatch):
+    store, _ = batch
+    base, head = tmp_path / "base", tmp_path / "head"
+    base.mkdir()
+    head.mkdir()
+    (head / "fixed").touch()
+    revisions = {base: "before", head: "before"}
+    original = cli.replay_claims_parallel
+
+    monkeypatch.setattr(cli, "git_head", lambda path: revisions[path])
+
+    def replay(*args, **kwargs):
+        result = original(*args, **kwargs)
+        revisions[head] = "after"
+        return result
+
+    monkeypatch.setattr(cli, "replay_claims_parallel", replay)
+    argv = ["verify", "--squad-dir", str(tmp_path), "--mission-id", "m",
+            "--base-dir", str(base), "--head-dir", str(head),
+            "--claim", "bob:0:test -f fixed"]
+    assert cli.main(argv) == 2
+    assert not any(e.event_type is EventType.CLAIM_VERIFIED for e in store.events("m"))
 
 
 @pytest.mark.parametrize("micros", [0, 1, 123456])

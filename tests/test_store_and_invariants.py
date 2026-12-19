@@ -273,7 +273,7 @@ def test_i11_in_memory_payload_key_order_is_irrelevant():
 
 def test_i11_fold_is_pure_and_tracks_retries():
     events = [
-        LedgerEvent(seq=i, mission_id="m1", event_type=kind, timestamp=f"t{i}", payload=payload, role=role)
+        LedgerEvent(seq=i, mission_id="m1", event_type=kind, timestamp="2026-01-01T00:00:00Z", payload=payload, role=role)
         for i, (kind, role, payload) in enumerate(mission_script(), 1)
     ]
     before = to_canonical_json(events)
@@ -311,7 +311,7 @@ def checklist_events(*extra, plan=None):
         *extra,
     ]
     return [
-        LedgerEvent(seq=index, mission_id="m1", event_type=kind, timestamp="t", payload=payload, role=role)
+        LedgerEvent(seq=index, mission_id="m1", event_type=kind, timestamp="2026-01-01T00:00:00Z", payload=payload, role=role)
         for index, (kind, role, payload) in enumerate(script, 1)
     ]
 
@@ -517,11 +517,11 @@ def test_cli_finish_blocks_inconclusive_claim_and_open_checklist(mission, tmp_pa
 @pytest.mark.parametrize("watch", [["status", "--watch"], ["watch"]])
 def test_cli_fail_and_watch_once(mission, capsys, watch):
     squad, flags = mission
-    LedgerStore(squad).append("m1", EventType.WORKER_SPAWNING, {"harness": "codex\x1b[2J"}, "coder")
+    LedgerStore(squad).append("m1", EventType.WORKER_SPAWNING, {"model": "codex\x1b[2J"}, "coder")
     assert run(capsys, "collect", *flags, "scout", "--fail", "no result file")[0] == 0
     code, frame = run(capsys, *watch, *flags, "--once")
     assert code == 0
-    assert "G1:BLOCK" in frame and "scout" in frame and "FAILED" in frame and "codex" in frame
+    assert "G1:BLOCK" in frame and "Next: failed scout" in frame and "codex" in frame
     assert "events=4" in frame and "\x1b" not in frame
 
 
@@ -648,11 +648,11 @@ def test_decide_after_finish_is_rejected_and_artifacts_are_unchanged(mission, ca
     [
         ({"HERDR_ENV": "1"}, "herdr", ["herdr", "pane", "split"]),
         ({"HC_TERMINAL_SOCKET": "/x.sock"}, "herdr-core", ["herdr-app", "do", "terminal.open"]),
-        ({}, "outside", ["herdr", "--session", "agent-swarm"]),
+        ({}, "outside", ["codex"]),
     ],
 )
 def test_agent_swarm_dry_run(monkeypatch, tmp_path, capsys, env, mode, first):
-    for name in ("HERDR_ENV", "HC_TERMINAL_SOCKET"):
+    for name in ("HERDR_ENV", "HC_TERMINAL_SOCKET", "REX_BLOCK"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -666,13 +666,13 @@ def test_agent_swarm_dry_run(monkeypatch, tmp_path, capsys, env, mode, first):
     assert cli.agent_swarm_main(["fix auth race", "--lead", "codex", "--dry-run"]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["mode"] == mode and plan["lead"] == "codex" and plan["session"] == "agent-swarm"
-    assert plan["steps"][0]["argv"][:3] == first
+    assert plan["steps"][0]["argv"][:len(first)] == first
     assert plan["lead_argv"][0] == "codex" and "fix auth race" in plan["lead_argv"][-1]
     assert list(tmp_path.iterdir()) == []
 
 
 def test_fold_sums_spend_across_a_failed_attempt_and_its_retry(tmp_path):
-    store = LedgerStore.init(tmp_path / "squad", clock=counter_clock())
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: "2026-01-01T00:00:00Z")
     events = [
         (EventType.WORKER_SPAWNING, {"harness": "pi"}),
         (EventType.WORKER_FAIL, {"reason": "stalled", "tokens_used": 1000, "cost_usd": 0.4}),
@@ -695,7 +695,7 @@ def test_failure_and_completion_of_one_launch_count_once_in_fold_and_budget(tmp_
     from asw.spawn import _spend
     from asw.store import effective_spend, raw_spend
 
-    store = LedgerStore.init(tmp_path / "squad", clock=counter_clock())
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: "2026-01-01T00:00:00Z")
     done = {"role": "scout", "status": "PASS", "summary": "ok", "tokens_used": 1000, "cost_usd": 0.4}
     store.append("m1", EventType.WORKER_SPAWNING, {"harness": "pi"}, "scout")
     store.append("m1", EventType.WORKER_FAIL, {"reason": "x", "tokens_used": 1000, "cost_usd": 0.4}, "scout")

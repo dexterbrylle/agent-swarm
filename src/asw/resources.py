@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from importlib import resources
+import tomllib
+from importlib import metadata, resources
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -54,9 +55,9 @@ def _copy_tree(source: Traversable, destination: Path) -> None:
             _write(target, entry.read_bytes())
 
 
-def _checkout_path(*parts: str) -> Path | None:
+def _checkout_path(*parts: str, from_cwd: bool = True) -> Path | None:
     """Find a source-checkout file without assuming a fixed package depth."""
-    starts = [Path.cwd()]
+    starts = [Path.cwd()] if from_cwd else []
     try:
         starts.append(Path(__file__).resolve().parent)
     except (NameError, OSError):
@@ -71,6 +72,46 @@ def _checkout_path(*parts: str) -> Path | None:
             if candidate.exists():
                 return candidate
     return None
+
+
+def package_version() -> str:
+    try:
+        return metadata.version("agent-swarm") or "unknown"
+    except metadata.PackageNotFoundError:
+        pass
+    try:
+        checkout = _checkout_path("pyproject.toml", from_cwd=False)
+        if checkout is not None:
+            with checkout.open("rb") as file:
+                project = tomllib.load(file).get("project")
+            if isinstance(project, dict) and project.get("name") == "agent-swarm":
+                version = project.get("version")
+                if isinstance(version, str) and version:
+                    return version
+    except (OSError, ValueError):
+        pass
+    return "unknown"
+
+
+def _cellar_keg(path: Path) -> Path | None:
+    return next((part for part in (path, *path.parents)
+                 if part.parent.name == "agent-swarm" and part.parent.parent.name == "Cellar"), None)
+
+
+def stable_path(path: str | os.PathLike[str]) -> str:
+    """Use the Homebrew opt path when it names the same file in the active keg."""
+    original = os.fspath(path)
+    source = Path(path)
+    keg = _cellar_keg(source)
+    if keg is not None:
+        opt = keg.parents[2] / "opt" / "agent-swarm"
+        candidate = opt / source.relative_to(keg)
+        try:
+            if opt.samefile(keg) and candidate.samefile(source):
+                return str(candidate)
+        except OSError:
+            pass
+    return original
 
 
 def default_config_text() -> str:
@@ -105,9 +146,15 @@ def default_doctrine_text(name: str = "worker.md") -> str:
 
 def default_skill_dir() -> Path:
     """Return a real directory holding SKILL.md and its playbooks."""
+    keg = _cellar_keg(Path(__file__).resolve())
+    if keg is not None:
+        opt = Path(stable_path(keg))
+        shared = opt / "share" / "agent-swarm" / "skills" / "agent-swarm-skill"
+        if opt != keg and (shared / "SKILL.md").is_file():
+            return shared
     path = _materialize(_bundled("skills", "agent-swarm-skill"), "skills/agent-swarm-skill")
     if path is not None and (path / "SKILL.md").is_file():
-        return path
+        return Path(stable_path(path))
     checkout = _checkout_path("skills", "agent-swarm-skill")
     if checkout is not None and (checkout / "SKILL.md").is_file():
         return checkout

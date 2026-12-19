@@ -1,0 +1,202 @@
+"""The watch contract through the CLI, with fixed time and terminal size."""
+
+import os
+from io import StringIO
+from unicodedata import east_asian_width
+
+import pytest
+
+from _isolation import git_ceiling  # noqa: F401
+from asw import cli
+from asw.schema import EventType
+from asw.store import DB_NAME, LedgerStore
+
+START = "2026-12-19T07:00:00Z"
+NOW = "2026-12-19T07:00:05Z"
+
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: START)
+    store.append("m", EventType.MISSION_INIT, {"objective": "Ship it"})
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW)
+    monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    return store
+
+
+def frame(store, capsys):
+    assert cli.main(["watch", "--once", "--squad-dir", str(store.squad_dir)]) == 0
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("tty,once", [(True, False), (False, False), (True, True)])
+def test_w1_terminal_frames(ledger, monkeypatch, tty, once):
+    class Output(StringIO):
+        def isatty(self):
+            return tty
+
+    out = Output()
+    monkeypatch.setattr(cli.sys, "stdout", out)
+    widths = iter((80, 40))
+    monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda *args: os.terminal_size((next(widths) if args else 80, 24)))
+    ticks = iter((None,))
+
+    def tick(_):
+        if next(ticks, False) is False:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.time, "sleep", tick)
+    assert cli.main(["watch", "--squad-dir", str(ledger.squad_dir), *(["--once"] if once else [])]) == 0
+    output = out.getvalue()
+    if tty and not once:
+        assert output.count("\x1b[H") == output.count("\x1b[J") == 2
+        assert output.startswith("\x1b[H") and output.endswith("\x1b[J")
+        first, second = (chunk.removeprefix("\x1b[H") for chunk in output.split("\x1b[J")[:-1])
+        assert all(line.endswith("\x1b[K") for chunk in (first, second) for line in chunk.splitlines())
+        assert "\x1b[2J" not in output
+        assert "G1:" in first and "G1:" not in second
+    else:
+        assert "\x1b" not in output
+        assert output.count("asw  m") == (1 if once else 2)
+
+
+@pytest.mark.parametrize("width", [40, 80])
+def test_w2_fits_terminal(ledger, capsys, monkeypatch, width):
+    monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda *_: os.terminal_size((width, 24)))
+    ledger.append("m", EventType.MISSION_INIT, {"objective": "界" * 100})
+    ledger.append("m", EventType.WORKER_SPAWNING, {"model": "界" * 25}, "coder-" + "x" * 55)
+    out = frame(ledger, capsys)
+    assert all(sum(2 if east_asian_width(c) in ("W", "F") else 1 for c in line) <= width
+               for line in out.splitlines())
+    assert any(line.startswith("coder-") and "spawning" in line for line in out.splitlines())
+
+
+def test_w3_action_priority(ledger, capsys, monkeypatch):
+    monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda *_: os.terminal_size((40, 24)))
+    monkeypatch.setattr(cli, "worker_exited", lambda details: details.get("pid") == 123)
+    assert "Next: asw finish" in frame(ledger, capsys)
+    ledger.append("m", EventType.WORKER_RUNNING, {}, "live")
+    out = frame(ledger, capsys)
+    assert "Next: wait for running workers" in out
+    assert out.index("Next:") < out.index("\nlive ")
+    ledger.append("m", EventType.MISSION_PLAN, {"checklist": ["review"]})
+    assert "Next: resolve checklist" in frame(ledger, capsys)
+    ledger.append("m", EventType.WORKER_RUNNING, {"pid": 123}, "exited")
+    assert "Next: asw collect exited" in frame(ledger, capsys)
+    ledger.append("m", EventType.WORKER_FAIL, {}, "broken")
+    assert "Next: failed broken" in frame(ledger, capsys)
+
+
+def test_w3_verification_and_finished(ledger, capsys, monkeypatch):
+    ledger.append("m", EventType.WORKER_COMPLETE, {"result": {
+        "role": "coder", "status": "PASS", "summary": "", "claims": [{
+            "claim_id": "c1", "summary": "fixed", "verdict": "VERIFIED",
+            "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+        }],
+    }}, "coder")
+    assert "Next: asw verify" in frame(ledger, capsys)
+    # Use a separate mission with no outstanding work for the final frame.
+    ledger.append("done", EventType.MISSION_INIT)
+    ledger.append("done", EventType.MISSION_FINISH)
+    monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda *_: os.terminal_size((200, 24)))
+    assert f"Next: FINISHED {ledger.squad_dir / 'done' / 'result.json'}" in frame(ledger, capsys)
+    monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda *_: os.terminal_size((40, 24)))
+    next_line = next(line for line in frame(ledger, capsys).splitlines() if line.startswith("Next:"))
+    assert next_line.startswith("Next: FINISHED ") and next_line.endswith("result.json")
+
+
+@pytest.mark.parametrize("width", [40, 60, 80])
+def test_w4_worker_labels_and_columns(ledger, capsys, monkeypatch, width):
+    monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda *_: os.terminal_size((width, 24)))
+    monkeypatch.setattr(cli, "worker_exited", lambda details: details.get("pid") == 0)
+    ledger.append("m", EventType.MISSION_PLAN, {"checklist": ["review"]})
+    for role, kind, payload in (
+        ("live", EventType.WORKER_RUNNING, {}),
+        ("exited", EventType.WORKER_RUNNING, {"pid": 0}),
+        ("broken", EventType.WORKER_FAIL, {}),
+        ("complete", EventType.WORKER_COMPLETE, {
+            "result": {"role": "complete", "status": "PASS", "summary": "", "tokens_used": 123},
+        }),
+        ("cleaned", EventType.WORKER_REAP, {}),
+    ):
+        ledger.append("m", EventType.WORKER_SPAWNING, {"model": "sample-model"}, role)
+        ledger.append("m", kind, payload, role)
+    ledger.append("m", EventType.WORKER_SPAWNING, {}, "starting")
+    out = frame(ledger, capsys)
+    rows = {line.split()[0]: line.split()[1:] for line in out.splitlines() if line.split()}
+    assert "m" in out and "[ACTIVE]" in out and "checks: 0/1" in out
+    assert rows["exited"][:2] == ["needs", "collect"]
+    assert [rows[r][0] for r in ("live", "broken", "complete", "cleaned", "starting")] == [
+        "running", "failed", "done", "reaped", "spawning",
+    ]
+    if width == 40:
+        assert rows["live"] == ["running"]
+        assert "gates:" not in out and "latest:" not in out
+    else:
+        assert rows["live"] == ["running", "sample-model", "5s", "—"]
+        assert rows["complete"] == ["done", "sample-model", "—", "123"]
+        assert all(f"G{gate}:" in out for gate in range(1, 5))
+        assert f"latest: {START} worker_spawning" in out
+
+
+@pytest.mark.parametrize("settings", [{"g3_cmd": ["test"]}, {"held_out_bundle": "/private/bundle"}])
+def test_w5_g3_lifecycle(ledger, capsys, settings):
+    assert "G3:off" in frame(ledger, capsys)
+    ledger.append("m", EventType.MISSION_PLAN, {"defaults": settings})
+    assert "G3:pending" in frame(ledger, capsys)
+    ledger.append("m", EventType.MISSION_FINISH)
+    assert "G3:ok" in frame(ledger, capsys)
+
+
+def test_w5_recorded_g3_failure(ledger, capsys):
+    ledger.append("m", EventType.MISSION_FINISH, {"gate_results": {"G3": {"passed": False}}})
+    assert "G3:BLOCK" in frame(ledger, capsys)
+
+
+def test_w6_missing_and_corrupt_ledgers(tmp_path, capsys):
+    flags = ["watch", "--once", "--squad-dir", str(tmp_path)]
+    assert cli.main(flags) == 0
+    missing = capsys.readouterr().out
+    assert "waiting" in missing and "no ledger yet" in missing
+    (tmp_path / DB_NAME).write_bytes(b"not a database")
+    assert cli.main(flags) == 0
+    corrupt = capsys.readouterr().out
+    assert "cannot read ledger" in corrupt and "no ledger yet" not in corrupt
+
+
+def test_w7_redacts_new_fields_and_leaves_ledger_alone(ledger, capsys, monkeypatch):
+    secret = "synthetic-first-part\nsynthetic-second-part"
+    bundle = "/private/held-out-bundle"
+    monkeypatch.setenv("WATCH_API_KEY", secret)
+    ledger.append("m", EventType.MISSION_PLAN, {"defaults": {
+        "held_out_bundle": bundle, "g3_cmd": ["this-command-must-never-run"],
+    }})
+    ledger.append("m", EventType.WORKER_SPAWNING, {"model": "example " + secret + bundle + "\x1b[2J"}, "coder")
+    ledger.append("m", EventType.DECISION, {"result": "raw-worker-output"})
+
+    def no_g3(*args, **kwargs):
+        pytest.fail("watch ran G3")
+
+    monkeypatch.setattr(cli, "run_clean_base_g3", no_g3)
+    before = ledger.db_path.read_bytes()
+    out = frame(ledger, capsys)
+    assert f"latest: {START} decision" in out and "example" in out
+    assert all(part not in out for part in (*secret.splitlines(), bundle, "raw-worker-output"))
+    assert all(c.isprintable() or c == "\n" for c in out)
+    assert ledger.db_path.read_bytes() == before
+
+
+def test_r1_reap_orphan_and_prioritize_collect(ledger, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "utc_now", lambda: "2026-12-19T07:01:01Z")
+    monkeypatch.setattr(cli, "worker_exited", lambda details: bool(details.get("pid")))
+    ledger.append("m", EventType.WORKER_SPAWNING, {"dispatch_mode": "headless"}, "a-orphan")
+    assert "Next: asw reap --role a-orphan" in frame(ledger, capsys)
+    ledger.append("m", EventType.WORKER_RUNNING, {"pid": 123}, "z-exited")
+    assert "Next: asw collect z-exited" in frame(ledger, capsys)
+
+
+@pytest.mark.parametrize("width", range(1, 16))
+def test_r2_narrow_terminal(ledger, width):
+    ledger.append("m", EventType.WORKER_SPAWNING, {}, "worker")
+    out = cli.render_dashboard(cli.mission_state(ledger.events("m")), NOW, width=width)
+    assert all(sum(cli._watch_char_width(c) for c in line) <= width for line in out.splitlines())

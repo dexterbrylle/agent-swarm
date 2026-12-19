@@ -84,7 +84,11 @@ def test_changing_the_claim_association(mission):
         "role": "coder", "status": "PASS", "summary": "s", "claims": claims}}, "coder")
     store.append("m1", EventType.CLAIM_VERIFIED, {"claim_id": "a", "verdict": "VERIFIED", "evidence": evidence}, "coder")
     assert rows(store) == {"fix": True}
-    assert asw(*amend(flags, "fix=b"))[0] == 0  # same id: updated in place
+    before = store.events("m1")
+    code, out = asw(*amend(flags, "fix=b"))
+    assert code != 0 and "fix" in out["message"] and "--replace-checklist" in out["message"]
+    assert store.events("m1") == before
+    assert asw(*amend(flags, "fix=b", replace=True))[0] == 0
     assert rows(store) == {"fix": False} and not g2(store)
     store.append("m1", EventType.CLAIM_VERIFIED, {"claim_id": "b", "verdict": "VERIFIED", "evidence": evidence}, "coder")
     assert rows(store) == {"fix": True}
@@ -142,7 +146,19 @@ def test_success_always_means_the_row_is_resolved(mission, seed):
     for _ in range(14):
         if rng.random() < 0.5:
             picked = {v.split("=")[0] if v[0] != "{" else "docs": v for v in rng.sample(variants, rng.randint(1, 4))}
-            assert asw(*amend(flags, *picked.values(), replace=rng.random() < 0.5))[0] == 0
+            replace = rng.random() < 0.5
+            before = store.events("m1")
+            current = {row["id"]: row for row in cli.mission_state(before).checklist}
+            conflicts = [row["id"] for row in cli.checklist_rows(list(picked.values()))
+                         if current.get(row["id"], {}).get("resolved")
+                         and any(current[row["id"]].get(key) != row.get(key) for key in ("item", "claim_id"))]
+            code, out = asw(*amend(flags, *picked.values(), replace=replace))
+            if conflicts and not replace:
+                assert code != 0 and "--replace-checklist" in out["message"]
+                assert any(item in out["message"] for item in conflicts)
+                assert store.events("m1") == before
+            else:
+                assert code == 0
         else:
             item = rng.choice(list(rows(store)))
             extra = ["--amend"] if rng.random() < 0.6 else []

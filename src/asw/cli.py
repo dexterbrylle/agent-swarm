@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import cache
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any, ContextManager, Iterable, Mapping
 
 from asw import herdr, resources, schema
-from asw.evidence import ClaimLedger, claim_coverage, claim_generations, replayed_claims
+from asw.evidence import ClaimLedger, claim_coverage, claim_generations, event_time, replayed_claims
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.audit import DEFAULT_ABANDONED_HOURS, DEFAULT_STALE_HOURS, audit_ledger
 from asw.fsutil import fix_permissions, ledger_path, private_mkdir, scan_permissions, write_private_text
@@ -43,7 +44,15 @@ from asw.policy import (
     strip_vendor_labels,
 )
 from asw.projections import publish
-from asw.redact import command_has_secret, redact_data, redact_text, refuse_secret, refuse_secret_command
+from asw.redact import (
+    command_has_secret,
+    redact_data,
+    redact_output,
+    redact_text,
+    refuse_secret,
+    refuse_secret_command,
+    sensitive_env_values,
+)
 from asw.schema import (
     ClaimVerdict,
     EventType,
@@ -675,8 +684,9 @@ def _start_amend(args: argparse.Namespace) -> int:
                         raise ValueError("This mission already has a pinned held-out bundle: pins never move")
                 if given_rows is not None:  # merged under the lock, so a concurrent amend is never lost
                     checklist = checklist_history(tx.events(mission_id))
+                    resolved = {row["id"] for row in state.checklist if row["resolved"]}
                     planned = (given_rows if args.replace_checklist
-                               else _merge_checklist(checklist.planned_rows(), given_rows))
+                               else _merge_checklist(checklist.planned_rows(), given_rows, resolved))
                     if not checklist.matches_plan(planned):
                         payload["checklist"] = planned
                 if args.wave is not None:
@@ -710,7 +720,9 @@ def _amend_is_noop(state: MissionState, payload: Mapping[str, Any]) -> bool:
     return "checklist" not in payload
 
 
-def _merge_checklist(existing: list[dict[str, Any]], given: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _merge_checklist(
+    existing: list[dict[str, Any]], given: list[dict[str, Any]], resolved: set[str],
+) -> list[dict[str, Any]]:
     """``existing`` with each ``given`` row replacing the row of its id in place, and new ids appended.
 
     No row is ever dropped: only ``--replace-checklist`` removes rows.
@@ -721,6 +733,13 @@ def _merge_checklist(existing: list[dict[str, Any]], given: list[dict[str, Any]]
             raise ValueError(f"Ambiguous checklist id: {row['id']!r}. Use --replace-checklist to supply the full checklist")
         merged[row["id"]] = row
     for row in given:
+        if row["id"] in resolved:
+            before = merged[row["id"]]
+            same_item = before.get("item") in (row["item"], redact_text(row["item"]))
+            if not same_item or before.get("claim_id") != row.get("claim_id"):
+                raise ValueError(f"Checklist row {row['id']!r} is resolved. Use --replace-checklist to change it")
+            if before.get("required", True) == row["required"]:
+                continue
         merged[row["id"]] = row
     return list(merged.values())
 
@@ -777,18 +796,23 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def _uncollected_view(state: MissionState, data: dict[str, Any]) -> dict[str, Any]:
     """Flag each worker whose process ended but whose result nobody collected. Read-only: stored state is kept."""
-    live = {WorkerRunState.SPAWNING.value, WorkerRunState.RUNNING.value}
-    uncollected = []
+    now = utc_now()
+    uncollected, collect, reap = [], [], []
     for role, worker in sorted(state.workers.items()):
-        gone = worker["state"] in live and worker_exited(worker.get("details", {}))
+        gone = _needs_collect(worker, now)
         if role in data.get("workers", {}):
             data["workers"][role]["needs_collect"] = gone
         if gone:
             uncollected.append(role)
+            (collect if worker.get("details", {}).get("pid") else reap).append(one_line(role))
     view: dict[str, Any] = {"uncollected": uncollected}
-    if uncollected:
-        view["next_step"] = ("Worker process exited; run `asw collect ROLE` for: "
-                             + ", ".join(one_line(r) for r in uncollected))
+    advice = []
+    if collect:
+        advice.append("Worker process exited. Run `asw collect ROLE` for " + ", ".join(collect) + ".")
+    if reap:
+        advice.append("Worker launch did not record a PID. Run `asw reap --role ROLE` for " + ", ".join(reap) + ".")
+    if advice:
+        view["next_step"] = " ".join(advice)
     return view
 
 
@@ -1256,7 +1280,7 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
     payload = {"status": "FINISHED", "gate_results": gates, "evidence_coverage": claim_coverage(events)}
     with store.transaction() as tx:
         current = tx.events(args.mission_id)
-        if any(e.event_type is EventType.MISSION_FINISH for e in current):
+        if any(e.event_type is EventType.MISSION_FINISH and event_time(e) is not None for e in current):
             return None, None
         changed = current[-1].seq != snapshot
         if passed and not changed:
@@ -1600,40 +1624,141 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return EXIT_OK if verified else EXIT_GATE_BLOCKED
 
 
-def _elapsed(since: str, now: str) -> str:
+def _age_seconds(since: str, now: str) -> float | None:
     try:
         start, end = (datetime.fromisoformat(v.replace("Z", "+00:00")) for v in (since, now))
-    except ValueError:
-        return "-"
-    return f"{max(0, int((end - start).total_seconds()))}s"
+        return (end - start).total_seconds()
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
-def render_dashboard(state: MissionState, now: str, replayed: set[str] | None = None) -> str:
+def _needs_collect(worker: dict[str, Any], now: str) -> bool:
+    if worker["state"] not in (WorkerRunState.SPAWNING.value, WorkerRunState.RUNNING.value):
+        return False
+    details = worker.get("details", {})
+    if (worker["state"] == WorkerRunState.SPAWNING.value and not details.get("pid")
+            and details.get("dispatch_mode", "headless") == "headless"):
+        age = _age_seconds(worker.get("spawned_at", ""), now)
+        return age is not None and age > 60
+    return worker_exited(details)
+
+
+def _watch_char_width(char: str) -> int:
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def _watch_clip(text: str, width: int) -> str:
+    """Clip printable text by terminal columns."""
+    remaining = width
+    for index, char in enumerate(text):
+        remaining -= _watch_char_width(char)
+        if remaining < 0:
+            return text[:index]
+    return text
+
+
+def render_dashboard(
+    state: MissionState, now: str, replayed: set[str] | None = None, *, spellings: list[str] | None = None,
+    width: int = 80, latest: LedgerEvent | None = None, result_path: Path = Path("result.json"),
+) -> str:
+    if spellings is None:
+        spellings = held_out_redactions(state, [])
+    # Match paths and environment secrets together so overlapping values are removed in full.
+    secrets = (*sensitive_env_values(), *spellings)
+
+    def field(value: Any) -> str:
+        return one_line(redact_held_out(redact_output(str(value), secrets), spellings))
+
     gates = evaluate_gates(state, replayed=replayed)  # never runs G3
-    marks = " ".join(
-        f"{name}:{'-' if gate.get('status') == 'NOT_CONFIGURED' else 'ok' if gate['passed'] else 'BLOCK'}"
-        for name, gate in sorted(gates.items())
-    )
-    lines = [
-        f"asw  {one_line(state.mission_id)}  [{one_line(state.status)}]  "
-        f"{one_line(state.playbook)}  events={state.event_count}",
-        f"objective: {one_line(state.objective)[:100]}",
-        f"gates: {marks}  spawns: {state.spawns_used}/{one_line(state.budget.max_spawns)}",
-        f"{'ROLE':<16} {'STATE':<10} {'RESULT':<8} {'HARNESS':<8} {'VENDOR':<10} {'ELAPSED':>8} {'TOKENS':>8}",
-    ]
+    wide = width >= 60
+    width -= 1  # Keep clear-to-EOL off the last occupied cell in terminals with pending wrap.
+    finished = state.status == "FINISHED"
     live = set(active_workers(state))
-    for role, worker in sorted(state.workers.items()):
-        details = worker.get("details", {})
-        elapsed = _elapsed(worker["spawned_at"], now) if role in live and "spawned_at" in worker else "-"
-        lines.append(
-            f"{one_line(role)[:16]:<16} {worker['state']:<10} {worker.get('result_status', '-'):<8} "
-            f"{one_line(details.get('harness', '-'))[:8]:<8} "
-            f"{one_line(details.get('provider_family', '-'))[:10]:<10} "
-            f"{elapsed:>8} {worker.get('tokens_used', '-'):>8}"
+    workers = sorted(state.workers.items())
+    exited = {role for role, worker in workers if _needs_collect(worker, now)}
+    failed = [role for role, worker in workers if worker["state"] == WorkerRunState.FAILED.value]
+    resolved = sum(bool(row.get("resolved")) for row in state.checklist)
+    if finished:
+        prefix = f"Next: {field(state.status)} "
+        path = field(result_path)
+        available = width - len(prefix)
+        if _watch_clip(path, available) != path:
+            path = "…" + _watch_clip(path[::-1], available - 1)[::-1]
+        action = prefix + path
+    elif failed:
+        action = f"Next: failed {field(failed[0])}"
+    elif exited:
+        collect = [role for role in sorted(exited) if state.workers[role].get("details", {}).get("pid")]
+        if collect:
+            action = f"Next: asw collect {field(collect[0])}"
+        else:
+            action = f"Next: asw reap --role {field(min(exited))}"
+    elif resolved < len(state.checklist):
+        action = "Next: resolve checklist"
+    elif not gates["G2"]["passed"] or not gates["G4"]["passed"]:
+        action = "Next: asw verify / asw resolve"
+    elif live:
+        action = "Next: wait for running workers"
+    else:
+        action = "Next: asw finish"
+
+    status = f"  [{field(state.status)}]"
+    mission = _watch_clip(field(state.mission_id), width - len(status) - 5)
+    lines = [
+        action,
+        f"asw  {mission}{status}  events={state.event_count}",
+        f"checks: {resolved}/{len(state.checklist)}",
+        f"objective: {field(state.objective)}",
+    ]
+    if wide:
+        recorded = state.gate_results.get("G3", {})
+        configured = (state.defaults.get("g3_cmd") or state.defaults.get("held_out_bundle")
+                      or (recorded.get("passed") is True and recorded.get("status") != "NOT_CONFIGURED"))
+        g3 = "off"
+        if recorded.get("passed") is False or recorded.get("status") == "FAIL":
+            g3 = "BLOCK"
+        elif configured:
+            g3 = "ok" if finished else "pending"
+        marks = " ".join(
+            f"{name}:{g3 if name == 'G3' else 'ok' if gate['passed'] else 'BLOCK'}"
+            for name, gate in sorted(gates.items())
         )
-    if not state.workers:
+        lines.append(f"gates: {marks}")
+        if latest is not None:
+            lines.append(f"latest: {field(latest.timestamp)} {field(latest.event_type.value)}")
+
+    role_width = max(0, width - (45 if wide else 14))
+    header = f"{'ROLE':<{role_width}} {'STATE':<13}"
+    if wide:
+        header += f" {'MODEL':<12} {'ELAPSED':>8} {'TOKENS':>8}"
+    lines.append(header)
+    for role, worker in workers:
+        label = field(worker["state"]).lower()
+        if role in exited:
+            label = "needs collect"
+        elif label == "completed":
+            label = "done"
+        row = f"{_watch_clip(field(role), role_width):<{role_width}} {label:<13}"
+        if wide:
+            details = worker.get("details", {})
+            age = _age_seconds(worker.get("spawned_at", ""), now) if role in live and role not in exited else None
+            elapsed = f"{max(0, int(age))}s" if age is not None else "—"
+            model = field(details.get("model") or "—")
+            # The ledger spend fold uses zero when no token usage was reported.
+            tokens = worker.get("tokens_used") or "—"
+            if isinstance(tokens, int) and tokens >= 100_000_000:
+                tokens = f"{tokens:.2e}"
+            tokens = _watch_clip(field(tokens), 8)
+            # Size the model column by display width so wide glyphs leave room for the metrics.
+            model = _watch_clip(model, 12)
+            padding = 12 - sum(map(_watch_char_width, model))
+            row += f" {model}{' ' * padding} {elapsed:>8} {tokens:>8}"
+        lines.append(row.rstrip())
+    if not workers:
         lines.append("(no workers yet)")
-    return "\n".join(lines)
+    return "\n".join(_watch_clip(line, width) for line in lines)
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -1641,9 +1766,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
         raise ValueError("--interval must be positive and finite")
     path = Path(args.squad_dir) / DB_NAME
     identity = previous = None
+    spellings: list[str] = []
+    tty = not args.once and sys.stdout.isatty()
     try:
         while True:
+            width = shutil.get_terminal_size((80, 24)).columns
             # The watch pane starts before `asw start`, so a missing ledger is not an error.
+            rendering = False
             try:
                 stat = path.stat()
                 # A replacement can reuse sequence numbers. WAL appends can leave
@@ -1653,22 +1782,43 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     store = LedgerStore(args.squad_dir)
                     identity = stamp
                     previous = None
+                    spellings = []
                 mission_id = args.mission_id or read_current(args.squad_dir)
                 events = store.status_events(mission_id, previous)
                 if events:
                     state, replayed = mission_state(events), replayed_claims(events)
-                    previous = (state.mission_id, events[-1].seq)
+                    spellings = held_out_redactions(state, events)
+                    latest = events[-1]
+                    previous = (state.mission_id, latest.seq)
                 # Elapsed time and process liveness can change without a ledger write.
-                frame = render_dashboard(state, utc_now(), replayed)
-            except (OSError, ValueError, sqlite3.OperationalError) as exc:
+                if previous is None:
+                    frame = "asw watch: waiting (no mission events)"
+                else:
+                    rendering = True
+                    result_path = Path(args.squad_dir) / state.mission_id / "result.json"
+                    frame = render_dashboard(state, utc_now(), replayed, spellings=spellings,
+                                             width=width, latest=latest, result_path=result_path)
+            except (OSError, ValueError, sqlite3.DatabaseError, AttributeError, KeyError, TypeError) as exc:
                 identity = previous = None
-                reason = "no ledger yet" if isinstance(exc, FileNotFoundError) else one_line(exc)
-                frame = f"asw watch: waiting ({reason})"
+                message = str(exc)
+                if isinstance(exc, FileNotFoundError):
+                    reason = "no ledger yet"
+                elif message.startswith("Unknown mission:"):
+                    reason = "Unknown mission"
+                elif message == "No mission in this ledger":
+                    reason = message
+                elif rendering:
+                    secrets = (*sensitive_env_values(), *spellings)
+                    reason = one_line(redact_held_out(redact_output(message, secrets), spellings))
+                else:
+                    reason = "cannot read ledger"
+                frame = _watch_clip(f"asw watch: waiting ({reason})", width - 1)
             if args.once:
                 print(frame, flush=True)
                 return EXIT_OK
-            prefix = "\x1b[H\x1b[2J" if sys.stdout.isatty() else ""
-            print(prefix + frame, flush=True)
+            if tty:
+                frame = "\x1b[H" + "\x1b[K\n".join(frame.splitlines()) + "\x1b[K\x1b[J"
+            print(frame, end="" if tty else "\n", flush=True)
             time.sleep(args.interval)
     except KeyboardInterrupt:
         return EXIT_OK
@@ -2296,7 +2446,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             events = tx.events(args.mission_id)
             # The ledger is append-only, so this suffix covers all changes during file and log reads.
             added = events[state.event_count:]
-            if any(e.event_type is EventType.MISSION_FINISH for e in added):
+            if any(e.event_type is EventType.MISSION_FINISH and event_time(e) is not None for e in added):
                 raise ValueError(f"Mission already finished: {args.mission_id}")
 
             # An intervening verification makes even an identical re-completion reset G4 evidence.
@@ -2747,8 +2897,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         notes.append("Only one agent CLI is on PATH: a cross-vendor review needs two.")
     if not any(found[name] for name in HERDR_CLIS):
         notes.append("Herdr is not installed: headless asw runs do not need it.")
+    next_steps = []
     if not all(status["ok"] for status in skills.values()):
         notes.append("Run `asw install-skills` to link the skill into each CLI.")
+        next_steps.append("asw install-skills")
+    if config["ok"] and available:
+        try:
+            default_lead = _launch_runtime(_config(args.config).get("runtime", {}))["default_lead"]
+        except (OSError, ValueError):
+            pass  # The config may have changed since it was checked.
+        else:
+            if not shutil.which(default_lead):
+                next_steps.append(f"Configured default_lead {default_lead!r} is unavailable. "
+                                  f"Run agent-swarm --lead {available[0]}")
+    if len(available) == 1:
+        next_steps.append(f"Install a second agent CLI for cross-vendor review. Only {available[0]} is on PATH.")
     _emit({
         "ok": ok,
         "clis": found,
@@ -2761,6 +2924,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "permissions": permissions,
         **({"fixed_permissions": fixed} if fixed is not None else {}),
         "notes": notes,
+        "next_steps": next_steps,
     })
     return EXIT_OK if ok else EXIT_GATE_BLOCKED
 
@@ -2799,16 +2963,17 @@ def cmd_install_skills(args: argparse.Namespace) -> int:
 
 
 VISIBLE_COMMANDS = ("start", "spawn", "collect", "verify", "resolve", "finish", "status", "decide", "reap",
-                    "doctor", "audit", "install-skills")
+                    "doctor", "audit", "install-skills", "watch")
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="asw", description="agent-swarm control plane")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {resources.package_version()}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="{" + ",".join(VISIBLE_COMMANDS) + "}")
 
     def add(name: str, handler: Any, summary: str | None, *, mission: str = "current",
             squad: str = "find") -> argparse.ArgumentParser:
-        # Only commands added with a help line are listed; watch and scrub stay callable but hidden.
+        # Only commands added with a help line are listed.
         sub = commands.add_parser(name, help=summary) if summary else commands.add_parser(name)
         sub.set_defaults(handler=handler, mission_policy=mission, squad_policy=squad)
         sub.add_argument("--squad-dir", help="default: the nearest .agent-swarm at or above the cwd")
@@ -2953,7 +3118,7 @@ def _build_parser() -> argparse.ArgumentParser:
     install.add_argument("--targets", help=f"comma-separated subset of {','.join(SKILL_DIRS)}")
     install.add_argument("--dry-run", action="store_true", help="show what would be linked; change nothing")
 
-    watch = add("watch", cmd_watch, None, mission="given", squad="lenient")  # alias of status --watch
+    watch = add("watch", cmd_watch, "show a live dashboard", mission="given", squad="lenient")
     watch.add_argument("--interval", type=float, default=1.0)
     watch.add_argument("--once", action="store_true")
 
@@ -3025,6 +3190,8 @@ def detect_mode(env: Mapping[str, str]) -> str:
         return "herdr"
     if env.get("HC_TERMINAL_SOCKET"):
         return "herdr-core"
+    if env.get("REX_BLOCK") and shutil.which("rex", path=env.get("PATH", os.defpath)):
+        return "rex"
     return "outside"
 
 
@@ -3057,7 +3224,7 @@ def build_launch_plan(
     squad_path = str((cwd / squad_dir).resolve() if squad_dir else default_squad_dir(cwd))
     # The new pane may not inherit this environment, so name the interpreter that has asw installed.
     watch_argv = [
-        sys.executable,
+        resources.stable_path(sys.executable),
         "-m",
         "asw.cli",
         "watch",
@@ -3108,37 +3275,47 @@ def build_launch_plan(
             {"id": "watch", "argv": ["herdr-app", "do", "terminal.open", to_canonical_json(split)]},
             {"id": "lead", "argv": lead_argv, "exec": True},
         ]
+    elif mode == "rex":
+        plan["steps"] = [
+            {"id": "watch", "argv": ["rex", "split", "-b", env["REX_BLOCK"], "--cwd", str(cwd),
+                                     "--focus=false", "--shell=none", "--", *watch_argv]},
+            {"id": "lead", "argv": lead_argv, "exec": True},
+        ]
     else:
-        plan["steps"] = [{"id": "attach", "argv": ["herdr", "--session", session], "exec": True}]
-        plan["note"] = "Outside Herdr: attaches to the session; run agent-swarm again inside it."
+        plan["steps"] = [{"id": "lead", "argv": lead_argv, "exec": True}]
     return plan
 
 
 def _execute_plan(plan: dict[str, Any]) -> int:
     pane_id = ""
-    if "note" in plan:
-        print(plan["note"], file=sys.stderr)
-        if plan["prompt"]:
-            print(f"Prompt not forwarded: {plan['prompt']}", file=sys.stderr)
-        input("Press Enter to attach... ")
-    for step in plan["steps"]:
-        argv = [pane_id if part == "<watch_pane_id>" else part for part in step["argv"]]
-        if step.get("exec"):
-            sys.stdout.flush()
-            os.execvp(argv[0], argv)  # replaces this process
+    manual_watch = plan["mode"] == "outside"
+    for step in plan["steps"][:-1]:
+        argv = step["argv"]
+        if pane_id:
+            argv = [pane_id if part == "<watch_pane_id>" else part for part in argv]
         try:
             done = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=30)
             if step["id"] == "split":
                 pane_id = json.loads(done.stdout)["result"]["pane"]["pane_id"]
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+                if not isinstance(pane_id, str) or not pane_id:
+                    raise ValueError("split did not return a pane ID")
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
             # The dashboard is optional; the lead still starts.
             print(f"agent-swarm: could not open the watch pane ({exc})", file=sys.stderr)
-            return _execute_plan({**plan, "steps": plan["steps"][-1:]})
+            manual_watch = True
+            break
+    if manual_watch:
+        print(shlex.join(["asw", *plan["watch_argv"][3:]]), file=sys.stderr)
+    argv = plan["steps"][-1]["argv"]
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvp(argv[0], argv)  # replaces this process
     return EXIT_OK
 
 
 def agent_swarm_main(argv: list[str] | None = None) -> int:
     parser = _Parser(prog="agent-swarm", description="Open a lead + ledger-watch layout")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {resources.package_version()}")
     parser.add_argument("prompt", nargs="?")
     parser.add_argument("--lead", help="lead executable")
     parser.add_argument("--squad-dir", help="default: the nearest .agent-swarm, else one at the repository top")
