@@ -159,21 +159,10 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
     defaults = {
         "lead": ("anthropic", "medium"),
         "scout": ("anthropic", "medium"),
-        "worker": ("openai", "high"),
-        "challenger": ("google", "medium"),
-        "judge": ("google", "high"),
-    }
-    strongest = {
-        "anthropic": "claude-opus-5-5",
-        "openai": "gpt-6.2-sol",
-        "google": "gemini-4-neon-high",
-        "pi": "deepseek/deepseek-v4-pro",
-    }
-    fast = {
-        "anthropic": "claude-sonnet-5-5",
-        "openai": "gpt-6.1-terra",
-        "google": "gemini-4-hydrogen-medium",
-        "pi": "deepseek/deepseek-flash",
+        "worker": ("pi", "high"),
+        "challenger": ("openai", "medium"),
+        "reviewer": ("openai", "medium"),
+        "judge": ("google", "medium"),
     }
     assert config["panels"]["arena_judge"] == ["google", "anthropic", "openai"]
     assert set(config["panels"]["arena_judge"]) - set(config["panels"]["arena"])
@@ -181,18 +170,19 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
         role_config = config["roles"][role]
         assert (role_config["provider_family"], role_config["effort"]) == (provider, effort)
         assert "model" not in role_config  # one source of truth: the per-provider table
-        expected = fast if role == "scout" else strongest
-        entries = {family: {"model": model} for family, model in expected.items()}
-        if role == "worker":
-            entries["openai"]["effort"] = "low"
-        if role == "challenger":
-            entries["google"]["model"] = "gemini-4-neon-medium"
-        assert role_config["models"] == entries
-    assert config["roles"]["reviewer"] == {
-        "provider_family": "google",
-        "effort": "medium",
-        "models": {"google": {"model": "gemini-4-neon-medium"}},
-    }
+        models = role_config["models"]
+        assert set(models) == {"anthropic", "openai", "google", "pi"}
+        assert models["pi"]["model"] == "default"
+        google = models["google"]
+        assert google["model"].startswith(("gemini-4-neon-", "gemini-helium-"))
+        assert google["model"].rsplit("-", 1)[-1] == google.get("effort", effort)
+        if role == "scout":
+            assert models["anthropic"]["model"] == "claude-sonnet-5-5"
+            assert models["openai"]["model"] == "gpt-6.1-terra"
+        else:
+            assert models["anthropic"]["model"] == "claude-opus-5-5"
+            assert models["openai"]["model"] == "gpt-6.2-sol"
+    assert config["roles"]["worker"]["models"]["openai"]["effort"] == "low"
 
 
 def test_agentswarm_uses_native_harnesses_and_herdr_defaults():
