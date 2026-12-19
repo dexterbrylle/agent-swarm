@@ -2869,6 +2869,7 @@ VISIBLE_COMMANDS = ("start", "spawn", "collect", "verify", "resolve", "finish", 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="asw", description="agent-swarm control plane")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {resources.package_version()}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="{" + ",".join(VISIBLE_COMMANDS) + "}")
 
     def add(name: str, handler: Any, summary: str | None, *, mission: str = "current",
@@ -3122,7 +3123,7 @@ def build_launch_plan(
     squad_path = str((cwd / squad_dir).resolve() if squad_dir else default_squad_dir(cwd))
     # The new pane may not inherit this environment, so name the interpreter that has asw installed.
     watch_argv = [
-        sys.executable,
+        resources.stable_path(sys.executable),
         "-m",
         "asw.cli",
         "watch",
@@ -3204,6 +3205,7 @@ def _execute_plan(plan: dict[str, Any]) -> int:
 
 def agent_swarm_main(argv: list[str] | None = None) -> int:
     parser = _Parser(prog="agent-swarm", description="Open a lead + ledger-watch layout")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {resources.package_version()}")
     parser.add_argument("prompt", nargs="?")
     parser.add_argument("--lead", help="lead executable")
     parser.add_argument("--squad-dir", help="default: the nearest .agent-swarm, else one at the repository top")

@@ -16,7 +16,7 @@ from typing import Any, Iterable, Mapping
 
 from .fsutil import private_mkdir, write_private_text
 from .redact import KNOWN_CREDENTIAL_ENV_VARS, is_proxy_env_name, is_sensitive_env_name, proxy_url_has_credentials
-from .resources import default_config_text
+from .resources import default_config_text, stable_path
 from .schema import EnforcementGrade, to_canonical_json
 
 try:
@@ -433,13 +433,14 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
             metadata[key] = tuple(name.casefold() for name in metadata[key])
     policy_path = write_private_text(directory / "policy.json", to_canonical_json(metadata), mode=0o400)
     hook_path = write_private_text(directory / "pre_tool_use.py", _TOOL_HOOK, mode=0o500)
+    python = stable_path(sys.executable)
     if harness == "pi":
-        extension = f"const python = {to_canonical_json(sys.executable)};\n\n{_PI_GUARD}"
+        extension = f"const python = {to_canonical_json(python)};\n\n{_PI_GUARD}"
         extension_path = write_private_text(directory / "guard.mjs", extension, mode=0o400)
         return HarnessGuardArtifact(
             harness, grade, ("-e", str(extension_path)), hook_path=extension_path, policy_path=policy_path,
         )
-    command = shlex.join((sys.executable, "-I", str(hook_path)))
+    command = shlex.join((python, "-I", str(hook_path)))
     settings = {"hooks": {"PreToolUse": [{"matcher": "", "hooks": [
         {"type": "command", "command": command},
     ]}]}}
@@ -885,8 +886,9 @@ def terminal_command(
         **worker_env_spec(harness, env_policy=env_policy, include_credentials=include_credentials),
         "set": dict(isolation),
     }
-    package_parent = str(Path(__file__).resolve().parents[1])
-    return [sys.executable, "-I", "-c", ENV_SHIM, package_parent, json.dumps(spec, sort_keys=True), "--", *command]
+    package_parent = stable_path(Path(__file__).resolve().parents[1])
+    return [stable_path(sys.executable), "-I", "-c", ENV_SHIM, package_parent,
+            json.dumps(spec, sort_keys=True), "--", *command]
 
 
 _HELPER_BASE_NAMES = frozenset({
