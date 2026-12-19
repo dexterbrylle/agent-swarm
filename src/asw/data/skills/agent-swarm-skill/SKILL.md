@@ -32,3 +32,5 @@ Call `asw finish` only after all four gates pass.
 Write progress updates in plain words. Say what a checklist row asks instead of citing its ID, name each worker by its job and model, and give a commit's subject with its hash.
 
 After each mission, report what was done, whether the intent was satisfied (gate results), and a cost summary of tokens and USD per worker and total from the ledger (`asw status`), marking any cost a harness did not report as "not reported" and noting that the lead's own session cost is outside the ledger.
+
+When the last mission of the work has ended, also make a summary page by following [summary.md](summary.md), and give the user its path.
