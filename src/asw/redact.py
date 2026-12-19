@@ -473,9 +473,15 @@ def _userinfo_secrets(value: str) -> list[str]:
     return [userinfo, password, unquote(password)] if password else []
 
 
+def _newline_spellings(value: str) -> set[str]:
+    lf = value.replace("\r\n", "\n")
+    return {value, lf, lf.replace("\n", "\r\n")}
+
+
 def _spellings(value: str) -> set[str]:
     """``value`` as output may show it: itself, its longer lines, JSON-escaped once or twice, percent-encoded."""
-    plain = {value, *(line.strip() for line in value.splitlines() if len(line.strip()) >= 2 * MIN_SECRET_VALUE_LEN)}
+    plain = _newline_spellings(value)
+    plain.update(line.strip() for line in value.splitlines() if len(line.strip()) >= 2 * MIN_SECRET_VALUE_LEN)
     out = set(plain)
     for text in plain:
         for ascii_only in (True, False):

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import quote
 
-from asw.evidence import ClaimLedger, claim_key, refuse_result_identifiers
+from asw.evidence import ClaimLedger, claim_key, event_time, refuse_result_identifiers
 from asw.fsutil import LEDGER_COLUMNS, LEDGER_TRIGGERS, private_mkdir, refuse_super_journal, write_private_text
 from asw.policy import system_helper_env
 from asw.redact import redact_data, redact_text, refuse_secret
@@ -624,8 +624,9 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
         elif kind in (EventType.CLAIM_VERIFIED, EventType.CHECKLIST_RESOLVED):
             pass  # applied above
         elif kind is EventType.MISSION_FINISH:
-            state.status = FINISHED_STATUS
-            state.gate_results = payload.get("gate_results", {})
+            if event_time(event) is not None:
+                state.status = FINISHED_STATUS
+                state.gate_results = payload.get("gate_results", {})
         else:
             if not role:
                 raise ValueError(f"{kind.value} event {event.seq} has no role")
@@ -642,7 +643,9 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 worker["state"] = WorkerRunState.RUNNING.value
                 worker["details"] = {**worker.get("details", {}), **payload}
             elif kind is EventType.WORKER_COMPLETE:
-                result = worker_result_from_dict(payload["result"])
+                data = payload["result"]
+                # ClaimLedger applies the generation change even if individual claims are damaged.
+                result = worker_result_from_dict({**data, "claims": []} if isinstance(data, dict) else data)
                 worker.update(
                     {
                         "state": WorkerRunState.COMPLETED.value,
@@ -729,6 +732,8 @@ def effective_spend_by_launch(events: Iterable[LedgerEvent]) -> dict[tuple[str |
             continue
         if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL):
             continue
+        if event_time(event) is None:
+            continue
         data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
         cost, tokens, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
         key = (event.role, current.get(event.role, ("orphan", event.seq)))
@@ -753,10 +758,10 @@ def effective_spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
 
 
 def raw_spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
-    """Every terminal event's figures summed, as recorded: the pre-reconciliation total."""
+    """Dated terminal events' figures summed before launch reconciliation."""
     cost, tokens = 0.0, 0
     for event in events:
-        if event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL):
+        if event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL) and event_time(event) is not None:
             data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
             c, t, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
             cost += c

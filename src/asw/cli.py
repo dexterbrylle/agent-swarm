@@ -43,7 +43,15 @@ from asw.policy import (
     strip_vendor_labels,
 )
 from asw.projections import publish
-from asw.redact import command_has_secret, redact_data, redact_text, refuse_secret, refuse_secret_command
+from asw.redact import (
+    command_has_secret,
+    redact_data,
+    redact_output,
+    redact_text,
+    refuse_secret,
+    refuse_secret_command,
+    sensitive_env_values,
+)
 from asw.schema import (
     ClaimVerdict,
     EventType,
@@ -675,8 +683,9 @@ def _start_amend(args: argparse.Namespace) -> int:
                         raise ValueError("This mission already has a pinned held-out bundle: pins never move")
                 if given_rows is not None:  # merged under the lock, so a concurrent amend is never lost
                     checklist = checklist_history(tx.events(mission_id))
+                    resolved = {row["id"] for row in state.checklist if row["resolved"]}
                     planned = (given_rows if args.replace_checklist
-                               else _merge_checklist(checklist.planned_rows(), given_rows))
+                               else _merge_checklist(checklist.planned_rows(), given_rows, resolved))
                     if not checklist.matches_plan(planned):
                         payload["checklist"] = planned
                 if args.wave is not None:
@@ -710,7 +719,9 @@ def _amend_is_noop(state: MissionState, payload: Mapping[str, Any]) -> bool:
     return "checklist" not in payload
 
 
-def _merge_checklist(existing: list[dict[str, Any]], given: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _merge_checklist(
+    existing: list[dict[str, Any]], given: list[dict[str, Any]], resolved: set[str],
+) -> list[dict[str, Any]]:
     """``existing`` with each ``given`` row replacing the row of its id in place, and new ids appended.
 
     No row is ever dropped: only ``--replace-checklist`` removes rows.
@@ -721,6 +732,13 @@ def _merge_checklist(existing: list[dict[str, Any]], given: list[dict[str, Any]]
             raise ValueError(f"Ambiguous checklist id: {row['id']!r}. Use --replace-checklist to supply the full checklist")
         merged[row["id"]] = row
     for row in given:
+        if row["id"] in resolved:
+            before = merged[row["id"]]
+            same_item = before.get("item") in (row["item"], redact_text(row["item"]))
+            if not same_item or before.get("claim_id") != row.get("claim_id"):
+                raise ValueError(f"Checklist row {row['id']!r} is resolved. Use --replace-checklist to change it")
+            if before.get("required", True) == row["required"]:
+                continue
         merged[row["id"]] = row
     return list(merged.values())
 
@@ -777,18 +795,23 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def _uncollected_view(state: MissionState, data: dict[str, Any]) -> dict[str, Any]:
     """Flag each worker whose process ended but whose result nobody collected. Read-only: stored state is kept."""
-    live = {WorkerRunState.SPAWNING.value, WorkerRunState.RUNNING.value}
-    uncollected = []
+    now = utc_now()
+    uncollected, collect, reap = [], [], []
     for role, worker in sorted(state.workers.items()):
-        gone = worker["state"] in live and worker_exited(worker.get("details", {}))
+        gone = _needs_collect(worker, now)
         if role in data.get("workers", {}):
             data["workers"][role]["needs_collect"] = gone
         if gone:
             uncollected.append(role)
+            (collect if worker.get("details", {}).get("pid") else reap).append(one_line(role))
     view: dict[str, Any] = {"uncollected": uncollected}
-    if uncollected:
-        view["next_step"] = ("Worker process exited; run `asw collect ROLE` for: "
-                             + ", ".join(one_line(r) for r in uncollected))
+    advice = []
+    if collect:
+        advice.append("Worker process exited. Run `asw collect ROLE` for " + ", ".join(collect) + ".")
+    if reap:
+        advice.append("Worker launch did not record a PID. Run `asw reap --role ROLE` for " + ", ".join(reap) + ".")
+    if advice:
+        view["next_step"] = " ".join(advice)
     return view
 
 
@@ -1600,36 +1623,59 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return EXIT_OK if verified else EXIT_GATE_BLOCKED
 
 
-def _elapsed(since: str, now: str) -> str:
+def _age_seconds(since: str, now: str) -> float | None:
     try:
         start, end = (datetime.fromisoformat(v.replace("Z", "+00:00")) for v in (since, now))
-    except ValueError:
-        return "-"
-    return f"{max(0, int((end - start).total_seconds()))}s"
+        return (end - start).total_seconds()
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
-def render_dashboard(state: MissionState, now: str, replayed: set[str] | None = None) -> str:
+def _needs_collect(worker: dict[str, Any], now: str) -> bool:
+    if worker["state"] not in (WorkerRunState.SPAWNING.value, WorkerRunState.RUNNING.value):
+        return False
+    details = worker.get("details", {})
+    if (worker["state"] == WorkerRunState.SPAWNING.value and not details.get("pid")
+            and details.get("dispatch_mode", "headless") == "headless"):
+        age = _age_seconds(worker.get("spawned_at", ""), now)
+        return age is not None and age > 60
+    return worker_exited(details)
+
+
+def render_dashboard(
+    state: MissionState, now: str, replayed: set[str] | None = None, *, spellings: list[str] | None = None,
+) -> str:
+    if spellings is None:
+        spellings = held_out_redactions(state, [])
+    # Match paths and environment secrets together so overlapping values are removed in full.
+    secrets = (*sensitive_env_values(), *spellings)
+
+    def field(value: Any) -> str:
+        return one_line(redact_held_out(redact_output(str(value), secrets), spellings))
+
     gates = evaluate_gates(state, replayed=replayed)  # never runs G3
     marks = " ".join(
         f"{name}:{'-' if gate.get('status') == 'NOT_CONFIGURED' else 'ok' if gate['passed'] else 'BLOCK'}"
         for name, gate in sorted(gates.items())
     )
     lines = [
-        f"asw  {one_line(state.mission_id)}  [{one_line(state.status)}]  "
-        f"{one_line(state.playbook)}  events={state.event_count}",
-        f"objective: {one_line(state.objective)[:100]}",
-        f"gates: {marks}  spawns: {state.spawns_used}/{one_line(state.budget.max_spawns)}",
+        f"asw  {field(state.mission_id)}  [{field(state.status)}]  "
+        f"{field(state.playbook)}  events={state.event_count}",
+        f"objective: {field(state.objective)[:100]}",
+        f"gates: {marks}  spawns: {state.spawns_used}/{field(state.budget.max_spawns)}",
         f"{'ROLE':<16} {'STATE':<10} {'RESULT':<8} {'HARNESS':<8} {'VENDOR':<10} {'ELAPSED':>8} {'TOKENS':>8}",
     ]
     live = set(active_workers(state))
     for role, worker in sorted(state.workers.items()):
         details = worker.get("details", {})
-        elapsed = _elapsed(worker["spawned_at"], now) if role in live and "spawned_at" in worker else "-"
+        age = _age_seconds(worker.get("spawned_at", ""), now) if role in live else None
+        elapsed = f"{max(0, int(age))}s" if age is not None else "-"
+        action = "  needs collect" if _needs_collect(worker, now) else ""
         lines.append(
-            f"{one_line(role)[:16]:<16} {worker['state']:<10} {worker.get('result_status', '-'):<8} "
-            f"{one_line(details.get('harness', '-'))[:8]:<8} "
-            f"{one_line(details.get('provider_family', '-'))[:10]:<10} "
-            f"{elapsed:>8} {worker.get('tokens_used', '-'):>8}"
+            f"{field(role)[:16]:<16} {field(worker['state']):<10} {field(worker.get('result_status', '-')):<8} "
+            f"{field(details.get('harness', '-'))[:8]:<8} "
+            f"{field(details.get('provider_family', '-'))[:10]:<10} "
+            f"{elapsed:>8} {field(worker.get('tokens_used', '-')):>8}{action}"
         )
     if not state.workers:
         lines.append("(no workers yet)")
@@ -1641,9 +1687,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
         raise ValueError("--interval must be positive and finite")
     path = Path(args.squad_dir) / DB_NAME
     identity = previous = None
+    spellings: list[str] = []
     try:
         while True:
             # The watch pane starts before `asw start`, so a missing ledger is not an error.
+            rendering = False
             try:
                 stat = path.stat()
                 # A replacement can reuse sequence numbers. WAL appends can leave
@@ -1653,16 +1701,33 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     store = LedgerStore(args.squad_dir)
                     identity = stamp
                     previous = None
+                    spellings = []
                 mission_id = args.mission_id or read_current(args.squad_dir)
                 events = store.status_events(mission_id, previous)
                 if events:
                     state, replayed = mission_state(events), replayed_claims(events)
+                    spellings = held_out_redactions(state, events)
                     previous = (state.mission_id, events[-1].seq)
                 # Elapsed time and process liveness can change without a ledger write.
-                frame = render_dashboard(state, utc_now(), replayed)
+                if previous is None:
+                    frame = "asw watch: waiting (no mission events)"
+                else:
+                    rendering = True
+                    frame = render_dashboard(state, utc_now(), replayed, spellings=spellings)
             except (OSError, ValueError, sqlite3.OperationalError) as exc:
                 identity = previous = None
-                reason = "no ledger yet" if isinstance(exc, FileNotFoundError) else one_line(exc)
+                message = str(exc)
+                if isinstance(exc, FileNotFoundError):
+                    reason = "no ledger yet"
+                elif message.startswith("Unknown mission:"):
+                    reason = "Unknown mission"
+                elif message == "No mission in this ledger":
+                    reason = message
+                elif rendering:
+                    secrets = (*sensitive_env_values(), *spellings)
+                    reason = one_line(redact_held_out(redact_output(message, secrets), spellings))
+                else:
+                    reason = type(exc).__name__
                 frame = f"asw watch: waiting ({reason})"
             if args.once:
                 print(frame, flush=True)

@@ -119,12 +119,21 @@ def test_log_keeps_interleaved_streams_line_atomic(tmp_path):
 def test_sidecar_enforces_its_size_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(logfilter, "MAX_SIDECAR", 8)
     raw = tmp_path / "capture" / "last-message"
-    sidecar = logfilter._Sidecar(raw, tmp_path / "out")
+    published = tmp_path / "out"
+    sidecar = logfilter._Sidecar(raw, published)
     try:
-        for _ in range(3):
-            os.write(sidecar._writer, b"abcd")
-            sidecar.receive()
+        os.write(sidecar._writer, b"abcdabcd")
+        assert sidecar.receive()
         assert bytes(sidecar.data) == b"abcdabcd"
+        assert not sidecar.oversized
+        os.write(sidecar._writer, b"e")
+        assert sidecar.receive()
+        assert sidecar.oversized and not sidecar.data
+        os.write(sidecar._writer, b"more")
+        assert sidecar.receive()
+        assert not sidecar.receive() and not sidecar.data
+        sidecar.publish(())
+        assert not published.exists() and not raw.exists()
     finally:
         sidecar.discard()
 
