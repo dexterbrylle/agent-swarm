@@ -290,7 +290,81 @@ def test_itui1_slow_poll_and_input_burst_do_not_add_polls(monkeypatch, fake_term
     assert len(bursts) == 1
 
 
+def test_itui1_cmd_watch_checks_liveness_and_ledger_once_per_poll(tmp_path, monkeypatch, fake_termios):
+    monkeypatch.delenv("ASW_NO_ANIM", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad, clock=lambda: START)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "Live worker mission"})
+    store.append("m1", EventType.WORKER_SPAWNING, {"model": "test-model"}, "coder")
+    store.append("m1", EventType.WORKER_RUNNING, {"pid": os.getpid()}, "coder")
+    (squad / "current").write_text("m1")
+
+    counts = {"needs_collect": 0, "worker_exited": 0, "status_events": 0}
+    real_needs_collect = cli._needs_collect
+    real_worker_exited = cli.worker_exited
+    real_status_events = LedgerStore.status_events
+
+    def tracked_needs_collect(*args, **kwargs):
+        counts["needs_collect"] += 1
+        return real_needs_collect(*args, **kwargs)
+
+    def tracked_worker_exited(*args, **kwargs):
+        counts["worker_exited"] += 1
+        return real_worker_exited(*args, **kwargs)
+
+    def tracked_status_events(self, *args, **kwargs):
+        counts["status_events"] += 1
+        return real_status_events(self, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_needs_collect", tracked_needs_collect)
+    monkeypatch.setattr(cli, "worker_exited", tracked_worker_exited)
+    monkeypatch.setattr(LedgerStore, "status_events", tracked_status_events)
+
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stdin", _FakeTTYIn(read_fd))
+
+    def driver():
+        try:
+            _wait_until(lambda: len(out.raw_frames()) >= 5, 5.0, "at least 4 animation frames")
+        finally:
+            os.write(write_fd, b"q")
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = cli.main(["watch", "--render-tui", "--squad-dir", str(squad), "--interval", "30"])
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    assert len(out.raw_frames()) >= 5
+    assert counts["status_events"] == 1
+    assert counts["needs_collect"] == 1
+    assert counts["worker_exited"] == 1
+
+
 # --- I-TUI-2: 0 FPS when idle ----------------------------------------------
+
+
+def _track_empty_selects(monkeypatch, read_fd: int, polls: list[float]) -> list[tuple[float, float]]:
+    real_select = tui.select.select
+    empty_wakeups: list[tuple[float, float]] = []
+
+    def wrapped(rlist, wlist, xlist, timeout=None):
+        last_poll = polls[-1] if polls else time.monotonic()
+        result = real_select(rlist, wlist, xlist, timeout)
+        if read_fd in rlist and not (result[0] or result[1] or result[2]):
+            empty_wakeups.append((time.monotonic(), last_poll))
+        return result
+
+    monkeypatch.setattr(tui.select, "select", wrapped)
+    return empty_wakeups
 
 
 def test_itui2_idle_worker_loop_has_no_animation_repaints(monkeypatch, fake_termios):
@@ -299,6 +373,7 @@ def test_itui2_idle_worker_loop_has_no_animation_repaints(monkeypatch, fake_term
     out = _FakeTTYOut()
     read_fd, write_fd = os.pipe()
     polls: list[float] = []
+    empty_wakeups = _track_empty_selects(monkeypatch, read_fd, polls)
     seen = {}
 
     def poll(_):
@@ -334,6 +409,8 @@ def test_itui2_idle_worker_loop_has_no_animation_repaints(monkeypatch, fake_term
     assert seen["mid_frames"] == 1 and seen["mid_polls"] == 1
     assert seen["frames"] == seen["polls"] == 2
     assert seen["stamps"][1] - seen["stamps"][0] >= 0.45, "idle loop woke before the poll interval"
+    assert all(ret - last_poll >= 0.6 - 0.05 for ret, last_poll in empty_wakeups), (
+        f"idle loop had empty select wakeup before poll was due: {empty_wakeups}")
 
 
 def test_itui2_paused_has_no_animation_repaints(monkeypatch, fake_termios):
@@ -343,6 +420,7 @@ def test_itui2_paused_has_no_animation_repaints(monkeypatch, fake_termios):
     read_fd, write_fd = os.pipe()
     os.write(write_fd, b" ")
     polls: list[float] = []
+    empty_wakeups = _track_empty_selects(monkeypatch, read_fd, polls)
     seen = {}
 
     def poll(_):
@@ -371,6 +449,8 @@ def test_itui2_paused_has_no_animation_repaints(monkeypatch, fake_termios):
     _join_driver(thread, errors)
     assert code == 0
     assert seen["frames"] == 2 and seen["polls"] == 1
+    assert empty_wakeups == [], (
+        f"paused loop had empty select wakeup before poll was due: {empty_wakeups}")
 
 
 def test_itui2_asw_no_anim_disables_animation_repaints(monkeypatch, fake_termios):
@@ -379,6 +459,7 @@ def test_itui2_asw_no_anim_disables_animation_repaints(monkeypatch, fake_termios
     out = _FakeTTYOut()
     read_fd, write_fd = os.pipe()
     polls: list[float] = []
+    empty_wakeups = _track_empty_selects(monkeypatch, read_fd, polls)
     seen = {}
 
     def poll(_):
@@ -408,6 +489,8 @@ def test_itui2_asw_no_anim_disables_animation_repaints(monkeypatch, fake_termios
     assert code == 0
     assert seen["frames"] == seen["polls"] == 2
     assert seen["stamps"][1] - seen["stamps"][0] >= 0.3
+    assert all(ret - last_poll >= 0.4 - 0.05 for ret, last_poll in empty_wakeups), (
+        f"ASW_NO_ANIM loop had empty select wakeup before poll was due: {empty_wakeups}")
 
 
 # --- I-TUI-3: strict sanitization -----------------------------------------
@@ -539,6 +622,8 @@ def test_itui3_error_message_redacted_through_cli(tmp_path, monkeypatch, capsys)
 
 
 def test_itui4_watch_lifecycle_holds_finished_and_honors_pin(tmp_path, monkeypatch, fake_termios):
+    from asw import store as store_mod
+
     monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
     monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
     squad = tmp_path / "squad"
@@ -548,6 +633,17 @@ def test_itui4_watch_lifecycle_holds_finished_and_honors_pin(tmp_path, monkeypat
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stdin", _FakeTTYIn(read_fd))
     checkpoints = {}
+
+    watch_thread = threading.current_thread()
+    watch_open_modes: list[str] = []
+    real_open_database = store_mod._open_database
+
+    def tracked_open_database(db_path: Path, mode: str):
+        if threading.current_thread() is watch_thread:
+            watch_open_modes.append(mode)
+        return real_open_database(db_path, mode)
+
+    monkeypatch.setattr(store_mod, "_open_database", tracked_open_database)
 
     def wait_for(needle, timeout=3.0):
         return _wait_until(lambda: needle in out.latest_text(), timeout, f"frame containing {needle!r}")
@@ -636,6 +732,9 @@ def test_itui4_watch_lifecycle_holds_finished_and_honors_pin(tmp_path, monkeypat
     assert after_files == checkpoints["files"]
     assert squad.joinpath("ledger.db").read_bytes() == checkpoints["ledger"]
     assert current.read_text() == checkpoints["current"] == "m3"
+    assert watch_open_modes, "watch never opened the ledger database"
+    assert all(mode == "ro" for mode in watch_open_modes), (
+        f"watch opened ledger with non-ro mode: {watch_open_modes!r}")
 
 
 # --- I-TUI-5: terminal and signal hygiene ----------------------------------
@@ -737,7 +836,7 @@ sys.exit(tui.run_tui(squad_dir=".", mission_id=None, interval=5.0, once=False, p
 
 
 @contextlib.contextmanager
-def _pty_child():
+def _pty_child(script: str = _PTY_CHILD):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     before = termios.tcgetattr(slave)
@@ -746,7 +845,7 @@ def _pty_child():
     env["NO_COLOR"] = "1"
     env["TERM"] = "xterm-256color"
     proc = subprocess.Popen(
-        [sys.executable, "-c", _PTY_CHILD], stdin=slave, stdout=slave, stderr=slave,
+        [sys.executable, "-c", script], stdin=slave, stdout=slave, stderr=slave,
         env=env, close_fds=True, process_group=0,
     )
     try:
@@ -1326,4 +1425,193 @@ def test_fix5_checklist_resolved_event_prefers_item_id_then_id(tmp_path):
     assert "chk-item-42" in frame
     assert "chk-preferred" in frame
     assert "chk-legacy-7" in frame
+
+
+# --- Regression tests: G1 (FIX6) and G2 (FIX7) -----------------------------
+
+
+_PTY_POLLING_CHILD = r"""
+import sys
+from asw import tui
+
+count = 0
+
+
+def poll(_):
+    global count
+    count += 1
+    return tui.TuiSnapshot(
+        mode="active", reason="", mission_id="m1", status="ACTIVE", playbook="",
+        objective=f"POLL_MARKER_{count}", wave=count, next_action="Next: asw finish",
+        checks_done=0, checks_total=0, gates=(("G1", "ok"), ("G2", "ok")),
+        workers=(tui.WorkerRow("coder", "worker", "done", False, "m", "00:01", "1k"),),
+        events=(), result_path="", result_ready=False, event_count=count, has_running=False,
+    )
+
+
+sys.exit(tui.run_tui(squad_dir=".", mission_id=None, interval=0.1, once=False, poll_fn=poll))
+"""
+
+
+def test_fix6_pty_sigstop_queued_key_sigcont_does_not_freeze():
+    with _pty_child(_PTY_POLLING_CHILD) as (master, slave, before, proc):
+        buf = bytearray()
+        _read_until(master, buf, lambda b: b"\x1b[?1049h" in b and b"POLL_MARKER_1" in b
+                    and b"\x1b[?2026l" in b, 5.0, "initial poll and paint")
+        assert termios.tcgetattr(slave) != before
+
+        # Stop the child, queue a key on the master, reset the terminal, then resume.
+        os.kill(proc.pid, signal.SIGSTOP)
+        deadline = time.monotonic() + 5.0
+        stopped = None
+        while time.monotonic() < deadline:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+            if pid == proc.pid:
+                stopped = status
+                break
+            time.sleep(0.01)
+        assert stopped is not None and os.WIFSTOPPED(stopped), "child did not stop on SIGSTOP"
+
+        os.write(master, b"x")
+        termios.tcsetattr(slave, termios.TCSADRAIN, before)
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+
+        entries_before = buf.count(b"\x1b[?1049h")
+        paints_before = buf.count(b"\x1b[?2026l")
+        polls_before = max(int(m) for m in re.findall(rb"POLL_MARKER_(\d+)", buf))
+
+        os.kill(proc.pid, signal.SIGCONT)
+
+        # Must repaint promptly and keep polling without any further key.
+        _read_until(
+            master, buf,
+            lambda b: b.count(b"\x1b[?1049h") > entries_before
+            and b.count(b"\x1b[?2026l") > paints_before,
+            2.0, "prompt repaint after SIGCONT with queued key",
+        )
+        target_poll = f"POLL_MARKER_{polls_before + 2}".encode("ascii")
+        _read_until(master, buf, lambda b: target_poll in b, 3.0,
+                    "continued polling after SIGCONT without further key")
+        assert termios.tcgetattr(slave) != before
+
+        os.write(master, b"q")
+        _read_until(master, buf, lambda b: b"\x1b[?25h" in b and b"\x1b[?1049l" in b,
+                    5.0, "exit restore")
+        assert _wait_exit(proc, 5.0) == 0
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+
+
+def test_fix6_stale_readable_stdin_does_not_block_loop(monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    snap = _snapshot(workers=(_worker("coder", "worker", state="done"),), has_running=False)
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    real_select = tui.select.select
+    injected = {"done": False}
+    polls: list[float] = []
+
+    def poll(_):
+        polls.append(time.monotonic())
+        return snap
+
+    def spurious_select(rlist, wlist, xlist, timeout=None):
+        if read_fd in rlist and not injected["done"]:
+            injected["done"] = True
+            return ([read_fd], [], [])
+        return real_select(rlist, wlist, xlist, timeout)
+
+    monkeypatch.setattr(tui.select, "select", spurious_select)
+
+    def driver():
+        try:
+            _wait_until(lambda: len(polls) >= 2, 2.0, "second poll after stale readable stdin")
+        finally:
+            os.write(write_fd, b"q")
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=0.1, once=False,
+                           poll_fn=poll, env={"TERM": "xterm-256color"},
+                           stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    assert injected["done"] is True
+    assert len(polls) >= 2
+
+
+def test_fix7_incomplete_csi_and_ss3_expire_without_swallowing_later_key():
+    # Cut-off CSI expires after ~0.5s; a key 30s later is not swallowed.
+    parser = tui._KeyParser()
+    assert parser.feed(b"\x1b[", 10.0) == []
+    assert parser.feed(b"q", 40.0) == ["q"]
+
+    parser = tui._KeyParser()
+    assert parser.feed(b"\x1b[1;5", 10.0) == []
+    assert parser.feed(b"q", 10.6) == ["q"]
+
+    # Cut-off SS3 expires after ~0.5s; a key 30s later is not swallowed.
+    parser = tui._KeyParser()
+    assert parser.feed(b"\x1bO", 10.0) == []
+    assert parser.feed(b"q", 40.0) == ["q"]
+
+    parser = tui._KeyParser()
+    assert parser.feed(b"\x1bO", 10.0) == []
+    assert parser.feed(b"q", 10.6) == ["q"]
+
+    # Sequences split across slow reads within 0.5s still parse as escape sequences.
+    parser = tui._KeyParser()
+    assert parser.feed(b"\x1b[", 10.0) == []
+    assert parser.feed(b"1;5", 10.25) == []
+    assert parser.feed(b"A", 10.45) == []
+    assert parser.feed(b"q", 10.46) == ["q"]
+
+    parser = tui._KeyParser()
+    assert parser.feed(b"\x1bO", 10.0) == []
+    assert parser.feed(b"P", 10.3) == []
+    assert parser.feed(b"q", 10.31) == ["q"]
+
+
+@pytest.mark.parametrize("prefix", [b"\x1b[", b"\x1bO"])
+def test_fix7_incomplete_escape_in_run_tui_adds_no_wakeup_and_quits_later(monkeypatch, fake_termios, prefix):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    snap = _snapshot(workers=(_worker("coder", "worker", state="done"),), has_running=False)
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    real_select = tui.select.select
+    empty_wakeups: list[float] = []
+
+    def tracking_select(rlist, wlist, xlist, timeout=None):
+        res = real_select(rlist, wlist, xlist, timeout)
+        if read_fd in rlist and not (res[0] or res[1] or res[2]):
+            empty_wakeups.append(time.monotonic())
+        return res
+
+    monkeypatch.setattr(tui.select, "select", tracking_select)
+
+    def driver():
+        try:
+            _wait_until(lambda: len(out.raw_frames()) >= 1, 2.0, "initial paint")
+            os.write(write_fd, prefix)
+            time.sleep(0.6)
+            assert empty_wakeups == [], f"incomplete escape {prefix!r} caused idle wakeup"
+            os.write(write_fd, b"q")
+        except BaseException:
+            os.write(write_fd, b"q")
+            raise
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=30.0, once=False,
+                           poll_fn=lambda _: snap, env={"TERM": "xterm-256color"},
+                           stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    assert empty_wakeups == []
+
 
