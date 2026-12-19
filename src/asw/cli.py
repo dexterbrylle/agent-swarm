@@ -2747,8 +2747,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         notes.append("Only one agent CLI is on PATH: a cross-vendor review needs two.")
     if not any(found[name] for name in HERDR_CLIS):
         notes.append("Herdr is not installed: headless asw runs do not need it.")
+    next_steps = []
     if not all(status["ok"] for status in skills.values()):
         notes.append("Run `asw install-skills` to link the skill into each CLI.")
+        next_steps.append("asw install-skills")
+    if config["ok"] and available:
+        try:
+            default_lead = _launch_runtime(_config(args.config).get("runtime", {}))["default_lead"]
+        except (OSError, ValueError):
+            pass  # The config may have changed since it was checked.
+        else:
+            if not shutil.which(default_lead):
+                next_steps.append(f"Configured default_lead {default_lead!r} is unavailable. "
+                                  f"Run agent-swarm --lead {available[0]}")
+    if len(available) == 1:
+        next_steps.append(f"Install a second agent CLI for cross-vendor review. Only {available[0]} is on PATH.")
     _emit({
         "ok": ok,
         "clis": found,
@@ -2761,6 +2774,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "permissions": permissions,
         **({"fixed_permissions": fixed} if fixed is not None else {}),
         "notes": notes,
+        "next_steps": next_steps,
     })
     return EXIT_OK if ok else EXIT_GATE_BLOCKED
 
@@ -2799,7 +2813,7 @@ def cmd_install_skills(args: argparse.Namespace) -> int:
 
 
 VISIBLE_COMMANDS = ("start", "spawn", "collect", "verify", "resolve", "finish", "status", "decide", "reap",
-                    "doctor", "audit", "install-skills")
+                    "doctor", "audit", "install-skills", "watch")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2808,7 +2822,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     def add(name: str, handler: Any, summary: str | None, *, mission: str = "current",
             squad: str = "find") -> argparse.ArgumentParser:
-        # Only commands added with a help line are listed; watch and scrub stay callable but hidden.
+        # Only commands added with a help line are listed.
         sub = commands.add_parser(name, help=summary) if summary else commands.add_parser(name)
         sub.set_defaults(handler=handler, mission_policy=mission, squad_policy=squad)
         sub.add_argument("--squad-dir", help="default: the nearest .agent-swarm at or above the cwd")
@@ -2953,7 +2967,7 @@ def _build_parser() -> argparse.ArgumentParser:
     install.add_argument("--targets", help=f"comma-separated subset of {','.join(SKILL_DIRS)}")
     install.add_argument("--dry-run", action="store_true", help="show what would be linked; change nothing")
 
-    watch = add("watch", cmd_watch, None, mission="given", squad="lenient")  # alias of status --watch
+    watch = add("watch", cmd_watch, "show a live dashboard", mission="given", squad="lenient")
     watch.add_argument("--interval", type=float, default=1.0)
     watch.add_argument("--once", action="store_true")
 
@@ -3025,6 +3039,8 @@ def detect_mode(env: Mapping[str, str]) -> str:
         return "herdr"
     if env.get("HC_TERMINAL_SOCKET"):
         return "herdr-core"
+    if env.get("REX_BLOCK") and shutil.which("rex", path=env.get("PATH", os.defpath)):
+        return "rex"
     return "outside"
 
 
@@ -3108,32 +3124,41 @@ def build_launch_plan(
             {"id": "watch", "argv": ["herdr-app", "do", "terminal.open", to_canonical_json(split)]},
             {"id": "lead", "argv": lead_argv, "exec": True},
         ]
+    elif mode == "rex":
+        plan["steps"] = [
+            {"id": "watch", "argv": ["rex", "split", "-b", env["REX_BLOCK"], "--cwd", str(cwd),
+                                     "--focus=false", "--shell=none", "--", *watch_argv]},
+            {"id": "lead", "argv": lead_argv, "exec": True},
+        ]
     else:
-        plan["steps"] = [{"id": "attach", "argv": ["herdr", "--session", session], "exec": True}]
-        plan["note"] = "Outside Herdr: attaches to the session; run agent-swarm again inside it."
+        plan["steps"] = [{"id": "lead", "argv": lead_argv, "exec": True}]
     return plan
 
 
 def _execute_plan(plan: dict[str, Any]) -> int:
     pane_id = ""
-    if "note" in plan:
-        print(plan["note"], file=sys.stderr)
-        if plan["prompt"]:
-            print(f"Prompt not forwarded: {plan['prompt']}", file=sys.stderr)
-        input("Press Enter to attach... ")
-    for step in plan["steps"]:
-        argv = [pane_id if part == "<watch_pane_id>" else part for part in step["argv"]]
-        if step.get("exec"):
-            sys.stdout.flush()
-            os.execvp(argv[0], argv)  # replaces this process
+    manual_watch = plan["mode"] == "outside"
+    for step in plan["steps"][:-1]:
+        argv = step["argv"]
+        if pane_id:
+            argv = [pane_id if part == "<watch_pane_id>" else part for part in argv]
         try:
             done = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=30)
             if step["id"] == "split":
                 pane_id = json.loads(done.stdout)["result"]["pane"]["pane_id"]
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+                if not isinstance(pane_id, str) or not pane_id:
+                    raise ValueError("split did not return a pane ID")
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
             # The dashboard is optional; the lead still starts.
             print(f"agent-swarm: could not open the watch pane ({exc})", file=sys.stderr)
-            return _execute_plan({**plan, "steps": plan["steps"][-1:]})
+            manual_watch = True
+            break
+    if manual_watch:
+        print(shlex.join(["asw", *plan["watch_argv"][3:]]), file=sys.stderr)
+    argv = plan["steps"][-1]["argv"]
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvp(argv[0], argv)  # replaces this process
     return EXIT_OK
 
 

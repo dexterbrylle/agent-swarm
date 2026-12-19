@@ -231,15 +231,13 @@ def test_readme_mission_runs_as_written_and_finishes_with_every_gate(tmp_path, m
 # --- U3: the command surface --------------------------------------------------
 
 
-def test_help_lists_exactly_the_eleven_commands_in_order(capsys):
+def test_help_lists_visible_commands_in_order(capsys):
     assert cli.main(["--help"]) == 0
     out = capsys.readouterr().out
     usage = re.search(r"\{([^}]*)\}", out).group(1).split(",")
-    assert usage == VISIBLE
+    assert usage == [*VISIBLE, "watch"]
     listed = re.findall(r"^    (\S+)\s", out, re.M)
-    assert listed == VISIBLE
-    for hidden in ("watch", "scrub"):
-        assert hidden not in usage and hidden not in listed
+    assert listed == [*VISIBLE, "watch"]
 
 
 @pytest.mark.parametrize("name", REMOVED)
