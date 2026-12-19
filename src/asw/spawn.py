@@ -350,6 +350,23 @@ def group_ownership(pid: int, pgid: int, pid_start: str | None, token: str | Non
     return _members_ownership(pgid, token, leader_pid=None, leader_alive=False)
 
 
+def worker_exited(details: dict[str, Any]) -> bool:
+    """True when the recorded worker process is gone, a zombie, or a recycled PID.
+
+    Herdr workers require a recorded process identity for this read-only check.
+    """
+    pid = details.get("pid")
+    pid_start = details.get("pid_start") or None
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if details.get("dispatch_mode") == "herdr-core" and pid_start is None:
+        return False
+    info = _process_info(pid)
+    if info is not None:
+        return info[0].startswith("Z") or (pid_start is not None and info[1] != pid_start)
+    return not is_pid_alive(pid)
+
+
 def owns_group(pid: int, pgid: int, pid_start: str | None, token: str | None = None) -> bool:
     """True only while the group is provably ours; unknown identity raises rather than signalling."""
     state = group_ownership(pid, pgid, pid_start, token)

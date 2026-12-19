@@ -333,9 +333,13 @@ def test_d12_readme_matches_amend_and_mission_id_behaviour(plain_mission, capsys
     assert run(capsys, "start", "--amend", "--check", "first")[0] == 0
     assert run(capsys, "start", "--amend", "--check", "write-docs", "--max-usd", "5")[0] == 0
     ids = [row.id if hasattr(row, "id") else row["id"] for row in state_of(plain_mission, "m1").checklist]
-    assert ids == ["write-docs"]  # --check replaces the planned rows
-    amend_line = next(line for line in readme.splitlines() if line.startswith("asw start --amend"))
-    assert "add checklist rows" not in amend_line and "replace" in amend_line
+    assert ids == ["first", "write-docs"]  # --check adds to the planned rows
+    assert run(capsys, "start", "--amend", "--replace-checklist", "--check", "only")[0] == 0
+    ids = [row.id if hasattr(row, "id") else row["id"] for row in state_of(plain_mission, "m1").checklist]
+    assert ids == ["only"]
+    amend_lines = [line for line in readme.splitlines() if line.startswith("asw start --amend")]
+    assert any("add checklist rows" in line and "--replace-checklist" not in line for line in amend_lines)
+    assert any("--replace-checklist" in line and "replace" in line for line in amend_lines)
 
     claim = next(line for line in readme.splitlines() if "`--mission-id`" in line and "every command" in line)
     assert claim
