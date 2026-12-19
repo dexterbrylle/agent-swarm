@@ -10,30 +10,17 @@ writes the files again from the ledger.
 
 from __future__ import annotations
 
-import fcntl
-import os
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from asw.evidence import claim_coverage
-from asw.fsutil import ledger_path, open_lock, private_mkdir
+from asw.fsutil import ledger_path
+from asw import ownership
 from asw.schema import MissionState
 from asw.spawn import mission_state
 from asw.store import LedgerStore, validate_mission_id, write_decisions_tsv, write_result_json, write_resume_md
 
 LOCK_NAME = ".projections.lock"
-
-
-@contextmanager
-def _publishing(directory: Path) -> Iterator[None]:
-    private_mkdir(directory)
-    fd = open_lock(directory / LOCK_NAME)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)  # released with the descriptor, even if this process is killed
-        yield
-    finally:
-        os.close(fd)
 
 
 def publish(store: LedgerStore, mission_id: str, *, resume: bool = True) -> tuple[MissionState, dict[str, Any]]:
@@ -43,7 +30,7 @@ def publish(store: LedgerStore, mission_id: str, *, resume: bool = True) -> tupl
     when ``resume`` is set or the mission is finished, ``result.json`` only when it is finished.
     """
     directory = ledger_path(store.squad_dir, validate_mission_id(mission_id))
-    with _publishing(directory):
+    with ownership.exclusive(directory / LOCK_NAME, "", wait=True):
         events = store.events(mission_id)
         state, coverage = mission_state(events), claim_coverage(events)
         finished = state.status != "ACTIVE"
