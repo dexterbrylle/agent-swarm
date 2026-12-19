@@ -239,7 +239,9 @@ def _read_pipe_or_pty(fd, buf, predicate, timeout, what):
     ([], True, True, True),
     ([], False, True, False),
     ([], True, False, False),
+    ([], False, False, False),
     (["--once"], True, True, False),
+    (["--once"], False, False, False),
     (["--no-render-tui"], True, True, False),
     (["--render-tui", "--once"], False, False, True),
 ])
@@ -287,17 +289,6 @@ def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tt
             os.write(master, b"q")
             _read_pipe_or_pty(fd, buf, lambda b: b"\x1b[?1049l" in b, 5.0, "alternate screen leave")
             assert proc.wait(timeout=5.0) == 0
-        elif out_tty and in_tty and "--once" in flags:
-            deadline = time.monotonic() + 5.0
-            while proc.poll() is None and time.monotonic() < deadline:
-                ready, _, _ = select.select([fd], [], [], 0.05)
-                if ready:
-                    try:
-                        buf.extend(os.read(fd, 65536))
-                    except OSError:
-                        break
-            assert proc.wait(timeout=5.0) == 0
-            assert b"\x1b[?1049h" not in buf
         elif tui:
             deadline = time.monotonic() + 5.0
             while proc.poll() is None and time.monotonic() < deadline:
@@ -310,22 +301,7 @@ def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tt
             assert proc.wait(timeout=5.0) == 0
             assert b"\x1b[?1049h" not in buf
             assert b"agent-swarm" in buf
-        elif in_tty and not out_tty:
-            _read_pipe_or_pty(fd, buf, lambda b: b"asw  m" in b, 5.0, "plain frame")
-            assert b"\x1b[?1049h" not in buf
-            os.kill(proc.pid, signal.SIGINT)
-            assert proc.wait(timeout=5.0) == 0
-        elif out_tty and not in_tty:
-            _read_pipe_or_pty(fd, buf, lambda b: b"asw  m" in b, 5.0, "plain frame")
-            assert b"\x1b[?1049h" not in buf
-            os.kill(proc.pid, signal.SIGINT)
-            assert proc.wait(timeout=5.0) == 0
-        elif out_tty and in_tty:
-            _read_pipe_or_pty(fd, buf, lambda b: b"asw  m" in b, 5.0, "plain frame")
-            assert b"\x1b[?1049h" not in buf
-            os.kill(proc.pid, signal.SIGINT)
-            assert proc.wait(timeout=5.0) == 0
-        else:
+        elif "--once" in flags:
             deadline = time.monotonic() + 5.0
             while proc.poll() is None and time.monotonic() < deadline:
                 ready, _, _ = select.select([fd], [], [], 0.05)
@@ -336,7 +312,14 @@ def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tt
                         break
             assert proc.wait(timeout=5.0) == 0
             assert b"\x1b[?1049h" not in buf
-            assert b"agent-swarm" in buf
+            assert b"asw  m" in buf and b"Next:" in buf, bytes(buf)
+            assert b"agent-swarm" not in buf and b"elapsed:" not in buf, bytes(buf)
+        else:
+            _read_pipe_or_pty(fd, buf, lambda b: b"asw  m" in b, 5.0, "plain frame")
+            assert b"\x1b[?1049h" not in buf
+            assert b"agent-swarm" not in buf and b"elapsed:" not in buf
+            os.kill(proc.pid, signal.SIGINT)
+            assert proc.wait(timeout=5.0) == 0
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()

@@ -331,16 +331,29 @@ def read_current(squad_dir: str | Path) -> str | None:
     return _read_current_file(squad_dir)
 
 
-def _watch_selection(pinned: str | None, squad_dir: str | Path, shown: str | None) -> tuple[str | None, bool]:
-    """Pick the mission to show and whether it is carried over after ``current`` vanished."""
+def _watch_selection(
+    pinned: str | None, squad_dir: str | Path, shown: str | None, ignored_current: str | None = None,
+) -> tuple[str | None, bool, str | None]:
+    """Pick the mission to show, ignoring a recovered ``current`` until it changes value."""
     if pinned is not None:
-        return pinned, False
+        return pinned, False, None
     current = read_current(squad_dir)
-    if current is not None:
-        return current, False
+    if current is not None and current != ignored_current:
+        return current, False, None
     if shown is not None:
-        return shown, True
-    return None, False
+        return shown, True, ignored_current
+    return None, False, ignored_current
+
+
+def _watch_recovery(
+    mission_id: str | None, pinned: str | None, sticky: bool, shown: str | None,
+    ignored_current: str | None, exc: ValueError,
+) -> tuple[bool, str | None]:
+    """Whether an unknown mission falls back to the newest one, updating the ignored current."""
+    if (pinned is None and (sticky or mission_id == shown)
+            and str(exc).startswith("Unknown mission:")):
+        return True, (ignored_current if sticky else mission_id)
+    return False, ignored_current
 
 
 def _write_current(squad_dir: str | Path, mission_id: str) -> None:
@@ -1782,6 +1795,7 @@ def _watch_tui(args: argparse.Namespace) -> int:
     cached_mission = cached_state = cached_replayed = None
     cached_events: list[LedgerEvent] = []
     shown_mission: str | None = None
+    ignored_current: str | None = None
 
     def reset() -> None:
         nonlocal previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
@@ -1792,7 +1806,7 @@ def _watch_tui(args: argparse.Namespace) -> int:
 
     def poll_snapshot(pinned: str | None) -> Any:
         nonlocal identity, store, previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
-        nonlocal shown_mission
+        nonlocal shown_mission, ignored_current
         rendering = False
         try:
             stat = path.stat()
@@ -1801,19 +1815,20 @@ def _watch_tui(args: argparse.Namespace) -> int:
                 store = LedgerStore(args.squad_dir)
                 identity = stamp
                 reset()
-            requested, sticky = _watch_selection(pinned, args.squad_dir, shown_mission)
+            requested, sticky, ignored_current = _watch_selection(
+                pinned, args.squad_dir, shown_mission, ignored_current)
             if requested is not None and requested != cached_mission:
                 reset()
             try:
                 events = store.status_events(requested, previous)
             except ValueError as exc:
-                if (pinned is None and (sticky or requested == shown_mission)
-                        and str(exc).startswith("Unknown mission:")):
-                    requested = None
-                    reset()
-                    events = store.status_events(None, previous)
-                else:
+                fallback, ignored_current = _watch_recovery(
+                    requested, pinned, sticky, shown_mission, ignored_current, exc)
+                if not fallback:
                     raise
+                requested = None
+                reset()
+                events = store.status_events(None, previous)
             if events:
                 mission_id = events[-1].mission_id
                 if mission_id != cached_mission:
@@ -1872,6 +1887,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     identity = previous = None
     spellings: list[str] = []
     shown_mission: str | None = None
+    ignored_current: str | None = None
     tty = not args.once and sys.stdout.isatty()
     try:
         while True:
@@ -1888,19 +1904,17 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     identity = stamp
                     previous = None
                     spellings = []
-                mission_id = args.mission_id
-                sticky = False
-                if mission_id is None:
-                    mission_id, sticky = _watch_selection(None, args.squad_dir, shown_mission)
+                mission_id, sticky, ignored_current = _watch_selection(
+                    args.mission_id, args.squad_dir, shown_mission, ignored_current)
                 try:
                     events = store.status_events(mission_id, previous)
                 except ValueError as exc:
-                    if (args.mission_id is None and (sticky or mission_id == shown_mission)
-                            and str(exc).startswith("Unknown mission:")):
-                        mission_id, previous = None, None
-                        events = store.status_events(None, previous)
-                    else:
+                    fallback, ignored_current = _watch_recovery(
+                        mission_id, args.mission_id, sticky, shown_mission, ignored_current, exc)
+                    if not fallback:
                         raise
+                    mission_id, previous = None, None
+                    events = store.status_events(None, previous)
                 if events:
                     state, replayed = mission_state(events), replayed_claims(events)
                     spellings = held_out_redactions(state, events)

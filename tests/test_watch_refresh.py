@@ -208,3 +208,133 @@ def test_new_ledger_directory_is_private_and_existing_modes_are_preserved(tmp_pa
     LedgerStore.init(existing)
     assert stat.S_IMODE(new.stat().st_mode) == 0o700
     assert stat.S_IMODE(existing.stat().st_mode) == 0o750
+
+
+def test_d1_busy_writer_never_retries_a_locked_read(tmp_path, monkeypatch):
+    from asw import store as store_module
+
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: "2026-01-01T00:00:00Z")
+    store.append("m", EventType.MISSION_INIT, {"objective": "busy"})
+    writer = store.connect()
+    try:
+        writer.execute(
+            "INSERT INTO events (mission_id, event_type, role, timestamp, payload_json) VALUES (?,?,?,?,?)",
+            ("m", "worker_spawning", "coder", "2026-01-01T00:00:01Z", '{"model":"open-wal"}'),
+        )
+        assert (store.squad_dir / "ledger.db-wal").exists()
+        real_open = store_module._open_database
+        calls = []
+
+        def racing_open(db_path, mode, **kwargs):
+            calls.append((mode, kwargs.get("immutable")))
+            if len(calls) > 3:
+                raise AssertionError("status_events retried a normal locked read")
+            stat = store.db_path.stat()
+            os.utime(store.db_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + len(calls)))
+            return real_open(db_path, mode, **kwargs)
+
+        monkeypatch.setattr(store_module, "_open_database", racing_open)
+        events = store.status_events("m")
+    finally:
+        writer.close()
+    assert [event.event_type for event in events] == [EventType.MISSION_INIT, EventType.WORKER_SPAWNING]
+    assert len(calls) == 1
+
+
+def test_d1_stale_immutable_read_is_retried_when_sidecars_race(tmp_path, monkeypatch):
+    from asw import store as store_module
+
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: "2026-01-01T00:00:00Z")
+    store.append("m", EventType.MISSION_INIT, {"objective": "init"})
+    writer1 = store.connect()
+    assert (store.squad_dir / "ledger.db-wal").exists()
+    real_open = store_module._open_database
+    state = {}
+
+    def racing_open(db_path, mode, **kwargs):
+        if not state:
+            writer1.close()
+            conn = real_open(db_path, mode, **kwargs)
+            writer2 = real_open(db_path, "rw")
+            writer2.execute(
+                "INSERT INTO events (mission_id, event_type, role, timestamp, payload_json) VALUES (?,?,?,?,?)",
+                ("m", "decision", None, "2026-01-01T00:00:01Z", '{"what":"committed during open"}'),
+            )
+            state["conn"], state["writer2"] = conn, writer2
+            return conn
+        raise AssertionError("unexpected second open")
+
+    monkeypatch.setattr(store_module, "_open_database", racing_open)
+    try:
+        events = store.status_events("m")
+    finally:
+        state["writer2"].close()
+    assert any(event.event_type is EventType.DECISION
+               and event.payload.get("what") == "committed during open" for event in events)
+
+
+def test_d2_keyboard_interrupt_is_not_swallowed_by_retry(tmp_path, monkeypatch):
+    from asw import store as store_module
+
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: "2026-01-01T00:00:00Z")
+    store.append("m", EventType.MISSION_INIT, {"objective": "init"})
+    real_select = store_module._select_events
+    fired = []
+
+    def interrupting_select(conn, mission_id):
+        events = real_select(conn, mission_id)
+        if not fired:
+            fired.append(1)
+            store.append("m", EventType.DECISION, {"what": "changed during read"})
+            raise KeyboardInterrupt
+        return events
+
+    monkeypatch.setattr(store_module, "_select_events", interrupting_select)
+    with pytest.raises(KeyboardInterrupt):
+        store.status_events("m")
+
+
+@pytest.mark.parametrize("view", ["plain", "tui"])
+def test_d7_recovered_mission_stays_until_current_changes(tmp_path, monkeypatch, view):
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad, clock=lambda: "2026-01-01T00:00:00Z")
+    store.append("a", EventType.MISSION_INIT, {"objective": "old A"})
+    (squad / "current").write_text("a")
+    other = LedgerStore.init(tmp_path / "other", clock=lambda: "2026-01-01T00:00:00Z")
+    other.append("x", EventType.MISSION_INIT, {"objective": "replacement X"})
+    other.append("y", EventType.MISSION_INIT, {"objective": "newest Y"})
+
+    def replace():
+        other.db_path.replace(store.db_path)
+
+    def noop():
+        pass
+
+    def switch_current():
+        (squad / "current").write_text("x")
+
+    steps = [replace, noop, noop, switch_current]
+    if view == "plain":
+        frames = watch(squad, *steps)
+        assert "old A" in frames[0]
+        assert all("newest Y" in frame and "Unknown mission" not in frame for frame in frames[1:4])
+        assert "replacement X" in frames[4] and "newest Y" not in frames[4]
+    else:
+        from asw import tui
+
+        snaps = []
+
+        def fake_run(**kwargs):
+            poll = kwargs["poll_fn"]
+            mission = kwargs.get("mission_id")
+            snaps.append(poll(mission))
+            for step in steps:
+                step()
+                snaps.append(poll(mission))
+            return 0
+
+        monkeypatch.setattr(tui, "run_tui", fake_run)
+        assert cli.main(["watch", "--render-tui", "--squad-dir", str(squad), "--interval", "0.01"]) == 0
+        assert snaps[0].mission_id == "a"
+        assert all(snap.mission_id == "y" and "Unknown mission" not in snap.reason for snap in snaps[1:4])
+        assert snaps[4].mission_id == "x"

@@ -651,10 +651,10 @@ def test_itui4_watch_lifecycle_holds_finished_and_honors_pin(tmp_path, monkeypat
     watch_open_modes: list[str] = []
     real_open_database = store_mod._open_database
 
-    def tracked_open_database(db_path: Path, mode: str):
+    def tracked_open_database(db_path: Path, mode: str, **kwargs):
         if threading.current_thread() is watch_thread:
             watch_open_modes.append(mode)
-        return real_open_database(db_path, mode)
+        return real_open_database(db_path, mode, **kwargs)
 
     monkeypatch.setattr(store_mod, "_open_database", tracked_open_database)
 
@@ -2079,3 +2079,227 @@ def test_b8_model_column_grows_with_spare_width():
 
 
 
+
+
+# --- Review fix defects D3-D6 and D8 ----------------------------------------
+
+
+def test_d3_nested_sigwinch_repaints_with_newest_size(monkeypatch, fake_termios):
+    size = {"dims": (80, 24)}
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size(size["dims"]))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    snap = _snapshot(objective="RESIZE_NEST " + "x" * 60, workers=(_worker("coder", "worker"),))
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    polls = {"count": 0}
+    painted = {"nested": False}
+    real_paint_tty = tui._paint_tty
+    result: dict = {}
+
+    def paint_tty(out_stream, frame, rows):
+        if polls["count"] == 2 and not painted["nested"] and "RESIZE_NEST" in frame:
+            painted["nested"] = True
+            size["dims"] = (60, 20)
+            os.kill(os.getpid(), signal.SIGWINCH)
+        return real_paint_tty(out_stream, frame, rows)
+
+    monkeypatch.setattr(tui, "_paint_tty", paint_tty)
+
+    def slow_poll(_):
+        polls["count"] += 1
+        if polls["count"] == 2:
+            time.sleep(1.0)
+        return snap
+
+    def driver():
+        try:
+            _wait_until(lambda: polls["count"] >= 2, 3.0, "slow poll entry")
+            before = len(out.raw_frames())
+            os.kill(os.getpid(), signal.SIGWINCH)
+            deadline = time.monotonic() + 0.4
+            while len(out.raw_frames()) < before + 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            time.sleep(0.02)
+            frames = out.raw_frames()
+            result["count"] = len(frames) - before
+            result["rows"] = _painted_rows(frames[-1]) if frames else []
+        finally:
+            os.kill(os.getpid(), signal.SIGINT)
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=0.05, once=False,
+                           poll_fn=slow_poll, env={"TERM": "xterm-256color"}, stdout=out,
+                           stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    assert result["count"] >= 2 and result["rows"]
+    assert all(_display_width(row) <= 60 for row in result["rows"]), result["rows"]
+    assert any("RESIZE_NEST" in row for row in result["rows"])
+
+
+def test_d4_stop_signal_before_poll_starts_does_not_call_poll(monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    snap = _snapshot(workers=(_worker("coder", "worker"),))
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    calls = []
+
+    def stop_during_entry(_fd):
+        os.kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setattr(tui.tty, "setcbreak", stop_during_entry)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=5.0, once=False,
+                           poll_fn=lambda _: calls.append(1) or snap,
+                           env={"TERM": "xterm-256color"}, stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    assert code == 0
+    assert calls == [], "poll ran after a stop signal arrived during terminal entry"
+    assert out.raw_frames() == []
+
+
+def test_d5_stop_during_suspend_restore_exits_without_stopping(monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    snap = _snapshot(workers=(_worker("coder", "worker"),))
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    real_kill = os.kill
+    sent = []
+    fired = {"tc": False}
+
+    def fake_kill(pid, sig):
+        sent.append(sig)
+        return 0
+
+    def interrupting_tcsetattr(fd, when, attrs):
+        if not fired["tc"]:
+            fired["tc"] = True
+            real_kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setattr(tui, "_job_control_orphaned", lambda: False)
+    monkeypatch.setattr(tui.os, "kill", fake_kill)
+    monkeypatch.setattr(tui.termios, "tcsetattr", interrupting_tcsetattr)
+
+    def driver():
+        try:
+            _wait_until(lambda: len(out.raw_frames()) >= 1, 2.0, "initial paint")
+            real_kill(os.getpid(), signal.SIGTSTP)
+        finally:
+            os.write(write_fd, b"q")
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=5.0, once=False,
+                           poll_fn=lambda _: snap, env={"TERM": "xterm-256color"},
+                           stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    assert signal.SIGTSTP not in sent, "process sent itself SIGTSTP after a stop arrived during restore"
+
+
+def test_d6_ctrl_z_under_same_group_wrapper_restores_and_stops():
+    import shlex
+
+    script = r"""
+import os, sys
+from asw import tui
+
+print(f"WATCHER_PID={os.getpid()}", flush=True)
+polls = 0
+
+
+def poll(_):
+    global polls
+    polls += 1
+    return tui.TuiSnapshot(
+        mode="active", reason="", mission_id="m1", status="ACTIVE", playbook="",
+        objective=f"WRAPPED_POLL_{polls}", wave=polls, next_action="Next: asw finish",
+        checks_done=0, checks_total=0, gates=(("G1", "ok"), ("G2", "ok")),
+        workers=(tui.WorkerRow("coder", "worker", "done", False, "m", "00:01", "1k"),),
+        events=(), result_path="", result_ready=False, event_count=polls, has_running=False,
+    )
+
+
+sys.exit(tui.run_tui(squad_dir=".", mission_id=None, interval=0.1, once=False, poll_fn=poll))
+"""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    before = termios.tcgetattr(slave)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(ROOT / "src"), env.get("PYTHONPATH", "")) if p)
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "xterm-256color"
+    wrapper = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}; :"
+    proc = subprocess.Popen(["/bin/sh", "-c", wrapper], stdin=slave, stdout=slave, stderr=slave,
+                            env=env, close_fds=True, process_group=0)
+    buf = bytearray()
+    try:
+        _read_until(master, buf, lambda b: b"WATCHER_PID=" in b and b"\x1b[?2026l" in b,
+                    5.0, "wrapped watcher entry")
+        watcher_pid = int(re.search(rb"WATCHER_PID=(\d+)", buf).group(1))
+        entries = buf.count(b"\x1b[?1049h")
+        os.kill(watcher_pid, signal.SIGTSTP)
+        _read_until(master, buf, lambda b: b.count(b"\x1b[?1049l") > 0, 2.0,
+                    "screen restore on Ctrl-Z under wrapper")
+        deadline = time.monotonic() + 2.0
+        state = ""
+        while time.monotonic() < deadline:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(watcher_pid)],
+                                   capture_output=True, text=True, check=False).stdout.strip()
+            if state.startswith("T"):
+                break
+            time.sleep(0.02)
+        assert state.startswith("T"), f"wrapped watcher was not stopped by Ctrl-Z: state={state!r}"
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+        os.kill(watcher_pid, signal.SIGCONT)
+        _read_until(master, buf, lambda b: b.count(b"\x1b[?1049h") > entries
+                    and b.count(b"\x1b[?2026l") >= 2, 2.0, "resume after Ctrl-Z")
+        os.write(master, b"q")
+        _read_until(master, buf, lambda b: b.count(b"\x1b[?1049l") >= 2, 2.0, "final leave")
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        for fd in (master, slave):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def test_d8_snapshot_builds_only_newest_200_event_lines(tmp_path):
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: START)
+    store.append("m", EventType.MISSION_INIT, {"objective": "many events"})
+    for index in range(1, 250):
+        store.append("m", EventType.DECISION, {"what": f"EVT-{index:03d}"})
+    events = store.events("m")
+    state = cli.mission_state(events)
+    snap = tui.build_snapshot(state, NOW, set(), spellings=[], events=events,
+                              result_path=tmp_path / "result.json",
+                              needs_collect_fn=cli._needs_collect, age_seconds_fn=cli._age_seconds)
+    assert snap.event_count == 250
+    assert len(snap.events) == 200
+    assert snap.events[0].summary == "EVT-050" and snap.events[-1].summary == "EVT-249"
+    frame = tui.render_tui_frame(snap, width=80, height=14,
+                                 options=tui.TuiOptions(color_mode="none", show_events=True))
+    shown = sum(f"EVT-{index:03d}" in frame for index in range(1, 250))
+    assert shown > 0
+    assert f"+{250 - shown} more" in frame, frame

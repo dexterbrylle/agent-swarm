@@ -335,7 +335,7 @@ def build_snapshot(
         ))
 
     ev_lines: list[EventLine] = []
-    for ev in events:
+    for ev in events[-200:]:
         ts = clean(ev.timestamp)
         ev_lines.append(EventLine(
             timestamp=ts.split("T", 1)[1][:8] if "T" in ts else ts[:8],
@@ -649,10 +649,9 @@ def _stream_encoding(out: TextIO) -> str:
 
 
 def _job_control_orphaned() -> bool:
-    """Whether this process group has no job-control parent in its session to resume it."""
+    """Whether this process group is the session leader's group, so no shell could resume it."""
     try:
-        sid, pgid, ppid = os.getsid(0), os.getpgrp(), os.getppid()
-        return os.getsid(ppid) != sid or os.getpgid(ppid) == pgid
+        return os.getpgrp() == os.getsid(0)
     except (AttributeError, OSError):
         return False
 
@@ -704,7 +703,8 @@ def run_tui(
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
-    sig_state: dict[str, Any] = {"stop": None, "resize": False, "suspend": False, "resume": False, "in_poll": False}
+    sig_state: dict[str, Any] = {"stop": None, "resize": False, "suspend": False, "resume": False,
+                                "in_poll": False, "painting": False}
     prev_handlers: dict[int, Any] = {}
     sigint = getattr(signal, "SIGINT", None)
     last_painted: dict[str, Any] = {"snap": None, "fidx": 0}
@@ -737,6 +737,8 @@ def run_tui(
     def _call_poll() -> TuiSnapshot:
         sig_state["in_poll"] = True
         try:
+            if sig_state["stop"] is not None:
+                raise _PollInterrupted
             return poll_fn(opts.pinned_mission)
         finally:
             sig_state["in_poll"] = False
@@ -777,12 +779,23 @@ def run_tui(
         sig_state["resize"] = True
         _wake()
         # While polling, the main thread is inside poll_fn, so painting the last frame here cannot collide.
-        snap = last_painted["snap"]
-        if sig_state["in_poll"] and snap is not None:
-            try:
-                _paint(snap, last_painted["fidx"])
-            except Exception:
-                pass
+        if not sig_state["in_poll"] or sig_state["painting"]:
+            return
+        sig_state["painting"] = True
+        try:
+            while sig_state["resize"] and sig_state["in_poll"]:
+                sig_state["resize"] = False
+                snap = last_painted["snap"]
+                if snap is None:
+                    break
+                try:
+                    _paint(snap, last_painted["fidx"])
+                except Exception:
+                    break
+        finally:
+            sig_state["painting"] = False
+        if sig_state["resize"] and sig_state["in_poll"]:
+            _on_sigwinch(signum, _frame)
 
     key_parser = _KeyParser()
     handlers = [("SIGINT", _on_stop), ("SIGTERM", _on_stop), ("SIGHUP", _on_stop),
@@ -812,6 +825,8 @@ def run_tui(
             if sig_state["suspend"]:
                 sig_state["suspend"] = False
                 _leave()
+                if sig_state["stop"] is not None:
+                    return _stop_code(int(sig_state["stop"]))
                 if (tstp := getattr(signal, "SIGTSTP", None)) is not None:
                     signal.signal(tstp, signal.SIG_DFL)
                     os.kill(os.getpid(), tstp)

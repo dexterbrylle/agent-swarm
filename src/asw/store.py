@@ -207,14 +207,12 @@ def _create_database(db_path: Path) -> None:
             os.close(fd)
 
 
-def _open_database(db_path: Path, mode: str) -> sqlite3.Connection:
+def _open_database(db_path: Path, mode: str, *, immutable: bool = False) -> sqlite3.Connection:
     """Open an existing database; unlike a plain path, a ``rw`` or ``ro`` URI never creates one."""
     _check_files(db_path)
     prefix = "file://" if db_path.is_absolute() else "file:"
     uri = f"{prefix}{quote(os.fsencode(db_path))}?mode={mode}"
-    # A cleanly closed WAL ledger has no sidecars; immutable avoids creating them. A live WAL
-    # ledger keeps the normal locking connection so it sees committed WAL events.
-    if mode == "ro" and not any(os.path.lexists(f"{db_path}{s}") for s in ("-wal", "-shm", "-journal")):
+    if immutable:
         uri += "&immutable=1"
     return sqlite3.connect(uri, uri=True, isolation_level=None)
 
@@ -316,7 +314,6 @@ class LedgerStore:
         self.squad_dir = Path(squad_dir)
         self.db_path = self.squad_dir / DB_NAME
         self.clock = clock or utc_now
-        self._read_identity: tuple[Any, ...] | None = None
         assert_local_filesystem(self.db_path, fs_detector)
         if not _check_files(self.db_path):
             raise FileNotFoundError(f"No ledger at {self.db_path}; run `asw start` first")
@@ -423,29 +420,8 @@ class LedgerStore:
                     parts.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
             return tuple(parts)
 
-        def changed(before: tuple[Any, ...], after: tuple[Any, ...], immutable: bool) -> bool:
-            if immutable:
-                return after != before
-            # A WAL writer may append without touching ledger.db; its sidecar presence and
-            # the database identity are what make a normal-locking read unsafe to keep.
-            return after[0] != before[0] or tuple(p is not None for p in after[1:]) != tuple(
-                p is not None for p in before[1:])
-
-        def identity(parts: tuple[Any, ...]) -> tuple[Any, ...]:
-            db = parts[0]
-            return (None if db is None else (db[0], db[1], db[4]),
-                    tuple(p is not None for p in parts[1:]))
-
-        while True:
-            immutable = not any(os.path.lexists(f"{self.db_path}{s}") for s in ("-wal", "-shm", "-journal"))
-            before = fingerprint()
-            try:
-                conn = _open_database(self.db_path, "ro")
-            except sqlite3.DatabaseError:
-                if changed(before, fingerprint(), immutable):
-                    previous = None
-                    continue
-                raise
+        def read(immutable: bool) -> list[LedgerEvent]:
+            conn = _open_database(self.db_path, "ro", immutable=immutable)
             try:
                 conn.execute("BEGIN")
                 if mission_id is None:
@@ -458,8 +434,7 @@ class LedgerStore:
                 else:
                     requested = mission_id
                 result = None
-                if (previous is not None and previous[0] == requested
-                        and self._read_identity == identity(before)):
+                if previous is not None and previous[0] == requested:
                     latest = conn.execute(
                         "SELECT MAX(seq) FROM events WHERE mission_id = ?", (requested,)
                     ).fetchone()[0]
@@ -471,19 +446,32 @@ class LedgerStore:
                         raise ValueError(f"Unknown mission: {requested}")
                     result = events
                 conn.execute("COMMIT")
-            except BaseException:
+                return result
+            finally:
                 conn.close()
-                # A read that raced a ledger change is not a valid snapshot; retry.
-                if changed(before, fingerprint(), immutable):
+
+        for attempt in range(5):
+            before = fingerprint()
+            # Choose the read mode once per attempt. A ledger with sidecars takes a normal
+            # locked read, which SQLite makes consistent inside one transaction, so never retry it.
+            if any(part is not None for part in before[1:]):
+                # Accepted limit: if the last writer closes before this normal open, SQLite may
+                # create empty sidecars for one read.
+                return read(False)
+            if attempt == 4:
+                return read(False)
+            try:
+                result = read(True)
+            except Exception:
+                if fingerprint() != before:
                     previous = None
                     continue
                 raise
-            conn.close()
-            if changed(before, fingerprint(), immutable):
+            if fingerprint() != before:
                 previous = None
                 continue
-            self._read_identity = identity(before)
             return result
+        raise AssertionError("unreachable")
 
 
 # --- deterministic fold -----------------------------------------------------
