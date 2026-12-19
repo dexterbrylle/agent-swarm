@@ -33,4 +33,4 @@ Write progress updates in plain words. Say what a checklist row asks instead of 
 
 After each mission, report what was done, whether the intent was satisfied (gate results), and a cost summary of tokens and USD per worker and total from the ledger (`asw status`), marking any cost a harness did not report as "not reported" and noting that the lead's own session cost is outside the ledger.
 
-When the last mission of the work has ended, also make a summary page by following [summary.md](summary.md), and give the user its path.
+When the last mission of the work has ended, also make a summary page by following `summary.md` in this skill directory, and give the user its path.
