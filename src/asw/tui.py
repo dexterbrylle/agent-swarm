@@ -23,6 +23,7 @@ from asw.redact import redact_output, sensitive_env_values
 from asw.schema import EventType, LedgerEvent, MissionState, WorkerRunState
 from asw.store import active_workers, one_line
 from asw.verify import evaluate_all_gates
+from asw.watch_log import preview_line
 
 _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 _STOPS: tuple[tuple[float, tuple[int, int, int], int, str], ...] = (
@@ -123,6 +124,11 @@ class TuiOptions:
     pinned_mission: str | None = None
     interval: float = 1.0
     anim_fps: float = 4.0
+    selected: int = 0
+    expanded: bool = False
+    scroll: int = 0
+    log: tuple[str, ...] = ()
+    preview: tuple[str, ...] = ()
 
 
 def detect_color_mode(env: Mapping[str, str], *, is_tty: bool) -> str:
@@ -353,14 +359,20 @@ def build_snapshot(
 
 
 def _footer(width: int, opts: TuiOptions) -> str:
-    pin, anim_l, gly_l = ("pin:on" if opts.pinned_mission else "pin:auto"), ("resume" if opts.paused else "pause"), ("unicode" if opts.ascii_only else "ascii")
-    if width >= 80:
-        txt = f"[q]uit  [Space] {anim_l}  [a] {gly_l}  [e]vents  [m] {pin}"
+    anim_l, gly_l = ("resume" if opts.paused else "pause"), ("unicode" if opts.ascii_only else "ascii")
+    if opts.expanded:
+        txt = "[Enter] back  [j/k] scroll  [g] live  [Tab] next worker  [q] quit"
+        if width < 65:
+            txt = "Enter back  j/k scroll  g live  q quit"
+    elif width >= 80:
+        txt = f"[q]uit  [j/k] worker  [Enter] logs  [Space] {anim_l}  [a] {gly_l}  [e]vents  [m] pin"
     elif width >= 60:
-        txt = f"[q]uit [Spc]{anim_l} [a]{gly_l} [e]vts [m]{pin}"
+        txt = f"[q]uit  j/k worker  Enter logs  [Spc]{anim_l}  [a] {gly_l}  [e] [m]"
     else:
-        txt = "[q] [Spc] [a] [e] [m]"
-    return _style(_watch_clip(txt, width), _MUTED, opts.color_mode)
+        txt = "q quit  j/k worker  Enter logs"
+    if not opts.ascii_only:
+        txt = txt.replace("j/k", "↑↓")
+    return _watch_clip(txt, width)
 
 
 def _render_waiting(snap: TuiSnapshot, width: int, height: int, opts: TuiOptions) -> list[str]:
@@ -396,40 +408,56 @@ def _render_workers(workers: Sequence[WorkerRow], w: int, budget: int, frame: in
         return [_style(f"+{len(workers)} more", _MUTED, m)]
     lines: list[str] = []
     if wide or med:
-        name_w = max(4, w - (58 if wide else 37))
-        hdr = f"{'':3} {'ROLE':<10} {'NAME':<{name_w}} " + (f"{'MODEL':<12} {'STATE':<13} {'ELAPSED':>7} {'TOKENS':>7}" if wide else f"{'STATE':<13} {'ELAPSED':>7}")
+        name_w = min(30, max(14, w - (63 if wide else 39)))
+        model_w = w - name_w - 47
+        hdr = f"     {'Worker':<{name_w}} {'State':<13} {'Elapsed':>7}"
+        if wide:
+            hdr += f" {'Tokens':>7}"
+        hdr += f" {'Role':<10}"
+        if wide:
+            hdr += " Model"
         lines.append(_style(_watch_clip(hdr, w), _MUTED, m, bold=True))
         rb = budget - 1
     else:
         rb, state_w = budget, min(13, max(4, w // 3))
-        name_w = max(1, w - 5 - state_w)
+        name_w = max(1, w - 6 - state_w)
     if rb <= 0:
         return lines[:budget]
     if not workers:
         lines.append(_style("(no workers yet)", _MUTED, m))
         return lines[:budget]
     over = max(0, len(workers) - rb)
-    show = workers[: rb - 1] if over and rb > 1 else (workers[:rb] if not over else ())
-    for row in show:
+    count = max(1, rb - int(bool(over)))
+    start = max(0, opts.selected - count + 1)
+    show = workers[start:start + count]
+    for index, row in enumerate(show, start):
         kind = classify_role(row.role_kind)
         rgb, c256, c16, iu, ia, fu, fa = _ROLES[kind]
         spec = (rgb, c256, c16)
         w_anim = row.animating and anim
         glyph = (fa if opts.ascii_only else fu)[frame % 4] if w_anim else (ia if opts.ascii_only else iu)
         icon = _style(glyph, spec, m, bold=w_anim)
+        selected = index == opts.selected
+        marker = _style("> " if selected else "  ", _CYAN, m, bold=True)
+        name = _pad(one_line(row.name), name_w)
+        prefix = icon + marker + (_style(name, _CYAN, m, bold=True) if selected else name)
         st = one_line(row.state)
         st_spec = _CYAN if st == "running" else (_GREEN if st == "done" else (_ROSE if st in ("failed", "needs collect") else (_AMBER if st == "spawning" else _MUTED)))
         model = _placeholder(one_line(row.model), opts.ascii_only)
         elapsed = _placeholder(one_line(row.elapsed), opts.ascii_only)
         tokens = _placeholder(one_line(row.tokens), opts.ascii_only)
-        if wide:
-            lines.append(f"{icon} {_style(_pad(kind, 10), spec, m)} {_pad(one_line(row.name), name_w)} {_pad(model, 12)} {_style(_pad(st, 13), st_spec, m, bold=st in ('running', 'failed', 'needs collect'))} {_pad(elapsed, 7, right=True)} {_pad(tokens, 7, right=True)}")
-        elif med:
-            lines.append(f"{icon} {_style(_pad(kind, 10), spec, m)} {_pad(one_line(row.name), name_w)} {_style(_pad(st, 13), st_spec, m, bold=st in ('running', 'failed', 'needs collect'))} {_pad(elapsed, 7, right=True)}")
-        else:
-            lines.append(f"{icon} {_pad(one_line(row.name), name_w)} {_style(_pad(st, state_w), st_spec, m, bold=st in ('running', 'failed', 'needs collect'))}")
+        state = _pad(st, 13 if wide or med else state_w)
+        line = f"{prefix} {_style(state, st_spec, m, bold=st in ('running', 'failed', 'needs collect'))}"
+        if wide or med:
+            line += " " + _pad(elapsed, 7, right=True)
+            if wide:
+                line += " " + _pad(tokens, 7, right=True)
+            line += " " + _style(_pad(kind, 10), spec, m)
+            if wide:
+                line += " " + _watch_clip(model, model_w)
+        lines.append(line)
     if over:
-        lines.append(_style(f"+{len(workers) - len(show)} more", _MUTED, m))
+        lines.append(_style(f"+{len(workers) - len(show)} more   selected {opts.selected + 1}/{len(workers)}", _MUTED, m))
     return lines[:budget]
 
 
@@ -449,11 +477,43 @@ def _render_events(events: Sequence[EventLine], w: int, budget: int, opts: TuiOp
     show = events[-(rb - 1):] if over and rb > 1 else (events[-rb:] if not over else ())
     if over:
         lines.append(_style(f"+{len(events) - len(show)} more", _MUTED, m))
+    role_w = min(24, max(10, w // 5))
     for ev in show:
         kind = classify_role(ev.role_kind)
         spec = _ROLES[kind][:3]
-        lines.append(f"{_style(_pad(one_line(ev.timestamp), 8), _MUTED, m)} {_style(_pad(one_line(ev.kind), 6), _AMBER, m)} {_style(_pad(one_line(ev.role_name), 10), spec, m)} {_watch_clip(one_line(ev.summary), max(0, w - 27))}")
+        lines.append(f"{_style(_pad(one_line(ev.timestamp), 8), _MUTED, m)} {_style(_pad(one_line(ev.kind), 6), _AMBER, m)} {_style(_pad(one_line(ev.role_name), role_w), spec, m)} {_watch_clip(one_line(ev.summary), max(0, w - 17 - role_w))}")
     return lines[:budget]
+
+
+def _render_log(worker: WorkerRow, width: int, height: int, opts: TuiOptions) -> list[str]:
+    mode = "Paused" if opts.paused else ("History" if opts.scroll else "Live")
+    title = f"{mode} log  /  {one_line(worker.name)}  /  {one_line(worker.state)}  /  {one_line(worker.model)}"
+    rule = "-" if opts.ascii_only else "─"
+    lines = [_style(title + " " + rule * max(0, width - len(title) - 1), _CYAN, opts.color_mode, bold=True)]
+    records = opts.log if opts.expanded else opts.preview or opts.log
+    rows = _wrapped_tail(records, width, height - 1 + opts.scroll)
+    offset = min(opts.scroll, max(0, len(rows) - height + 1))
+    lines.extend(reversed(rows[offset:offset + height - 1]))
+    return lines
+
+
+def _wrapped_tail(records: tuple[str, ...], width: int, limit: int) -> list[str]:
+    """Newest row first, wrapping by display cells and preserving indentation."""
+    rows = []
+    for line in reversed(records):
+        chunks = []
+        start = used = 0
+        for i, char in enumerate(line):
+            cells = _watch_char_width(char)
+            if used + cells > width and i > start:
+                chunks.append(line[start:i])
+                start, used = i, 0
+            used += cells
+        chunks.append(line[start:])
+        rows.extend(reversed(chunks))
+        if len(rows) >= limit:
+            break
+    return rows
 
 
 def render_tui_frame(
@@ -473,14 +533,25 @@ def render_tui_frame(
         header = [f"{_gradient(_watch_clip(r'\<>/ agent-swarm', max(1, w - len(badge) - 1)), m, bold=True)} {_style(badge, badge_spec, m, bold=True)}"]
     else:
         emb = (_EMBLEM_A if opts.ascii_only else _EMBLEM_U)[frame_idx % 4] if anim else _EMBLEM_IDLE
-        bw, fps = max(1, w - 7), (int(round(opts.anim_fps)) if anim else 0)
+        bw = max(1, w - 7)
         flags = (" [PAUSED]" if opts.paused else "") + (" [PIN]" if opts.pinned_mission else "")
-        meta = f"wave {snapshot.wave}  events={snapshot.event_count}  poll: {opts.interval:.1f}s  anim: {fps}fps{flags}"
+        running = sum(row.animating for row in snapshot.workers)
+        done = sum(row.state == "done" for row in snapshot.workers)
+        failed = sum(row.state == "failed" for row in snapshot.workers)
+        meta = f"wave {snapshot.wave}{flags}   {running} running   {done} done   {failed} failed"
         header = [
             f"{_gradient(emb[0], m, bold=True)}  {_gradient('agent-swarm', m, bold=True)}  {_watch_clip(mission, max(0, bw - 15 - len(badge)))}  {_style(badge, badge_spec, m, bold=True)}",
-            f"{_gradient(emb[1], m, bold=True)}  {_style(_watch_clip(meta, bw), _MUTED, m)}",
-            f"{_gradient(emb[2], m, bold=True)}  {_watch_clip(f'objective: {objective}', bw)}",
+            f"{_gradient(emb[1], m, bold=True)}  {_watch_clip(meta, bw)}",
+            f"{_gradient(emb[2], m, bold=True)}  {_watch_clip(f'Objective: {objective}', bw)}",
         ]
+    if w < 60 and h >= 10:
+        flags = ("[PAUSED] " if opts.paused else "") + ("[PIN] " if opts.pinned_mission else "")
+        header.extend([_watch_clip(flags + mission, w), _watch_clip(objective, w)])
+    if opts.expanded and opts.log and snapshot.workers and h >= 3:
+        lines = _render_log(snapshot.workers[opts.selected], w, h - 1, opts)
+        lines.extend([""] * (h - 1 - len(lines)))
+        lines.append(_footer(w, opts))
+        return "\n".join(_clip_ansi(line, w) for line in lines)
     if h < len(header) + 3 and len(header) > 1:
         header = header[:1]
 
@@ -499,9 +570,13 @@ def render_tui_frame(
 
     below = 3 if h >= len(header) + 3 else max(0, h - len(header))
     body = max(0, h - len(header) - below)
-    if opts.show_events and w >= 60 and body >= 4:
+    log_budget = 0
+    if opts.log and snapshot.workers and body >= 5:
+        log_budget = max(3, body // 3) + int(h >= 18)
+        body -= log_budget
+    if opts.show_events and w >= 60 and body >= 5:
         w_need, e_need = 1 + max(1, len(snapshot.workers)), 1 + max(1, len(snapshot.events))
-        w_budget = min(w_need, max(2, body - min(e_need, max(2, body // 3))))
+        w_budget = min(w_need, max(3, body - min(e_need, max(2, body // 3))))
         e_budget = body - w_budget
     else:
         w_budget, e_budget = body, 0
@@ -509,11 +584,16 @@ def render_tui_frame(
     lines = list(header)
     if below >= 1:
         lines.append(action)
-    lines.extend(_render_workers(snapshot.workers, w, w_budget, frame_idx, anim, opts))
     if below >= 2:
         lines.append(gates)
+    if log_budget and h >= 18:
+        lines.append("")
+    lines.extend(_render_workers(snapshot.workers, w, w_budget, frame_idx, anim, opts))
     if e_budget > 0:
         lines.extend(_render_events(snapshot.events, w, e_budget, opts))
+    if log_budget:
+        lines.extend(_render_log(snapshot.workers[opts.selected], w, h - len(lines) - 1, opts))
+        lines.extend([""] * (h - len(lines) - 1))
     if below >= 3:
         lines.append(_footer(w, opts))
     return "\n".join(_clip_ansi(line, w) for line in lines[:h])
@@ -549,6 +629,7 @@ class _KeyParser:
     def __init__(self) -> None:
         self._state = "normal"
         self._esc_at = 0.0
+        self._modified = False
 
     def feed(self, data: bytes, now: float) -> list[str]:
         keys: list[str] = []
@@ -570,6 +651,7 @@ class _KeyParser:
             elif self._state == "esc":
                 if byte == 0x5B:  # '[' -> CSI
                     self._state = "csi"
+                    self._modified = False
                     self._esc_at = now
                 elif byte == 0x4F:  # 'O' -> SS3
                     self._state = "ss3"
@@ -584,10 +666,15 @@ class _KeyParser:
                     self._esc_at = now
                 else:
                     self._state = "normal"
+                    if byte in (65, 66):
+                        keys.append("k" if byte == 65 else "j")
             elif self._state == "csi":
                 if 0x40 <= byte <= 0x7E:
+                    if not self._modified and byte in (65, 66):
+                        keys.append("k" if byte == 65 else "j")
                     self._state = "normal"
                 elif 0x20 <= byte <= 0x3F:
+                    self._modified = True
                     self._esc_at = now
                 elif byte == 0x1B:
                     self._state = "esc"
@@ -640,6 +727,7 @@ def _encode_safe(frame: str, encoding: str | None, width: int) -> str:
 
 def run_tui(
     *, squad_dir: str | Path, mission_id: str | None, interval: float, once: bool,
+    log_fn: Callable[[int], tuple[str, ...]] | None = None,
     poll_fn: Callable[[str | None], TuiSnapshot], env: Mapping[str, str] | None = None,
     stdout: TextIO | None = None, stdin: TextIO | None = None,
 ) -> int:
@@ -729,11 +817,21 @@ def run_tui(
 
     def _paint(snap: TuiSnapshot, fidx: int) -> None:
         cols, rows = _term_size(out)
+        if opts.scroll:
+            visible = max(1, rows - 2)
+            available = len(_wrapped_tail(opts.log, cols, visible + opts.scroll))
+            opts.scroll = min(opts.scroll, max(0, available - visible))
         frame = _encode_safe(
             render_tui_frame(snap, width=cols, height=rows, frame_idx=fidx, options=opts),
             out_encoding, cols,
         )
         _paint_tty(out, frame, rows)
+
+    def refresh_log() -> None:
+        tail = log_fn(opts.selected) if log_fn and snapshot.workers else ()
+        if tail != opts.log:
+            opts.log = tail
+            opts.preview = tuple(map(preview_line, tail))
 
     key_parser = _KeyParser()
 
@@ -754,6 +852,7 @@ def run_tui(
         anim_step = (1.0 / opts.anim_fps) if opts.anim_fps > 0 else 0.25
         animating = snapshot.has_running and not opts.paused and opts.anim_fps > 0
         next_anim: float | None = (now + anim_step) if animating else None
+        refresh_log()
         _paint(snapshot, frame_idx)
 
         while True:
@@ -804,6 +903,7 @@ def run_tui(
                 sig_state["resize"] = False
                 dirty = True
 
+            read_tail = False
             if fd in readable:
                 data = _read_nonblocking(fd, 4096)
                 if data == b"":
@@ -812,8 +912,32 @@ def run_tui(
                     for ch in key_parser.feed(data, time.monotonic()):
                         if ch in ("q", "Q", "\x03"):
                             return 0
-                        if ch == " ":
+                        if ch in ("j", "k", "\t") and snapshot.workers:
+                            if opts.expanded and ch != "\t":
+                                opts.scroll = max(0, opts.scroll + (1 if ch == "k" else -1))
+                                if not opts.scroll and not opts.paused:
+                                    read_tail = True
+                                dirty = True
+                            elif len(snapshot.workers) > 1:
+                                opts.selected = (opts.selected + (-1 if ch == "k" else 1)) % len(snapshot.workers)
+                                opts.scroll = 0
+                                read_tail = True
+                                dirty = True
+                        elif ch in ("\r", "\n") and opts.log:
+                            opts.expanded = not opts.expanded
+                            opts.scroll = 0
+                            if not opts.paused:
+                                read_tail = True
+                            dirty = True
+                        elif ch == "g" and opts.expanded:
+                            opts.scroll, opts.paused = 0, False
+                            read_tail = True
+                            dirty = True
+                        elif ch == " ":
                             opts.paused, dirty = not opts.paused, True
+                            if not opts.paused:
+                                opts.scroll = 0
+                                read_tail = True
                         elif ch in ("a", "A"):
                             opts.ascii_only, dirty = not opts.ascii_only, True
                         elif ch in ("e", "E"):
@@ -826,7 +950,17 @@ def run_tui(
 
             now = time.monotonic()
             if now >= next_poll:
+                previous = snapshot
                 snapshot = _call_poll()
+                old = previous.workers[opts.selected].name if previous.workers else None
+                names = [row.name for row in snapshot.workers]
+                if previous.mission_id != snapshot.mission_id or old not in names:
+                    opts.selected, opts.expanded, opts.scroll = 0, False, 0
+                    read_tail = True
+                else:
+                    opts.selected = names.index(old)
+                    if not opts.paused and not opts.scroll:
+                        read_tail = True
                 if sig_state["stop"] is not None:
                     return _stop_code(int(sig_state["stop"]))
                 now = time.monotonic()
@@ -843,6 +977,8 @@ def run_tui(
                 next_anim = now + anim_step
                 dirty = True
 
+            if read_tail:
+                refresh_log()
             if dirty:
                 _paint(snapshot, frame_idx)
     except KeyboardInterrupt:

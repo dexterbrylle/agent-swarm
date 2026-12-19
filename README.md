@@ -60,6 +60,24 @@ asw finish
 
 > **Safety.** Replay commands and G3 tests run on the host as you, with no sandbox. Review them first and treat worker-suggested commands as untrusted. Commands containing credentials are refused; use environment variables.
 
+## Watch a mission
+
+Run `asw watch` in a terminal. The dashboard shows the objective, next action, gates, worker states and recent events. The **>** marks the worker whose output appears below the table.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ or k / j | Select a worker. In the expanded log, scroll through recent output. |
+| Enter | Expand the selected log or return to the overview. |
+| Tab | Switch to the next worker in either view. |
+| g | Follow the latest output again in the expanded log. |
+| Space | Pause or resume log updates and animation. Mission status keeps updating. |
+| e / m / a | Toggle events, pin the mission, or switch to ASCII icons. |
+| q | Leave the dashboard. Workers keep running. |
+
+The overview extracts messages and commands from common JSON events. Expand the log to read the sanitized records. Watch reads up to 500 nonempty lines from the latest 32 KiB of the selected launch every second by default. Use `asw watch --interval 2` to refresh every two seconds. Output appears as the worker writes it.
+
+Use `NO_COLOR=1 ASW_NO_ANIM=1 asw watch` for a static, color-free layout or `asw watch --once` for a plain text snapshot.
+
 ## Commands
 
 `asw` has twelve commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `finish`, `status`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
