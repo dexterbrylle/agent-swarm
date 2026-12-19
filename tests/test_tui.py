@@ -430,9 +430,7 @@ def test_itui2_paused_has_no_animation_repaints(monkeypatch, fake_termios):
     def driver():
         try:
             _wait_until(lambda: "[PAUSED]" in out.latest_text(), 1.0, "paused repaint")
-            mid_deadline = time.monotonic() + 0.5
-            while time.monotonic() < mid_deadline and len(out.raw_frames()) == 2:
-                time.sleep(0.01)
+            _wait_until(lambda: len(polls) >= 3 and len(out.raw_frames()) >= 4, 2.5, "polls while paused")
             seen["frames"] = len(out.raw_frames())
             seen["polls"] = len(polls)
         finally:
@@ -440,7 +438,7 @@ def test_itui2_paused_has_no_animation_repaints(monkeypatch, fake_termios):
 
     thread, errors = _start_driver(driver)
     try:
-        code = tui.run_tui(squad_dir=".", mission_id=None, interval=1.5, once=False,
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=0.4, once=False,
                            poll_fn=poll, env={"TERM": "xterm-256color"}, stdout=out,
                            stdin=_FakeTTYIn(read_fd))
     finally:
@@ -448,8 +446,9 @@ def test_itui2_paused_has_no_animation_repaints(monkeypatch, fake_termios):
         os.close(write_fd)
     _join_driver(thread, errors)
     assert code == 0
-    assert seen["frames"] == 2 and seen["polls"] == 1
-    assert empty_wakeups == [], (
+    assert seen["polls"] >= 3
+    assert seen["frames"] == seen["polls"] + 1
+    assert all(ret - last_poll >= 0.4 - 0.05 for ret, last_poll in empty_wakeups), (
         f"paused loop had empty select wakeup before poll was due: {empty_wakeups}")
 
 
@@ -498,8 +497,10 @@ def test_itui2_asw_no_anim_disables_animation_repaints(monkeypatch, fake_termios
 
 def _hostile_snapshot_fixture(tmp_path, monkeypatch):
     secret = "synthetic-first-part\nsynthetic-second-part"
-    bundle = str(tmp_path / "held-out-bundle")
+    short_secret = "sec-9x8y"
+    bundle = "/ho/b"
     monkeypatch.setenv("WATCH_API_KEY", secret)
+    monkeypatch.setenv("WATCH_SHORT_TOKEN", short_secret)
     store = LedgerStore.init(tmp_path / "squad", clock=lambda: START)
     store.append("m", EventType.MISSION_INIT, {"objective": "baseline"})
     store.append("m", EventType.MISSION_PLAN, {"defaults": {
@@ -510,18 +511,19 @@ def _hostile_snapshot_fixture(tmp_path, monkeypatch):
     state = cli.mission_state(events)
     escape = "\x1b[2J\x1b]0;title\x07\r\n"
     wide = "界" * 40
-    state.mission_id = f"m-{escape}{secret}{bundle}{wide}"
-    state.objective = f"obj {escape}{secret}{bundle}{wide}"
-    hostile_role = f"coder-{escape}{secret}{bundle}{wide}"
+    state.mission_id = f"m-{bundle}-{escape}{secret}{wide}"
+    state.playbook = bundle
+    state.objective = f"obj {bundle} {escape}{secret}{wide}"
+    hostile_role = f"coder-{bundle}-{escape}{secret}{wide}"
     state.workers[hostile_role] = {
         "state": "RUNNING",
-        "details": {"model": f"model {escape}{secret}{bundle}{wide}"},
+        "details": {"model": short_secret},
         "spawned_at": START,
         "tokens_used": 12345,
     }
     hostile_event = LedgerEvent(
         seq=events[-1].seq + 1, mission_id="m", event_type=EventType.DECISION,
-        timestamp=START, payload={"what": f"event {escape}{secret}{bundle}{wide}"},
+        timestamp=START, payload={"what": f"event {bundle} {escape}{secret}{wide}"},
         role="lead",
     )
     all_events = [*events, hostile_event]
@@ -532,11 +534,18 @@ def _hostile_snapshot_fixture(tmp_path, monkeypatch):
         result_path=result_path, needs_collect_fn=cli._needs_collect,
         age_seconds_fn=cli._age_seconds,
     )
-    return secret, bundle, state, spellings, all_events, snap, escape
+    return secret, short_secret, bundle, state, spellings, all_events, snap, escape
 
 
 def test_itui3_untrusted_fields_are_redacted_and_clipped(tmp_path, monkeypatch):
-    secret, bundle, state, spellings, events, snap, _ = _hostile_snapshot_fixture(tmp_path, monkeypatch)
+    secret, short_secret, bundle, state, spellings, events, snap, _ = _hostile_snapshot_fixture(tmp_path, monkeypatch)
+    hostile_worker = next(w for w in snap.workers if w.name.startswith("coder-"))
+    for field in (snap.mission_id, snap.playbook, snap.objective, hostile_worker.name,
+                  hostile_worker.model, snap.events[-1].summary):
+        assert all(part not in field for part in secret.splitlines() if part)
+        assert short_secret not in field
+        assert bundle not in field
+        assert "\x1b" not in field and "\x07" not in field and "\r" not in field and "\n" not in field
     for width in (20, 40, 60, 79, 80, 120):
         for height in (1, 6, 12, 24):
             frame = tui.render_tui_frame(
@@ -548,6 +557,7 @@ def test_itui3_untrusted_fields_are_redacted_and_clipped(tmp_path, monkeypatch):
             assert "\x07" not in stripped and "\r" not in stripped
             assert all(c.isprintable() or c == "\n" for c in stripped)
             assert all(part not in stripped for part in secret.splitlines() if part)
+            assert short_secret not in stripped
             assert bundle not in stripped
             lines = stripped.split("\n")
             assert len(lines) <= height
@@ -598,14 +608,16 @@ def test_itui3_waiting_reason_is_sanitized(monkeypatch):
 
 def test_itui3_error_message_redacted_through_cli(tmp_path, monkeypatch, capsys):
     secret = "synthetic-first-part\nsynthetic-second-part"
-    bundle = str(tmp_path / "held-out-bundle")
+    short_secret = "sec-9x8y"
+    bundle = "/ho/b"
     monkeypatch.setenv("WATCH_API_KEY", secret)
+    monkeypatch.setenv("WATCH_SHORT_TOKEN", short_secret)
     store = LedgerStore.init(tmp_path / "squad", clock=lambda: START)
     store.append("m", EventType.MISSION_INIT, {"objective": "baseline"})
     store.append("m", EventType.MISSION_PLAN, {"defaults": {"held_out_bundle": bundle}})
 
     def exploding(*args, **kwargs):
-        raise ValueError(f"render failed \x1b[2J\x1b]0;title\x07\r\n{secret} {bundle} {'界' * 30}")
+        raise ValueError(f"fail {short_secret} {bundle} \x1b[2J\x1b]0;title\x07\r\n{secret} {'界' * 30}")
 
     monkeypatch.setattr(tui, "build_snapshot", exploding)
     monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
@@ -613,6 +625,7 @@ def test_itui3_error_message_redacted_through_cli(tmp_path, monkeypatch, capsys)
     out = capsys.readouterr().out
     assert "asw watch: waiting" in out
     assert all(part not in out for part in secret.splitlines())
+    assert short_secret not in out
     assert bundle not in out
     assert "\x1b" not in out and "\x07" not in out and "\r" not in out
     assert all(c.isprintable() or c == "\n" for c in out)
@@ -746,7 +759,7 @@ def test_itui5_interactive_entry_paint_restore_and_sigwinch(monkeypatch, fake_te
     snap = _snapshot(workers=(_worker("coder", "worker"),))
     out = _FakeTTYOut()
     read_fd, write_fd = os.pipe()
-    watched = (signal.SIGTERM, signal.SIGHUP, signal.SIGWINCH, signal.SIGTSTP, signal.SIGCONT)
+    watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGWINCH, signal.SIGTSTP, signal.SIGCONT)
     before_handlers = {sig: signal.getsignal(sig) for sig in watched}
 
     def driver():
@@ -763,6 +776,7 @@ def test_itui5_interactive_entry_paint_restore_and_sigwinch(monkeypatch, fake_te
         code = tui.run_tui(squad_dir=".", mission_id=None, interval=5.0, once=False,
                            poll_fn=lambda _: snap, env={"TERM": "dumb"}, stdout=out,
                            stdin=_FakeTTYIn(read_fd))
+        assert os.get_blocking(read_fd) is True, "stdin blocking mode not restored"
     finally:
         os.close(read_fd)
         os.close(write_fd)
@@ -924,6 +938,7 @@ def test_itui5_pty_enters_and_restores_on_exit_signals():
             assert code == expected, f"{label}: exit status {code} != {expected}"
             assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before), (
                 f"{label}: termios not restored")
+            assert os.get_blocking(slave) is True, f"{label}: blocking mode not restored"
 
 
 def test_itui5_pty_sigtstp_stops_restores_and_continues():
@@ -967,6 +982,7 @@ def test_itui5_pty_sigtstp_stops_restores_and_continues():
                     5.0, "final restore")
         assert _wait_exit(proc, 5.0) == 0
         assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+        assert os.get_blocking(slave) is True
 
 
 # --- I-TUI-6: non-TTY and --once -------------------------------------------
@@ -1613,5 +1629,209 @@ def test_fix7_incomplete_escape_in_run_tui_adds_no_wakeup_and_quits_later(monkey
     _join_driver(thread, errors)
     assert code == 0
     assert empty_wakeups == []
+
+
+# --- Regression tests: REV-1 (FIX9), REV-2 (FIX10), REV-3 (FIX11) ---------
+
+
+def _has_unread(fd: int) -> bool:
+    return bool(select.select([fd], [], [], 0.0)[0])
+
+
+def _drain_available(fd: int, buf: bytearray) -> None:
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0.0)
+        if not ready:
+            return
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            return
+        if not chunk:
+            return
+        buf.extend(chunk)
+
+
+def test_fix9_pty_sigwinch_during_drain_restores_termios():
+    with _pty_child() as (master, slave, before, proc):
+        buf = bytearray()
+        _read_until(master, buf, lambda b: b"\x1b[?1049h" in b and b"\x1b[?25l" in b
+                    and b"\x1b[?2026l" in b, 5.0, "entry")
+        _drain_available(master, buf)
+        assert termios.tcgetattr(slave) != before
+
+        # Stop reading master so tcsetattr(TCSADRAIN) blocks waiting for the leave escape to drain.
+        os.write(master, b"q")
+        _wait_until(lambda: _has_unread(master), 5.0, "leave bytes queued on pty")
+        time.sleep(0.05)
+        assert proc.poll() is None, "child exited before drain completed"
+
+        os.kill(proc.pid, signal.SIGWINCH)
+        time.sleep(0.05)
+        assert proc.poll() is None, "SIGWINCH interrupted tcsetattr(TCSADRAIN)"
+
+        _read_until(master, buf, lambda b: b"\x1b[?25h" in b and b"\x1b[?1049l" in b,
+                    5.0, "leave restore after SIGWINCH")
+        assert _wait_exit(proc, 5.0) == 0
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+        assert os.get_blocking(slave) is True
+
+
+def test_fix9_pty_second_sigint_during_exit_restores_terminal():
+    with _pty_child() as (master, slave, before, proc):
+        buf = bytearray()
+        _read_until(master, buf, lambda b: b"\x1b[?1049h" in b and b"\x1b[?25l" in b
+                    and b"\x1b[?2026l" in b, 5.0, "entry")
+        _drain_available(master, buf)
+        assert termios.tcgetattr(slave) != before
+
+        # First SIGINT starts exit; stop reading master so child holds in _leave()'s tcsetattr(TCSADRAIN).
+        os.kill(proc.pid, signal.SIGINT)
+        _wait_until(lambda: _has_unread(master), 5.0, "leave bytes queued after first SIGINT")
+        time.sleep(0.05)
+        assert proc.poll() is None, "child exited before drain completed"
+
+        # Second SIGINT during exit must not abort _leave() or raise KeyboardInterrupt out of run_tui.
+        os.kill(proc.pid, signal.SIGINT)
+        time.sleep(0.05)
+        assert proc.poll() is None, "second SIGINT aborted tcsetattr(TCSADRAIN)"
+
+        _read_until(master, buf, lambda b: b"\x1b[?25h" in b and b"\x1b[?1049l" in b,
+                    5.0, "leave restore after double SIGINT")
+        assert _wait_exit(proc, 5.0) == 0
+        assert b"KeyboardInterrupt" not in buf
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+        assert os.get_blocking(slave) is True
+
+
+_PTY_SLOW_POLL_CHILD = r"""
+import sys, time
+from asw import tui
+
+SNAP = tui.TuiSnapshot(
+    mode="active", reason="", mission_id="m1", status="ACTIVE", playbook="",
+    objective="slow poll", wave=1, next_action="Next: asw finish",
+    checks_done=0, checks_total=0, gates=(("G1", "ok"), ("G2", "ok")),
+    workers=(tui.WorkerRow("coder", "worker", "running", False, "m", "00:01", "1k"),),
+    events=(), result_path="", result_ready=False, event_count=1, has_running=False,
+)
+calls = 0
+
+
+def poll(_):
+    global calls
+    calls += 1
+    if calls == 2:
+        sys.stdout.write("IN_SLOW_POLL")
+        sys.stdout.flush()
+        time.sleep(5.0)
+    return SNAP
+
+
+sys.exit(tui.run_tui(squad_dir=".", mission_id=None, interval=0.05, once=False, poll_fn=poll))
+"""
+
+
+def test_fix9_pty_sigint_quits_promptly_during_poll():
+    with _pty_child(_PTY_SLOW_POLL_CHILD) as (master, slave, before, proc):
+        buf = bytearray()
+        _read_until(master, buf, lambda b: b"IN_SLOW_POLL" in b, 5.0, "slow poll entry")
+        started = time.monotonic()
+        os.kill(proc.pid, signal.SIGINT)
+        _read_until(master, buf, lambda b: b"\x1b[?25h" in b and b"\x1b[?1049l" in b,
+                    2.0, "prompt restore on SIGINT during poll")
+        assert _wait_exit(proc, 2.0) == 0
+        assert time.monotonic() - started < 2.0, "SIGINT did not interrupt slow poll promptly"
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+        assert os.get_blocking(slave) is True
+
+
+def test_fix9_sigint_handler_and_mask_restored_on_exit(monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    snap = _snapshot(workers=(_worker("coder", "worker", state="done"),), has_running=False)
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set()) if hasattr(signal, "pthread_sigmask") else None
+
+    def driver():
+        try:
+            _wait_until(lambda: len(out.raw_frames()) >= 1, 2.0, "initial paint")
+        finally:
+            os.write(write_fd, b"q")
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=5.0, once=False,
+                           poll_fn=lambda _: snap, env={"TERM": "dumb"},
+                           stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    assert signal.getsignal(signal.SIGINT) == prev_sigint
+    if prev_mask is not None:
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == prev_mask
+
+
+def test_fix10_read_nonblocking_restores_blocking_on_interrupt_after_set_blocking(monkeypatch):
+    read_fd, write_fd = os.pipe()
+    real_set_blocking = os.set_blocking
+
+    def interrupting_set_blocking(fd: int, blocking: bool) -> None:
+        real_set_blocking(fd, blocking)
+        if fd == read_fd and not blocking:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(tui.os, "set_blocking", interrupting_set_blocking)
+    try:
+        assert os.get_blocking(read_fd) is True
+        with pytest.raises(KeyboardInterrupt):
+            tui._read_nonblocking(read_fd, 4096)
+        assert os.get_blocking(read_fd) is True, "O_NONBLOCK was not restored after interrupt"
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_fix11_large_escape_burst_does_not_toggle_ascii(monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    snap = _snapshot(workers=(_worker("coder", "worker", state="done"),), has_running=False)
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    polls = {"count": 0}
+
+    def slow_poll(_):
+        polls["count"] += 1
+        if polls["count"] >= 2:
+            time.sleep(0.08)
+        return snap
+
+    def driver():
+        try:
+            _wait_until(lambda: len(out.raw_frames()) >= 1, 2.0, "initial paint")
+            # 22 up-arrow sequences = 66 bytes (> 64); split at 64 leaves trailing ESC before an 80ms poll.
+            os.write(write_fd, b"\x1b[A" * 22)
+            start_polls = polls["count"]
+            _wait_until(lambda: polls["count"] >= start_polls + 2, 2.0, "polls after escape burst")
+        finally:
+            os.write(write_fd, b"q")
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=0.01, once=False,
+                           poll_fn=slow_poll, env={"TERM": "xterm-256color"},
+                           stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    assert "[a] ascii" in out.latest_text()
+    assert all("[a] unicode" not in _painted_text(f) for f in out.raw_frames()), (
+        "escape burst split across reads and toggled ASCII mode")
+
 
 
