@@ -1374,7 +1374,7 @@ def test_fix3_one_row_worker_budget_shows_more_instead_of_header(width, count):
     assert len(lines) <= 7
     assert all(_display_width(line) <= width for line in lines)
     assert f"+{count} more" in frame, f"missing +{count} more in {width}x7 frame:\n{frame}"
-    assert "ROLE" not in frame, f"header shown instead of +{count} more:\n{frame}"
+    assert "Worker " not in frame, f"header shown instead of +{count} more:\n{frame}"
 
 
 def test_fix4_pty_sigstop_shell_reset_sigcont_reenters_and_quits():
@@ -2019,7 +2019,7 @@ def test_b6_mission_elapsed_in_header_and_frozen_when_finished(tmp_path):
     frame = tui.render_tui_frame(snap, width=60, height=12,
                                  options=tui.TuiOptions(color_mode="none", show_events=False))
     line = frame.split("\n")[1]
-    assert "wave 2  elapsed: 00:05  events=2" in line, line
+    assert line.rstrip().endswith("wave 2  elapsed: 00:05  0 running  0 done  0 failed"), line
 
     finished_times = iter(["2026-12-19T07:00:00Z", "2026-12-19T08:01:05Z"])
     done = LedgerStore.init(tmp_path / "done", clock=lambda: next(finished_times))
@@ -2055,30 +2055,6 @@ def test_b7_events_fill_pane_and_more_counts_every_ledger_event(tmp_path):
     shown = [index for index in range(1, 13) if f"EVT-{index:02d}" in short]
     assert shown and max(shown) == 12
     assert f"+{len(events) - len(shown)} more" in short, short
-
-
-def test_b8_model_column_grows_with_spare_width():
-    long_model = "m" * 30
-    snap = _snapshot(workers=(_worker("coder", "worker", model=long_model),))
-    wide = tui.render_tui_frame(snap, width=160, height=12,
-                                options=tui.TuiOptions(color_mode="none", show_events=False))
-    wide_lines = wide.split("\n")
-    assert long_model in wide and all(_display_width(line) <= 160 for line in wide_lines)
-    wide_hdr = next(line for line in wide_lines if "MODEL" in line)
-    wide_row = next(line for line in wide_lines if long_model in line)
-    assert wide_hdr.index("MODEL") == wide_row.index(long_model)
-
-    narrow = tui.render_tui_frame(snap, width=80, height=12,
-                                  options=tui.TuiOptions(color_mode="none", show_events=False))
-    narrow_lines = narrow.split("\n")
-    assert long_model not in narrow and all(_display_width(line) <= 80 for line in narrow_lines)
-    narrow_hdr = next(line for line in narrow_lines if "MODEL" in line)
-    narrow_row = next(line for line in narrow_lines if "coder" in line)
-    assert "m" * 12 in narrow_row
-    assert narrow_hdr.index("MODEL") == narrow_row.index("m" * 12)
-
-
-
 
 
 # --- Review fix defects D3-D6 and D8 ----------------------------------------
@@ -2500,3 +2476,281 @@ def test_g1_sigcont_before_ctrl_z_during_slow_poll_still_stops():
         _read_until(master, buf, lambda b: b.count(b"\x1b[?1049l") > stop_leaves, 5.0,
                     "final leave")
         assert _wait_exit(proc, 5.0) == 0
+
+
+# --- Worker log viewer (redesign, PR 20) ---
+
+
+def test_worker_log_follow_navigation_and_history(tmp_path, monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((90, 18)))
+    root = tmp_path / "squad"
+    store = LedgerStore.init(root, clock=lambda: START)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "Follow workers"})
+    (root / "current").write_text("m1")
+    logs = root / "m1" / "logs"
+    logs.mkdir(parents=True)
+    for name in ("alpha", "beta"):
+        token = name[0] * 32
+        path = logs / f"{name}-{token}.log"
+        path.write_text(f"{name} output\n")
+        store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": token}, name)
+        store.append("m1", EventType.WORKER_RUNNING,
+                     {"pid": os.getpid(), "spawn_token": token, "log_path": str(path)}, name)
+
+    read_fd, write_fd = os.pipe()
+    out = _FakeTTYOut()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stdin", _FakeTTYIn(read_fd))
+    monkeypatch.setenv("ASW_NO_ANIM", "1")
+
+    def wait_for(marker):
+        _wait_until(lambda: marker in out.latest_text(), 2, marker)
+
+    def driver():
+        try:
+            wait_for("alpha output")
+            os.write(write_fd, b"\x1b[B")
+            wait_for("beta output")
+            assert "alpha output" not in out.latest_text()
+            path.write_text("".join(f"record {n:02d}\n" for n in range(30)))
+            wait_for("record 29")
+            os.write(write_fd, b"\r")
+            wait_for("[Enter] back")
+            os.write(write_fd, b"k")
+            wait_for("History log")
+            assert "record 29" not in out.latest_text()
+            path.write_text("replacement output")
+            os.write(write_fd, b"g")
+            wait_for("replacement output")
+            os.write(write_fd, b"\t")
+            wait_for("alpha output")
+            os.write(write_fd, b"\r")
+            wait_for("Follow workers")
+        finally:
+            os.write(write_fd, b"q")
+
+    thread, errors = _start_driver(driver)
+    try:
+        assert cli.main(["watch", "--squad-dir", str(root), "--interval", "0.05"]) == 0
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+
+
+def test_worker_tail_is_confined_bounded_and_redacted(tmp_path, monkeypatch):
+    from asw.watch_log import TAIL_BYTES, worker_tail
+
+    token = "a" * 32
+    logs = tmp_path / "mission" / "logs"
+    logs.mkdir(parents=True)
+    path = logs / f"coder-{token}.log"
+    outside = tmp_path / "outside"
+    outside.write_text("private")
+    monkeypatch.setenv("ASW_TEST_SECRET_TOKEN", "never-display-this-secret")
+
+    def read():
+        return worker_tail(tmp_path, "mission", "coder",
+                           {"spawn_token": token, "log_path": str(outside)}, ["hidden/path"])
+
+    path.symlink_to(outside)
+    assert read() == ("Log unavailable.",)
+    path.unlink()
+    path.write_text("x" * TAIL_BYTES + "\n\x1b[31mvisible\x1b[0m\x07\nnever-display-this-secret hidden/path")
+    text = "\n".join(read())
+    assert "visible" in text and len(text) < 100
+    for value in ("private", "never-display-this-secret", "hidden/path", "\x1b", "\x07"):
+        assert value not in text
+
+
+def test_selected_worker_stays_visible_in_compact_table():
+    workers = tuple(_worker(f"agent-{n}", "worker") for n in range(25))
+    for width in (40, 60, 80, 144):
+        opts = tui.TuiOptions(color_mode="none", selected=24, log=("界" * 100 + " last",))
+        frame = tui.render_tui_frame(_snapshot(workers=workers), width=width, height=20, options=opts)
+        assert "> agent-24" in frame and "last" in frame
+        assert all(_display_width(line) <= width for line in frame.splitlines())
+        assert len(frame.splitlines()) <= 20
+
+
+@pytest.mark.parametrize(("line", "expected"), [
+    ('{"item":{"type":"command_execution","command":"pytest -q"}}', "command_execution  pytest -q"),
+    ('{"message":{"role":"assistant","content":[{"text":"Checking tests"}]}}', "assistant  Checking tests"),
+    ('{"type":"result","result":"ok\\u001b[2J"}', "result  ok [2J"),
+    ('{"type":"partial"', '{"type":"partial"'),
+    ("  indented text", "  indented text"),
+])
+def test_worker_preview_preserves_unknown_records_and_strips_controls(line, expected):
+    from asw.watch_log import preview_line
+
+    assert preview_line(line) == expected
+
+
+# --- Merge: worker-log viewer with the signal and mission-following fixes ---
+
+
+def _slow_log_run(monkeypatch, driver_body, *, slow_seconds=3.0):
+    """Run run_tui with a log_fn whose second call (Enter opens the viewer) is slow."""
+    size = {"dims": (80, 24)}
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size(size["dims"]))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    snap = _snapshot(objective="LOG_SIGNAL",
+                     workers=(_worker("alpha", "worker"), _worker("beta", "worker")))
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    state = {"log_calls": 0, "result": {}}
+
+    def log_fn(index):
+        state["log_calls"] += 1
+        if state["log_calls"] == 2:
+            time.sleep(slow_seconds)
+        return (f"LOG_LINE for worker {index}",)
+
+    def driver():
+        try:
+            _wait_until(lambda: "LOG_LINE" in out.latest_text(), 3.0, "first log paint")
+            os.write(write_fd, b"\r")
+            _wait_until(lambda: state["log_calls"] == 2, 3.0, "slow log read start")
+            time.sleep(0.05)
+            driver_body(out, size, state, write_fd)
+        finally:
+            if not state.get("done"):
+                os.kill(os.getpid(), signal.SIGINT)
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=30.0, once=False,
+                           log_fn=log_fn, poll_fn=lambda _: snap,
+                           env={"TERM": "xterm-256color", "ASW_NO_ANIM": "1"},
+                           stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    state["done"], state["ended"] = True, time.monotonic()
+    _join_driver(thread, errors)
+    return code, out, state
+
+
+def test_log_viewer_sigwinch_during_slow_log_repaints_without_nesting_or_reading(monkeypatch, fake_termios):
+    depth = {"now": 0, "max": 0}
+    real_paint_tty = tui._paint_tty
+
+    def paint_tty(out_stream, frame, rows):
+        depth["now"] += 1
+        depth["max"] = max(depth["max"], depth["now"])
+        try:
+            time.sleep(0.02)
+            real_paint_tty(out_stream, frame, rows)
+        finally:
+            depth["now"] -= 1
+
+    monkeypatch.setattr(tui, "_paint_tty", paint_tty)
+
+    def body(out, size, state, _write_fd):
+        before = len(out.raw_frames())
+        size["dims"] = (60, 20)
+        os.kill(os.getpid(), signal.SIGWINCH)
+        size["dims"] = (50, 16)
+        started = time.monotonic()
+        os.kill(os.getpid(), signal.SIGWINCH)
+        _wait_until(lambda: len(out.raw_frames()) > before
+                    and all(_display_width(r) <= 50 for r in _painted_rows(out.raw_frames()[-1])),
+                    0.3, "repaint at the newest size")
+        state["result"] = {
+            "delay": time.monotonic() - started,
+            "rows": _painted_rows(out.raw_frames()[-1]),
+            "log_calls": state["log_calls"],
+        }
+
+    code, _out, state = _slow_log_run(monkeypatch, body)
+    result = state["result"]
+    assert code == 0
+    assert result["delay"] < 0.3 and len(result["rows"]) <= 16
+    assert any("LOG_LINE" in row for row in result["rows"]), result["rows"]
+    assert result["log_calls"] == 2, "the SIGWINCH repaint read a log"
+    assert depth["max"] == 1, "paints nested"
+
+
+@pytest.mark.parametrize(("sig", "expected"), [
+    (signal.SIGINT, 0), (signal.SIGTERM, 128 + signal.SIGTERM), (signal.SIGHUP, 128 + signal.SIGHUP),
+])
+def test_log_viewer_stop_signals_quit_promptly_during_slow_log(monkeypatch, fake_termios, sig, expected):
+    marks = {}
+
+    def body(_out, _size, state, _write_fd):
+        marks["sent"] = time.monotonic()
+        os.kill(os.getpid(), sig)
+        _wait_until(lambda: state.get("done"), 3.0, "run_tui to return")
+
+    code, _out, state = _slow_log_run(monkeypatch, body)
+    assert code == expected
+    assert state["ended"] - marks["sent"] < 1.0, "run_tui waited for the slow log read"
+
+
+def test_log_viewer_follows_mission_switch_with_worker_selected(tmp_path, monkeypatch, fake_termios):
+    import asw.watch_log as watch_log
+
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((90, 18)))
+    root = tmp_path / "squad"
+    store = LedgerStore.init(root, clock=lambda: START)
+    for mission, names in (("a", ("alpha", "beta", "cedar")), ("b", ("delta",))):
+        store.append(mission, EventType.MISSION_INIT, {"objective": f"Mission {mission.upper()}"})
+        logs = root / mission / "logs"
+        logs.mkdir(parents=True)
+        for name in names:
+            token = name[0] * 32
+            (logs / f"{name}-{token}.log").write_text(f"{name} output\n")
+            store.append(mission, EventType.WORKER_SPAWNING, {"spawn_token": token}, name)
+            store.append(mission, EventType.WORKER_RUNNING,
+                         {"pid": os.getpid(), "spawn_token": token}, name)
+    current = root / "current"
+    current.write_text("a")
+
+    calls: list[tuple[str, str]] = []
+    real_tail = watch_log.worker_tail
+
+    def recording_tail(squad, mission, role, details, spellings):
+        calls.append((mission, role))
+        return real_tail(squad, mission, role, details, spellings)
+
+    monkeypatch.setattr(watch_log, "worker_tail", recording_tail)
+    read_fd, write_fd = os.pipe()
+    out = _FakeTTYOut()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stdin", _FakeTTYIn(read_fd))
+    monkeypatch.setenv("ASW_NO_ANIM", "1")
+    marks: dict = {}
+
+    def wait_for(marker):
+        _wait_until(lambda: marker in out.latest_text(), 3, marker)
+
+    def driver():
+        try:
+            wait_for("alpha output")
+            os.write(write_fd, b"\x1b[B")
+            wait_for("beta output")
+            os.write(write_fd, b"\x1b[B")
+            wait_for("cedar output")
+            os.write(write_fd, b"\r")
+            wait_for("[Enter] back")
+            marks["switch_at"] = len(calls)
+            current.write_text("b")
+            wait_for("delta output")
+            wait_for("Mission B")
+            time.sleep(0.3)
+            marks["final"] = out.latest_text()
+        finally:
+            os.write(write_fd, b"q")
+
+    thread, errors = _start_driver(driver)
+    try:
+        assert cli.main(["watch", "--squad-dir", str(root), "--interval", "0.05"]) == 0
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    after = calls[marks["switch_at"]:]
+    assert after and ("b", "delta") in after
+    assert all(call in {("a", "cedar"), ("b", "delta")} for call in after), after
+    assert calls[calls.index(("b", "delta")):] == [("b", "delta")] * len(calls[calls.index(("b", "delta")):])
+    assert "> delta" in marks["final"] and "Traceback" not in marks["final"]

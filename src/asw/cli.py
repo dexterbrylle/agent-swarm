@@ -1866,7 +1866,20 @@ def _watch_tui(args: argparse.Namespace) -> int:
             reset()
             return tui.waiting_snapshot(reason)
 
+    def read_log(index: int) -> tuple[str, ...]:
+        from asw.watch_log import worker_tail
+
+        state = cached_state
+        roles = sorted(state.workers) if state is not None else []
+        if not 0 <= index < len(roles):
+            return ()
+        # build_snapshot uses this same role order, before display redaction.
+        role = roles[index]
+        details = state.workers[role].get("details") or {}
+        return worker_tail(Path(args.squad_dir), state.mission_id, role, details, spellings)
+
     return tui.run_tui(
+        log_fn=read_log,
         squad_dir=args.squad_dir,
         mission_id=args.mission_id,
         interval=args.interval,
@@ -3256,7 +3269,7 @@ def _build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--interval", type=float, default=1.0)
     watch.add_argument("--once", action="store_true")
     watch.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
-                       help="use the animated TUI (default in a terminal)")
+                       help="interactive dashboard (default in a terminal). Use Up/Down to select a worker and Enter for logs")
 
     scrub = add("scrub", cmd_scrub, None, mission="none", squad="lenient")
     scrub.add_argument("--file")
