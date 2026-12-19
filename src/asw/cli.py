@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, ContextManager, Iterable, Mapping
 
 from asw import herdr, resources, schema
-from asw.evidence import ClaimLedger, claim_coverage, claim_generations, replayed_claims
+from asw.evidence import ClaimLedger, claim_coverage, claim_generations, event_time, replayed_claims
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.audit import DEFAULT_ABANDONED_HOURS, DEFAULT_STALE_HOURS, audit_ledger
 from asw.fsutil import fix_permissions, ledger_path, private_mkdir, scan_permissions, write_private_text
@@ -1279,7 +1279,7 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
     payload = {"status": "FINISHED", "gate_results": gates, "evidence_coverage": claim_coverage(events)}
     with store.transaction() as tx:
         current = tx.events(args.mission_id)
-        if any(e.event_type is EventType.MISSION_FINISH for e in current):
+        if any(e.event_type is EventType.MISSION_FINISH and event_time(e) is not None for e in current):
             return None, None
         changed = current[-1].seq != snapshot
         if passed and not changed:
@@ -2361,7 +2361,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             events = tx.events(args.mission_id)
             # The ledger is append-only, so this suffix covers all changes during file and log reads.
             added = events[state.event_count:]
-            if any(e.event_type is EventType.MISSION_FINISH for e in added):
+            if any(e.event_type is EventType.MISSION_FINISH and event_time(e) is not None for e in added):
                 raise ValueError(f"Mission already finished: {args.mission_id}")
 
             # An intervening verification makes even an identical re-completion reset G4 evidence.

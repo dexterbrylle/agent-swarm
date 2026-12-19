@@ -273,7 +273,7 @@ def test_i11_in_memory_payload_key_order_is_irrelevant():
 
 def test_i11_fold_is_pure_and_tracks_retries():
     events = [
-        LedgerEvent(seq=i, mission_id="m1", event_type=kind, timestamp=f"t{i}", payload=payload, role=role)
+        LedgerEvent(seq=i, mission_id="m1", event_type=kind, timestamp="2026-01-01T00:00:00Z", payload=payload, role=role)
         for i, (kind, role, payload) in enumerate(mission_script(), 1)
     ]
     before = to_canonical_json(events)
@@ -311,7 +311,7 @@ def checklist_events(*extra, plan=None):
         *extra,
     ]
     return [
-        LedgerEvent(seq=index, mission_id="m1", event_type=kind, timestamp="t", payload=payload, role=role)
+        LedgerEvent(seq=index, mission_id="m1", event_type=kind, timestamp="2026-01-01T00:00:00Z", payload=payload, role=role)
         for index, (kind, role, payload) in enumerate(script, 1)
     ]
 
@@ -672,7 +672,7 @@ def test_agent_swarm_dry_run(monkeypatch, tmp_path, capsys, env, mode, first):
 
 
 def test_fold_sums_spend_across_a_failed_attempt_and_its_retry(tmp_path):
-    store = LedgerStore.init(tmp_path / "squad", clock=counter_clock())
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: "2026-01-01T00:00:00Z")
     events = [
         (EventType.WORKER_SPAWNING, {"harness": "pi"}),
         (EventType.WORKER_FAIL, {"reason": "stalled", "tokens_used": 1000, "cost_usd": 0.4}),
@@ -695,7 +695,7 @@ def test_failure_and_completion_of_one_launch_count_once_in_fold_and_budget(tmp_
     from asw.spawn import _spend
     from asw.store import effective_spend, raw_spend
 
-    store = LedgerStore.init(tmp_path / "squad", clock=counter_clock())
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: "2026-01-01T00:00:00Z")
     done = {"role": "scout", "status": "PASS", "summary": "ok", "tokens_used": 1000, "cost_usd": 0.4}
     store.append("m1", EventType.WORKER_SPAWNING, {"harness": "pi"}, "scout")
     store.append("m1", EventType.WORKER_FAIL, {"reason": "x", "tokens_used": 1000, "cost_usd": 0.4}, "scout")
