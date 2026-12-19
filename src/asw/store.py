@@ -207,11 +207,14 @@ def _create_database(db_path: Path) -> None:
             os.close(fd)
 
 
-def _open_database(db_path: Path, mode: str) -> sqlite3.Connection:
+def _open_database(db_path: Path, mode: str, *, immutable: bool = False) -> sqlite3.Connection:
     """Open an existing database; unlike a plain path, a ``rw`` or ``ro`` URI never creates one."""
     _check_files(db_path)
     prefix = "file://" if db_path.is_absolute() else "file:"
-    return sqlite3.connect(f"{prefix}{quote(os.fsencode(db_path))}?mode={mode}", uri=True, isolation_level=None)
+    uri = f"{prefix}{quote(os.fsencode(db_path))}?mode={mode}"
+    if immutable:
+        uri += "&immutable=1"
+    return sqlite3.connect(uri, uri=True, isolation_level=None)
 
 
 def _check_schema(conn: sqlite3.Connection, db_path: Path) -> bool:
@@ -406,27 +409,69 @@ class LedgerStore:
     ) -> list[LedgerEvent]:
         """Read one initialized mission, or return [] if its append-only tail is unchanged."""
         # A disappearing ledger must never be recreated by a dashboard refresh.
-        conn = _open_database(self.db_path, "ro")
-        try:
-            if mission_id is None:
-                row = conn.execute(
-                    "SELECT mission_id FROM events WHERE event_type = 'mission_init' ORDER BY seq DESC LIMIT 1"
-                ).fetchone()
-                if row is None:
-                    raise ValueError("No mission in this ledger")
-                mission_id = row[0]
-            if previous is not None and previous[0] == mission_id:
-                latest = conn.execute(
-                    "SELECT MAX(seq) FROM events WHERE mission_id = ?", (mission_id,)
-                ).fetchone()[0]
-                if latest == previous[1]:
-                    return []
-            events = _select_events(conn, mission_id)
-            if not any(e.event_type is EventType.MISSION_INIT for e in events):
-                raise ValueError(f"Unknown mission: {mission_id}")
-            return events
-        finally:
-            conn.close()
+        def fingerprint() -> tuple[Any, ...]:
+            parts: list[Any] = []
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                try:
+                    info = os.lstat(f"{self.db_path}{suffix}")
+                except FileNotFoundError:
+                    parts.append(None)
+                else:
+                    parts.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+            return tuple(parts)
+
+        def read(immutable: bool) -> list[LedgerEvent]:
+            conn = _open_database(self.db_path, "ro", immutable=immutable)
+            try:
+                conn.execute("BEGIN")
+                if mission_id is None:
+                    row = conn.execute(
+                        "SELECT mission_id FROM events WHERE event_type = 'mission_init' ORDER BY seq DESC LIMIT 1"
+                    ).fetchone()
+                    if row is None:
+                        raise ValueError("No mission in this ledger")
+                    requested = row[0]
+                else:
+                    requested = mission_id
+                result = None
+                if previous is not None and previous[0] == requested:
+                    latest = conn.execute(
+                        "SELECT MAX(seq) FROM events WHERE mission_id = ?", (requested,)
+                    ).fetchone()[0]
+                    if latest == previous[1]:
+                        result = []
+                if result is None:
+                    events = _select_events(conn, requested)
+                    if not any(e.event_type is EventType.MISSION_INIT for e in events):
+                        raise ValueError(f"Unknown mission: {requested}")
+                    result = events
+                conn.execute("COMMIT")
+                return result
+            finally:
+                conn.close()
+
+        for attempt in range(5):
+            before = fingerprint()
+            # Choose the read mode once per attempt. A ledger with sidecars takes a normal
+            # locked read, which SQLite makes consistent inside one transaction, so never retry it.
+            if any(part is not None for part in before[1:]):
+                # Accepted limit: if the last writer closes before this normal open, SQLite may
+                # create empty sidecars for one read.
+                return read(False)
+            if attempt == 4:
+                return read(False)
+            try:
+                result = read(True)
+            except Exception:
+                if fingerprint() != before:
+                    previous = None
+                    continue
+                raise
+            if fingerprint() != before:
+                previous = None
+                continue
+            return result
+        raise AssertionError("unreachable")
 
 
 # --- deterministic fold -----------------------------------------------------

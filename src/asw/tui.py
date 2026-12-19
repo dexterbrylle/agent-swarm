@@ -14,7 +14,7 @@ import sys
 import termios
 import time
 import tty
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
@@ -83,6 +83,7 @@ class WorkerRow:
     model: str
     elapsed: str
     tokens: str
+    key: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,7 @@ class TuiSnapshot:
     result_ready: bool
     event_count: int
     has_running: bool
+    elapsed: str = "—"
 
 
 @dataclass
@@ -336,11 +338,11 @@ def build_snapshot(
         worker_rows.append(WorkerRow(
             name=clean(role), role_kind=classify_role(role, det), state=st_lbl, animating=anim,
             model=clean(det.get("model") or "—") or "—", elapsed=_fmt_elapsed(age),
-            tokens=_fmt_tokens(w.get("tokens_used"), clean),
+            tokens=_fmt_tokens(w.get("tokens_used"), clean), key=role,
         ))
 
     ev_lines: list[EventLine] = []
-    for ev in events[-8:]:
+    for ev in events[-200:]:
         ts = clean(ev.timestamp)
         ev_lines.append(EventLine(
             timestamp=ts.split("T", 1)[1][:8] if "T" in ts else ts[:8],
@@ -349,12 +351,21 @@ def build_snapshot(
             summary=_event_summary(ev, clean),
         ))
 
+    if events:
+        finish_ts = next(
+            (ev.timestamp for ev in reversed(events) if ev.event_type is EventType.MISSION_FINISH), now
+        ) if finished else now
+        elapsed = _fmt_elapsed(age_seconds_fn(events[0].timestamp, finish_ts))
+    else:
+        elapsed = "—"
+
     return TuiSnapshot(
         mode="finished" if finished else "active", reason="", mission_id=clean(state.mission_id),
         status=status_c, playbook=clean(state.playbook), objective=clean(state.objective),
         wave=int(state.wave), next_action=next_action, checks_done=checks_done, checks_total=checks_total,
         gates=gates, workers=tuple(worker_rows), events=tuple(ev_lines), result_path=result_c,
         result_ready=result_ready, event_count=int(state.event_count), has_running=any(w.animating for w in worker_rows),
+        elapsed=elapsed,
     )
 
 
@@ -461,7 +472,8 @@ def _render_workers(workers: Sequence[WorkerRow], w: int, budget: int, frame: in
     return lines[:budget]
 
 
-def _render_events(events: Sequence[EventLine], w: int, budget: int, opts: TuiOptions) -> list[str]:
+def _render_events(events: Sequence[EventLine], w: int, budget: int, opts: TuiOptions,
+                   total: int | None = None) -> list[str]:
     if budget <= 0:
         return []
     m, rule = opts.color_mode, "-" if opts.ascii_only else "─"
@@ -470,13 +482,17 @@ def _render_events(events: Sequence[EventLine], w: int, budget: int, opts: TuiOp
     rb = budget - 1
     if rb <= 0:
         return lines[:budget]
-    if not events:
+    total = max(len(events), len(events) if total is None else total)
+    if not events and not total:
         lines.append(_style("(no events)", _MUTED, m))
         return lines[:budget]
-    over = max(0, len(events) - rb)
-    show = events[-(rb - 1):] if over and rb > 1 else (events[-rb:] if not over else ())
-    if over:
-        lines.append(_style(f"+{len(events) - len(show)} more", _MUTED, m))
+    if total > rb:
+        show = events[-(rb - 1):] if rb > 1 else ()
+    else:
+        show = events[-rb:]
+    not_shown = total - len(show)
+    if not_shown > 0:
+        lines.append(_style(f"+{not_shown} more", _MUTED, m))
     role_w = min(24, max(10, w // 5))
     for ev in show:
         kind = classify_role(ev.role_kind)
@@ -535,10 +551,13 @@ def render_tui_frame(
         emb = (_EMBLEM_A if opts.ascii_only else _EMBLEM_U)[frame_idx % 4] if anim else _EMBLEM_IDLE
         bw = max(1, w - 7)
         flags = (" [PAUSED]" if opts.paused else "") + (" [PIN]" if opts.pinned_mission else "")
+        elapsed = _placeholder(snapshot.elapsed or "—", opts.ascii_only)
         running = sum(row.animating for row in snapshot.workers)
         done = sum(row.state == "done" for row in snapshot.workers)
         failed = sum(row.state == "failed" for row in snapshot.workers)
-        meta = f"wave {snapshot.wave}{flags}   {running} running   {done} done   {failed} failed"
+        meta = f"wave {snapshot.wave} elapsed: {elapsed}{flags}  {running} running  {done} done  {failed} failed"
+        if len(meta) > bw:
+            meta = meta.replace("  ", " ")
         header = [
             f"{_gradient(emb[0], m, bold=True)}  {_gradient('agent-swarm', m, bold=True)}  {_watch_clip(mission, max(0, bw - 15 - len(badge)))}  {_style(badge, badge_spec, m, bold=True)}",
             f"{_gradient(emb[1], m, bold=True)}  {_watch_clip(meta, bw)}",
@@ -575,7 +594,7 @@ def render_tui_frame(
         log_budget = max(3, body // 3) + int(h >= 18)
         body -= log_budget
     if opts.show_events and w >= 60 and body >= 5:
-        w_need, e_need = 1 + max(1, len(snapshot.workers)), 1 + max(1, len(snapshot.events))
+        w_need, e_need = 1 + max(1, len(snapshot.workers)), 1 + min(8, max(1, len(snapshot.events)))
         w_budget = min(w_need, max(3, body - min(e_need, max(2, body // 3))))
         e_budget = body - w_budget
     else:
@@ -590,7 +609,7 @@ def render_tui_frame(
         lines.append("")
     lines.extend(_render_workers(snapshot.workers, w, w_budget, frame_idx, anim, opts))
     if e_budget > 0:
-        lines.extend(_render_events(snapshot.events, w, e_budget, opts))
+        lines.extend(_render_events(snapshot.events, w, e_budget, opts, snapshot.event_count))
     if log_budget:
         lines.extend(_render_log(snapshot.workers[opts.selected], w, h - len(lines) - 1, opts))
         lines.extend([""] * (h - len(lines) - 1))
@@ -712,6 +731,14 @@ def _stream_encoding(out: TextIO) -> str:
     return locale.getpreferredencoding(False) or ""
 
 
+def _job_control_orphaned() -> bool:
+    """Whether this process group is the session leader's group, so no shell could resume it."""
+    try:
+        return os.getpgrp() == os.getsid(0)
+    except (AttributeError, OSError):
+        return False
+
+
 def _encode_safe(frame: str, encoding: str | None, width: int) -> str:
     if not encoding:
         return frame
@@ -740,7 +767,7 @@ def run_tui(
     no_anim = environ.get("ASW_NO_ANIM") == "1"
     out_encoding = _stream_encoding(out)
     opts = TuiOptions(
-        color_mode=detect_color_mode(environ, is_tty=out_tty),
+        color_mode=detect_color_mode(environ, is_tty=out_tty and in_tty),
         ascii_only=(environ.get("ASW_ASCII") == "1") or ("utf" not in out_encoding.lower()),
         pinned_mission=mission_id, interval=float(interval), anim_fps=0.0 if no_anim else 4.0,
     )
@@ -760,9 +787,14 @@ def run_tui(
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
-    sig_state: dict[str, Any] = {"stop": None, "resize": False, "suspend": False, "resume": False, "in_poll": False}
+    sig_state: dict[str, Any] = {"stop": None, "resize": False, "suspend": False, "resume": False,
+                                "in_poll": False, "painting": False}
     prev_handlers: dict[int, Any] = {}
     sigint = getattr(signal, "SIGINT", None)
+    last_painted: dict[str, Any] = {"snap": None, "fidx": 0, "owner": None}
+
+    class _PollInterrupted(BaseException):
+        pass
 
     def _wake() -> None:
         try:
@@ -779,21 +811,32 @@ def run_tui(
             _wake()
         return _handler
 
-    def _on_sigint(signum: int, _frame: Any) -> None:
+    def _on_stop(signum: int, _frame: Any) -> None:
         sig_state["stop"] = signum
         _wake()
         if sig_state["in_poll"]:
             sig_state["in_poll"] = False
-            raise KeyboardInterrupt
+            raise _PollInterrupted
 
-    def _call_poll() -> TuiSnapshot:
+    def _call_slow(fn: Callable[[], Any]) -> Any:
+        """Run slow work (poll or log read) so stop signals interrupt it and SIGWINCH repaints during it."""
         sig_state["in_poll"] = True
         try:
-            return poll_fn(opts.pinned_mission)
+            if sig_state["stop"] is not None:
+                raise _PollInterrupted
+            return fn()
         finally:
             sig_state["in_poll"] = False
 
-    on_tstp = _set_flag("suspend", True)
+    def _call_poll() -> TuiSnapshot:
+        return _call_slow(lambda: poll_fn(opts.pinned_mission))
+
+    def _on_tstp(signum: int, _frame: Any) -> None:
+        sig_state["resume"] = False
+        _set_flag("suspend", True)(signum, _frame)
+
+    orphaned = _job_control_orphaned()
+    on_tstp: Any = signal.SIG_IGN if orphaned else _on_tstp
 
     def _enter() -> None:
         tty.setcbreak(fd)
@@ -815,9 +858,23 @@ def run_tui(
             if old_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
+    def _owner(snap: TuiSnapshot) -> tuple[str, str] | None:
+        if not snap.workers:
+            return None
+        index = min(max(0, opts.selected), len(snap.workers) - 1)
+        row = snap.workers[index]
+        return (snap.mission_id, row.key or row.name)
+
+    def _sync_log_owner(snap: TuiSnapshot) -> None:
+        owner = _owner(snap)
+        if owner != last_painted["owner"]:
+            last_painted["owner"], opts.log, opts.preview = owner, (), ()
+
     def _paint(snap: TuiSnapshot, fidx: int) -> None:
+        _sync_log_owner(snap)
+        last_painted["snap"], last_painted["fidx"] = snap, fidx
         cols, rows = _term_size(out)
-        if opts.scroll:
+        if opts.scroll and opts.log:
             visible = max(1, rows - 2)
             available = len(_wrapped_tail(opts.log, cols, visible + opts.scroll))
             opts.scroll = min(opts.scroll, max(0, available - visible))
@@ -827,19 +884,52 @@ def run_tui(
         )
         _paint_tty(out, frame, rows)
 
+    def _on_sigwinch(signum: int, _frame: Any) -> None:
+        sig_state["resize"] = True
+        _wake()
+        # While polling, the main thread is inside poll_fn, so painting the last frame here cannot collide.
+        if not sig_state["in_poll"] or sig_state["painting"]:
+            return
+        sig_state["painting"] = True
+        try:
+            while sig_state["resize"] and sig_state["in_poll"]:
+                sig_state["resize"] = False
+                snap = last_painted["snap"]
+                if snap is None:
+                    break
+                try:
+                    _paint(snap, last_painted["fidx"])
+                except Exception:
+                    break
+        finally:
+            sig_state["painting"] = False
+        if sig_state["resize"] and sig_state["in_poll"]:
+            _on_sigwinch(signum, _frame)
+
     def refresh_log() -> None:
-        tail = log_fn(opts.selected) if log_fn and snapshot.workers else ()
+        if snapshot.workers:
+            opts.selected = min(max(0, opts.selected), len(snapshot.workers) - 1)
+        _sync_log_owner(snapshot)
+        if not log_fn or not snapshot.workers:
+            tail: tuple[str, ...] = ()
+        else:
+            # A signal while the log is read must repaint this snapshot, never one from before the switch.
+            last_painted["snap"] = snapshot
+            tail = _call_slow(lambda: log_fn(opts.selected))
         if tail != opts.log:
             opts.log = tail
             opts.preview = tuple(map(preview_line, tail))
+        if not tail:
+            opts.scroll = 0
 
     key_parser = _KeyParser()
+    handlers = [("SIGINT", _on_stop), ("SIGTERM", _on_stop), ("SIGHUP", _on_stop),
+                ("SIGWINCH", _on_sigwinch), ("SIGTSTP", on_tstp)]
+    if not orphaned:
+        handlers.append(("SIGCONT", _set_flag("resume", True)))
 
     try:
-        for name, handler in (("SIGINT", _on_sigint),
-                              ("SIGTERM", _set_flag("stop", None)), ("SIGHUP", _set_flag("stop", None)),
-                              ("SIGWINCH", _set_flag("resize", True)), ("SIGTSTP", on_tstp),
-                              ("SIGCONT", _set_flag("resume", True))):
+        for name, handler in handlers:
             if (sig := getattr(signal, name, None)) is not None:
                 prev_handlers[sig] = signal.signal(sig, handler)
 
@@ -861,7 +951,9 @@ def run_tui(
             if sig_state["suspend"]:
                 sig_state["suspend"] = False
                 _leave()
-                if (tstp := getattr(signal, "SIGTSTP", None)) is not None:
+                if sig_state["stop"] is not None:
+                    return _stop_code(int(sig_state["stop"]))
+                if not sig_state["resume"] and (tstp := getattr(signal, "SIGTSTP", None)) is not None:
                     signal.signal(tstp, signal.SIG_DFL)
                     os.kill(os.getpid(), tstp)
                     signal.signal(tstp, on_tstp)
@@ -914,7 +1006,8 @@ def run_tui(
                             return 0
                         if ch in ("j", "k", "\t") and snapshot.workers:
                             if opts.expanded and ch != "\t":
-                                opts.scroll = max(0, opts.scroll + (1 if ch == "k" else -1))
+                                if opts.log:
+                                    opts.scroll = max(0, opts.scroll + (1 if ch == "k" else -1))
                                 if not opts.scroll and not opts.paused:
                                     read_tail = True
                                 dirty = True
@@ -952,14 +1045,16 @@ def run_tui(
             if now >= next_poll:
                 previous = snapshot
                 snapshot = _call_poll()
-                old = previous.workers[opts.selected].name if previous.workers else None
-                names = [row.name for row in snapshot.workers]
-                if previous.mission_id != snapshot.mission_id or old not in names:
+                old_index = opts.selected
+                old_row = previous.workers[old_index] if old_index < len(previous.workers) else None
+                old_key = (old_row.key or old_row.name) if old_row is not None else None
+                keys = [row.key or row.name for row in snapshot.workers]
+                if previous.mission_id != snapshot.mission_id or old_key is None or old_key not in keys:
                     opts.selected, opts.expanded, opts.scroll = 0, False, 0
                     read_tail = True
                 else:
-                    opts.selected = names.index(old)
-                    if not opts.paused and not opts.scroll:
+                    opts.selected = keys.index(old_key)
+                    if not opts.paused and (not opts.scroll or not opts.log):
                         read_tail = True
                 if sig_state["stop"] is not None:
                     return _stop_code(int(sig_state["stop"]))
@@ -981,6 +1076,8 @@ def run_tui(
                 refresh_log()
             if dirty:
                 _paint(snapshot, frame_idx)
+    except _PollInterrupted:
+        return _stop_code(int(sig_state["stop"]))
     except KeyboardInterrupt:
         return 0
     finally:

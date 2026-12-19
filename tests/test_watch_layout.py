@@ -1,7 +1,14 @@
 """The watch contract through the CLI, with fixed time and terminal size."""
 
 import os
+import pty
+import select
+import signal
+import subprocess
+import sys
+import time
 from io import StringIO
+from pathlib import Path
 from unicodedata import east_asian_width
 
 import pytest
@@ -13,6 +20,7 @@ from asw.store import DB_NAME, LedgerStore
 
 START = "2026-12-19T07:00:00Z"
 NOW = "2026-12-19T07:00:05Z"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -203,31 +211,124 @@ def test_r2_narrow_terminal(ledger, width):
     assert all(sum(cli._watch_char_width(c) for c in line) <= width for line in out.splitlines())
 
 
+def _read_pipe_or_pty(fd, buf, predicate, timeout, what):
+    deadline = time.monotonic() + timeout
+    while not predicate(buf):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"timed out waiting for {what}; output={bytes(buf)[-500:]!r}")
+        try:
+            ready, _, _ = select.select([fd], [], [], min(0.05, remaining))
+        except OSError:
+            ready = []
+        if ready:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as exc:
+                if exc.errno == 5:
+                    chunk = b""
+                else:
+                    raise
+            if not chunk:
+                raise AssertionError(f"stream closed while waiting for {what}; output={bytes(buf)[-500:]!r}")
+            buf.extend(chunk)
+
+
 @pytest.mark.parametrize("command", [["watch"], ["status", "--watch"]])
 @pytest.mark.parametrize("flags,out_tty,in_tty,tui", [
     ([], True, True, True),
     ([], False, True, False),
     ([], True, False, False),
+    ([], False, False, False),
     (["--once"], True, True, False),
+    (["--once"], False, False, False),
     (["--no-render-tui"], True, True, False),
     (["--render-tui", "--once"], False, False, True),
 ])
-def test_tui_is_the_default_only_in_a_terminal(ledger, monkeypatch, command, flags, out_tty, in_tty, tui):
-    class Stream(StringIO):
-        def __init__(self, tty):
-            super().__init__()
-            self.tty = tty
+def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tty, in_tty, tui):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(ROOT / "src"), env.get("PYTHONPATH", "")) if p)
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "xterm-256color"
+    argv = [sys.executable, "-m", "asw.cli", *command, *flags,
+            "--squad-dir", str(ledger.squad_dir), "--interval", "0.05"]
+    opened = []
+    master = master_in = master_out = None
+    proc = None
+    buf = bytearray()
+    try:
+        if out_tty and in_tty:
+            master, slave = pty.openpty()
+            opened.append(master)
+            proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
+                                    env=env, close_fds=True, process_group=0)
+            os.close(slave)
+            fd = master
+        elif out_tty:
+            master_out, slave_out = pty.openpty()
+            opened.append(master_out)
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=slave_out, stderr=slave_out,
+                                    env=env, close_fds=True, process_group=0)
+            os.close(slave_out)
+            fd = master_out
+        elif in_tty:
+            master_in, slave_in = pty.openpty()
+            opened.append(master_in)
+            proc = subprocess.Popen(argv, stdin=slave_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env=env, close_fds=True, process_group=0)
+            os.close(slave_in)
+            fd = proc.stdout.fileno()
+        else:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env=env, close_fds=True, process_group=0)
+            fd = proc.stdout.fileno()
 
-        def isatty(self):
-            return self.tty
-
-    def stop(_):
-        raise KeyboardInterrupt
-
-    used = []
-    monkeypatch.setattr(cli.sys, "stdout", Stream(out_tty))
-    monkeypatch.setattr(cli.sys, "stdin", Stream(in_tty))
-    monkeypatch.setattr(cli.time, "sleep", stop)
-    monkeypatch.setattr(cli, "_watch_tui", lambda args: used.append(args) or 0)
-    assert cli.main([*command, *flags, "--squad-dir", str(ledger.squad_dir)]) == 0
-    assert bool(used) is tui
+        if tui and "--once" not in flags:
+            _read_pipe_or_pty(fd, buf, lambda b: b"\x1b[?1049h" in b and b"\x1b[?2026l" in b,
+                              5.0, "alternate screen entry")
+            os.write(master, b"q")
+            _read_pipe_or_pty(fd, buf, lambda b: b"\x1b[?1049l" in b, 5.0, "alternate screen leave")
+            assert proc.wait(timeout=5.0) == 0
+        elif tui:
+            deadline = time.monotonic() + 5.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                ready, _, _ = select.select([fd], [], [], 0.05)
+                if ready:
+                    try:
+                        buf.extend(os.read(fd, 65536))
+                    except OSError:
+                        break
+            assert proc.wait(timeout=5.0) == 0
+            assert b"\x1b[?1049h" not in buf
+            assert b"agent-swarm" in buf
+        elif "--once" in flags:
+            deadline = time.monotonic() + 5.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                ready, _, _ = select.select([fd], [], [], 0.05)
+                if ready:
+                    try:
+                        buf.extend(os.read(fd, 65536))
+                    except OSError:
+                        break
+            assert proc.wait(timeout=5.0) == 0
+            assert b"\x1b[?1049h" not in buf
+            assert b"asw  m" in buf and b"Next:" in buf, bytes(buf)
+            assert b"agent-swarm" not in buf and b"elapsed:" not in buf, bytes(buf)
+        else:
+            _read_pipe_or_pty(fd, buf, lambda b: b"asw  m" in b, 5.0, "plain frame")
+            assert b"\x1b[?1049h" not in buf
+            assert b"agent-swarm" not in buf and b"elapsed:" not in buf
+            os.kill(proc.pid, signal.SIGINT)
+            assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass

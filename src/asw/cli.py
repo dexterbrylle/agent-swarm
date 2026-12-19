@@ -331,6 +331,31 @@ def read_current(squad_dir: str | Path) -> str | None:
     return _read_current_file(squad_dir)
 
 
+def _watch_selection(
+    pinned: str | None, squad_dir: str | Path, shown: str | None, ignored_current: str | None = None,
+) -> tuple[str | None, bool, str | None]:
+    """Pick the mission to show, ignoring a recovered ``current`` until it changes value."""
+    if pinned is not None:
+        return pinned, False, ignored_current
+    current = read_current(squad_dir)
+    if current is not None and current != ignored_current:
+        return current, False, None
+    if shown is not None:
+        return shown, True, ignored_current
+    return None, False, ignored_current
+
+
+def _watch_recovery(
+    mission_id: str | None, pinned: str | None, sticky: bool, shown: str | None,
+    ignored_current: str | None, exc: ValueError,
+) -> tuple[bool, str | None]:
+    """Whether an unknown mission falls back to the newest one, updating the ignored current."""
+    if (pinned is None and (sticky or mission_id == shown)
+            and str(exc).startswith("Unknown mission:")):
+        return True, (ignored_current if sticky else mission_id)
+    return False, ignored_current
+
+
 def _write_current(squad_dir: str | Path, mission_id: str) -> None:
     with _current_lock(squad_dir):
         path = Path(squad_dir) / CURRENT
@@ -1769,6 +1794,8 @@ def _watch_tui(args: argparse.Namespace) -> int:
     spellings: list[str] = []
     cached_mission = cached_state = cached_replayed = None
     cached_events: list[LedgerEvent] = []
+    shown_mission: str | None = None
+    ignored_current: str | None = None
 
     def reset() -> None:
         nonlocal previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
@@ -1779,6 +1806,7 @@ def _watch_tui(args: argparse.Namespace) -> int:
 
     def poll_snapshot(pinned: str | None) -> Any:
         nonlocal identity, store, previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
+        nonlocal shown_mission, ignored_current
         rendering = False
         try:
             stat = path.stat()
@@ -1787,10 +1815,20 @@ def _watch_tui(args: argparse.Namespace) -> int:
                 store = LedgerStore(args.squad_dir)
                 identity = stamp
                 reset()
-            requested = pinned if pinned is not None else read_current(args.squad_dir)
+            requested, sticky, ignored_current = _watch_selection(
+                pinned, args.squad_dir, shown_mission, ignored_current)
             if requested is not None and requested != cached_mission:
                 reset()
-            events = store.status_events(requested, previous)
+            try:
+                events = store.status_events(requested, previous)
+            except ValueError as exc:
+                fallback, ignored_current = _watch_recovery(
+                    requested, pinned, sticky, shown_mission, ignored_current, exc)
+                if not fallback:
+                    raise
+                requested = None
+                reset()
+                events = store.status_events(None, previous)
             if events:
                 mission_id = events[-1].mission_id
                 if mission_id != cached_mission:
@@ -1801,6 +1839,7 @@ def _watch_tui(args: argparse.Namespace) -> int:
                 previous = (state.mission_id, events[-1].seq)
                 cached_mission, cached_state, cached_replayed, cached_events = (
                     state.mission_id, state, replayed, events)
+                shown_mission = state.mission_id
             if cached_state is None:
                 return tui.waiting_snapshot("no mission events")
             rendering = True
@@ -1815,6 +1854,7 @@ def _watch_tui(args: argparse.Namespace) -> int:
                 reason = "no ledger yet"
             elif message.startswith("Unknown mission:"):
                 reason = "Unknown mission"
+                shown_mission = None
             elif message == "No mission in this ledger":
                 reason = message
             elif rendering:
@@ -1829,10 +1869,14 @@ def _watch_tui(args: argparse.Namespace) -> int:
     def read_log(index: int) -> tuple[str, ...]:
         from asw.watch_log import worker_tail
 
+        state = cached_state
+        roles = sorted(state.workers) if state is not None else []
+        if not 0 <= index < len(roles):
+            return ()
         # build_snapshot uses this same role order, before display redaction.
-        role = sorted(cached_state.workers)[index]
-        details = cached_state.workers[role].get("details") or {}
-        return worker_tail(Path(args.squad_dir), cached_state.mission_id, role, details, spellings)
+        role = roles[index]
+        details = state.workers[role].get("details") or {}
+        return worker_tail(Path(args.squad_dir), state.mission_id, role, details, spellings)
 
     return tui.run_tui(
         log_fn=read_log,
@@ -1855,6 +1899,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
     path = Path(args.squad_dir) / DB_NAME
     identity = previous = None
     spellings: list[str] = []
+    shown_mission: str | None = None
+    ignored_current: str | None = None
     tty = not args.once and sys.stdout.isatty()
     try:
         while True:
@@ -1871,13 +1917,23 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     identity = stamp
                     previous = None
                     spellings = []
-                mission_id = args.mission_id or read_current(args.squad_dir)
-                events = store.status_events(mission_id, previous)
+                mission_id, sticky, ignored_current = _watch_selection(
+                    args.mission_id, args.squad_dir, shown_mission, ignored_current)
+                try:
+                    events = store.status_events(mission_id, previous)
+                except ValueError as exc:
+                    fallback, ignored_current = _watch_recovery(
+                        mission_id, args.mission_id, sticky, shown_mission, ignored_current, exc)
+                    if not fallback:
+                        raise
+                    mission_id, previous = None, None
+                    events = store.status_events(None, previous)
                 if events:
                     state, replayed = mission_state(events), replayed_claims(events)
                     spellings = held_out_redactions(state, events)
                     latest = events[-1]
                     previous = (state.mission_id, latest.seq)
+                    shown_mission = state.mission_id
                 # Elapsed time and process liveness can change without a ledger write.
                 if previous is None:
                     frame = "asw watch: waiting (no mission events)"
@@ -1893,6 +1949,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     reason = "no ledger yet"
                 elif message.startswith("Unknown mission:"):
                     reason = "Unknown mission"
+                    shown_mission = None
                 elif message == "No mission in this ledger":
                     reason = message
                 elif rendering:
