@@ -1690,7 +1690,11 @@ def render_dashboard(
     elif failed:
         action = f"Next: failed {field(failed[0])}"
     elif exited:
-        action = f"Next: asw collect {field(min(exited))}"
+        collect = [role for role in sorted(exited) if state.workers[role].get("details", {}).get("pid")]
+        if collect:
+            action = f"Next: asw collect {field(collect[0])}"
+        else:
+            action = f"Next: asw reap --role {field(min(exited))}"
     elif resolved < len(state.checklist):
         action = "Next: resolve checklist"
     elif not gates["G2"]["passed"] or not gates["G4"]["passed"]:
@@ -1725,7 +1729,7 @@ def render_dashboard(
         if latest is not None:
             lines.append(f"latest: {field(latest.timestamp)} {field(latest.event_type.value)}")
 
-    role_width = width - (45 if wide else 14)
+    role_width = max(0, width - (45 if wide else 14))
     header = f"{'ROLE':<{role_width}} {'STATE':<13}"
     if wide:
         header += f" {'MODEL':<12} {'ELAPSED':>8} {'TOKENS':>8}"

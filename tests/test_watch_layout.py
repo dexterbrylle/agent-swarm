@@ -73,7 +73,7 @@ def test_w2_fits_terminal(ledger, capsys, monkeypatch, width):
 
 def test_w3_action_priority(ledger, capsys, monkeypatch):
     monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda *_: os.terminal_size((40, 24)))
-    monkeypatch.setattr(cli, "worker_exited", lambda details: details.get("pid") == 0)
+    monkeypatch.setattr(cli, "worker_exited", lambda details: details.get("pid") == 123)
     assert "Next: asw finish" in frame(ledger, capsys)
     ledger.append("m", EventType.WORKER_RUNNING, {}, "live")
     out = frame(ledger, capsys)
@@ -81,7 +81,7 @@ def test_w3_action_priority(ledger, capsys, monkeypatch):
     assert out.index("Next:") < out.index("\nlive ")
     ledger.append("m", EventType.MISSION_PLAN, {"checklist": ["review"]})
     assert "Next: resolve checklist" in frame(ledger, capsys)
-    ledger.append("m", EventType.WORKER_RUNNING, {"pid": 0}, "exited")
+    ledger.append("m", EventType.WORKER_RUNNING, {"pid": 123}, "exited")
     assert "Next: asw collect exited" in frame(ledger, capsys)
     ledger.append("m", EventType.WORKER_FAIL, {}, "broken")
     assert "Next: failed broken" in frame(ledger, capsys)
@@ -184,3 +184,19 @@ def test_w7_redacts_new_fields_and_leaves_ledger_alone(ledger, capsys, monkeypat
     assert all(part not in out for part in (*secret.splitlines(), bundle, "raw-worker-output"))
     assert all(c.isprintable() or c == "\n" for c in out)
     assert ledger.db_path.read_bytes() == before
+
+
+def test_r1_reap_orphan_and_prioritize_collect(ledger, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "utc_now", lambda: "2026-12-19T07:01:01Z")
+    monkeypatch.setattr(cli, "worker_exited", lambda details: bool(details.get("pid")))
+    ledger.append("m", EventType.WORKER_SPAWNING, {"dispatch_mode": "headless"}, "a-orphan")
+    assert "Next: asw reap --role a-orphan" in frame(ledger, capsys)
+    ledger.append("m", EventType.WORKER_RUNNING, {"pid": 123}, "z-exited")
+    assert "Next: asw collect z-exited" in frame(ledger, capsys)
+
+
+@pytest.mark.parametrize("width", range(1, 16))
+def test_r2_narrow_terminal(ledger, width):
+    ledger.append("m", EventType.WORKER_SPAWNING, {}, "worker")
+    out = cli.render_dashboard(cli.mission_state(ledger.events("m")), NOW, width=width)
+    assert all(sum(cli._watch_char_width(c) for c in line) <= width for line in out.splitlines())
