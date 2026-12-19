@@ -293,19 +293,14 @@ def test_skill_playbook_links_resolve_inside_the_skill_directory():
     ]
 
 
-def test_pyproject_bundles_defaults_and_limits_the_sdist():
+def test_pyproject_uses_only_setuptools_to_build():
     tomllib = pytest.importorskip("tomllib")
-    targets = tomllib.loads(
-        (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    )["tool"]["hatch"]["build"]["targets"]
-    assert targets["wheel"]["force-include"] == {
-        "agentswarm.toml": "asw/data/agentswarm.toml",
-        "doctrine": "asw/data/doctrine",
-        "skills/agent-swarm-skill": "asw/data/skills/agent-swarm-skill",
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["build-system"] == {
+        "requires": ["setuptools>=77"],
+        "build-backend": "setuptools.build_meta",
     }
-    only = set(targets["sdist"]["only-include"])
-    assert {"pyproject.toml", "agentswarm.toml", "doctrine", "skills", "src", "tests"} <= only
-    assert not only & {"venv", ".venv", ".squad", ".agent-swarm", "dist"}
+    assert "hatch" not in pyproject["tool"]
 
 
 def test_pyproject_has_zero_runtime_dependencies():

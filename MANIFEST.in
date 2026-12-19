@@ -1,0 +1,12 @@
+include pyproject.toml README.md LICENSE agentswarm.toml
+recursive-include doctrine *
+recursive-include skills/agent-swarm-skill *
+recursive-include src *
+recursive-include tests *
+recursive-include examples *
+prune .venv
+prune .agent-swarm
+prune dist
+prune build
+global-exclude *.pyc
+global-exclude __pycache__/*

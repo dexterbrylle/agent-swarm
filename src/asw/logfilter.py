@@ -40,6 +40,7 @@ from asw.redact import (
     redact_output,
     sensitive_env_values,
 )
+from asw.resources import stable_path
 
 READ_SIZE = 256 * 1024
 MAX_LINE = 4 * 1024 * 1024
@@ -102,8 +103,8 @@ def filter_command(
         "secrets_fd": secrets_fd, "status_fd": status_fd, "capture": capture_output,
         "sidecar": [str(path) for path in sidecar] if sidecar else None,
     }
-    return [sys.executable, "-I", "-S", "-c", _BOOT, str(Path(__file__).resolve().parents[1]),
-            json.dumps(options), *argv]
+    package_parent = stable_path(Path(__file__).resolve().parents[1])
+    return [stable_path(sys.executable), "-I", "-S", "-c", _BOOT, package_parent, json.dumps(options), *argv]
 
 
 class StreamSanitizer:
