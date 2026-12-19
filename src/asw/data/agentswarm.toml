@@ -55,7 +55,7 @@ provider_family = "google"
 effort = "high"
 
 [panels]
-arena = ["anthropic", "openai", "google"]
+arena = ["anthropic", "openai", "pi"]
 arena_judge = ["google", "anthropic", "openai"]
 interrogate = ["anthropic", "openai", "google"]
 
