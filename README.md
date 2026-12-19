@@ -81,16 +81,59 @@ asw audit                                          # read-only report over every
 
 ## Configuration: `agentswarm.toml`
 
-Each role profile sets a default provider and effort under `[roles.<role>]`. Each configured provider pins a model and can override the effort under `[roles.<role>.models.<provider>]`. Workers default to Codex at low effort. Use `--provider pi` for DeepSeek workers. The `challenger` and `reviewer` profiles default to Gemini Neon at medium effort.
+This file sets which CLI, model and effort each worker uses. Every setting is explained in the comment at the top of [agentswarm.toml](agentswarm.toml).
 
-| Provider | CLI | Strongest / fast | Runtime guard |
+**Change it.** `asw` looks for `--config PATH`, then the config recorded by `asw start`, then `agentswarm.toml` in the current directory, then at the top of the repository, then its bundled copy. The files are not merged, so copy the whole file into your repository and edit that. Run `asw doctor` to check it.
+
+**How a worker is chosen:**
+
+1. **Role profile:** `--role-profile`, else the role name if `[roles.<name>]` exists, else `worker`.
+2. **Provider:** `--provider`, else the role's `provider_family`.
+3. **Model:** the entry in `[roles.<role>.models.<provider>]`. `asw spawn` refuses a provider without an entry and any `--model` that is not configured.
+4. **Effort:** `--effort`, else the model entry's `effort`, else the role's.
+
+```toml
+[roles.worker]
+provider_family = "pi"          # default provider for workers
+effort = "high"
+
+[roles.worker.models.pi]
+model = "default"               # let Pi pick its own model
+
+[roles.worker.models.openai]    # used with --provider openai
+model = "gpt-6.2-sol"
+effort = "low"                  # overrides the role's effort
+```
+
+| Section | What it sets |
+| --- | --- |
+| `[runtime]` | `default_lead`, `dispatch_mode` (`headless` or `herdr-core`), `worktree_root`, `herdr_session` |
+| `[harnesses]` | The CLI for each provider |
+| `[roles.<role>]` | `provider_family`, `effort`, and optionally `harness` |
+| `[roles.<role>.models.<provider>]` | `model`, and optionally `effort` |
+| `[panels]` | Suggested providers for arena and interrogate missions. The lead reads them; `asw` does not enforce them. At least one `arena_judge` must not be in `arena`. |
+| `[domains.<domain>]` | `read_only` and `capabilities`, chosen with `--domain` |
+| `[verify]` | `allowed_diff_prefixes`: the paths `asw finish` accepts changes in |
+| `[env]`, `[env.harness]` | Extra environment variables, by name only |
+| `[prompts]` | `worker_doctrine` (your own worker instructions) and `include_domains` |
+
+**Bundled defaults:**
+
+| Role | Provider | Effort |
+| --- | --- | --- |
+| `lead`, `scout` | `anthropic` | medium |
+| `worker` | `pi` | high |
+| `challenger`, `reviewer` | `openai` | medium |
+| `judge` | `google` | medium |
+
+| Provider | CLI | Main / fast model | Runtime guard |
 | --- | --- | --- | --- |
 | `anthropic` | `claude` | `claude-opus-5-5` / `claude-sonnet-5-5` | `--allowedTools`, `dontAsk`, fail-closed `PreToolUse` hook |
 | `openai` | `codex` | `gpt-6.2-sol` / `gpt-6.1-terra` | Seatbelt `--sandbox read-only` or `workspace-write` |
-| `google` | `agy` | `gemini-4-neon-high` / `gemini-4-hydrogen-medium` | `--mode plan` or `auto`, `--sandbox`, ephemeral `--settings` |
-| `pi` | `pi` | `deepseek/deepseek-v4-pro` / `deepseek/deepseek-flash` | Generated `tool_call` extension |
+| `google` | `agy` | `gemini-4-neon-medium` or `-high` / `gemini-helium-medium` | `--mode plan` or `auto`, `--sandbox`, ephemeral `--settings` |
+| `pi` | `pi` | `default` | Generated `tool_call` extension |
 
-`asw spawn` rejects any `--model` not configured for the role and provider. A model of `"default"` lets the CLI choose while still passing effort. Spawn events record the effective model and effort.
+Scouts use the fast model; every other role uses the main one. With `"default"`, the CLI picks the model and still gets the effort. For Pi, set it in `~/.pi/agent/settings.json`. The ledger then records `default`, not the real model. Cross-vendor checks compare provider names only, so keep Pi's default model off the vendors that review its work.
 
 Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, toolchain names, and only their own harness's credentials. Add variables by name with `[env] passthrough = ["MY_VAR"]` or per CLI with `[env.harness] codex = ["MY_VAR"]`. Sensitive names are rejected in the global list. Values are never written to the ledger.
 
