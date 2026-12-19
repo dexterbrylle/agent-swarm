@@ -171,6 +171,33 @@ def test_amend_adds_rows_and_keeps_the_others(mission):
     assert code == 0 and out["already_resolved"] is True
 
 
+def test_amend_carries_forward_legacy_plan_fields(mission):
+    store, flags, asw = mission
+    legacy = {"id": "legacy", "item": "legacy", "role": "reviewer", "resolved": True}
+    store.append("m1", EventType.MISSION_PLAN, {"checklist": [legacy]})
+
+    code, out = asw(*amend(flags, "tests"))
+    assert code == 0
+    carried = out["event"]["payload"]["checklist"][0]
+    assert carried["role"] == "reviewer" and carried["resolved"] is True
+    assert rows(store) == {"legacy": True, "tests": False}
+    assert asw(*amend(flags, "tests"))[1]["already_applied"] is True
+
+
+def test_amend_rejects_ambiguous_historical_checklist(mission):
+    store, flags, asw = mission
+    duplicate = [{"id": "docs", "item": "required docs"},
+                 {"id": "docs", "item": "optional docs", "required": False}]
+    store.append("m1", EventType.MISSION_PLAN, {"checklist": duplicate})
+    before = store.events("m1")
+    assert not g2(store)
+
+    code, out = asw(*amend(flags, '{"id": "notes", "item": "notes", "required": false}'))
+    assert code == 2 and "Ambiguous checklist id" in out["message"]
+    assert store.events("m1") == before and not g2(store)
+    assert asw(*amend(flags, "docs", replace=True))[0] == 0
+
+
 def test_amend_updates_a_row_in_place(mission):
     store, flags, asw = mission
     assert asw(*amend(flags, "tests", "api"))[0] == 0

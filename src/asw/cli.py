@@ -674,8 +674,11 @@ def _start_amend(args: argparse.Namespace) -> int:
                     if _pinned_bundle(tx.events(mission_id)):
                         raise ValueError("This mission already has a pinned held-out bundle: pins never move")
                 if given_rows is not None:  # merged under the lock, so a concurrent amend is never lost
-                    payload["checklist"] = (given_rows if args.replace_checklist
-                                            else _merge_checklist(_planned_rows(state), given_rows))
+                    checklist = checklist_history(tx.events(mission_id))
+                    planned = (given_rows if args.replace_checklist
+                               else _merge_checklist(checklist.planned_rows(), given_rows))
+                    if not checklist.matches_plan(planned):
+                        payload["checklist"] = planned
                 if args.wave is not None:
                     limit = budget.get("max_waves", state.budget.max_waves)
                     if not state.wave <= args.wave <= limit:
@@ -704,22 +707,7 @@ def _amend_is_noop(state: MissionState, payload: Mapping[str, Any]) -> bool:
         normalized = [(p["author"], p["reviewer"]) for p in payload["cross_vendor_pairs"]]
         if normalized != state.cross_vendor_pairs:
             return False
-    if "checklist" in payload and payload["checklist"] != _planned_rows(state):
-        return False
-    return True
-
-
-def _planned_rows(state: MissionState) -> list[dict[str, Any]]:
-    """The mission's checklist as planned rows, in the shape ``checklist_rows`` gives, without fold fields."""
-    return [
-        {
-            "id": row.get("id"),
-            "item": row.get("item"),
-            "required": row.get("required", True),
-            **({"claim_id": row["claim_id"]} if row.get("claim_id") else {}),
-        }
-        for row in state.checklist
-    ]
+    return "checklist" not in payload
 
 
 def _merge_checklist(existing: list[dict[str, Any]], given: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -727,7 +715,11 @@ def _merge_checklist(existing: list[dict[str, Any]], given: list[dict[str, Any]]
 
     No row is ever dropped: only ``--replace-checklist`` removes rows.
     """
-    merged = {row["id"]: row for row in existing}
+    merged = {}
+    for row in existing:
+        if row["id"] in merged:
+            raise ValueError(f"Ambiguous checklist id: {row['id']!r}. Use --replace-checklist to supply the full checklist")
+        merged[row["id"]] = row
     for row in given:
         merged[row["id"]] = row
     return list(merged.values())
@@ -1219,8 +1211,10 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
         state = _state_in(tx, args.mission_id)
         if state.status != "ACTIVE":
             return None, None
-        pin = _pin_bundle(tx, args.mission_id, digest) if digest is not None else None
+        if digest is not None:
+            _pin_bundle(tx, args.mission_id, digest)
         events = tx.events(args.mission_id)
+        pin = _pinned_bundle(events)
     snapshot = events[-1].seq
     # Only recorded herdr dispatches (or the flag) ask Herdr, and a failed query raises: G1 never
     # passes on an unanswered question.
@@ -1231,7 +1225,10 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
 
     g3 = None
     g3_output: dict[str, Any] = {}
-    if settings is not None:
+    if pin is not None and digest is None:
+        g3 = {"passed": False, "status": "REQUIRED",
+              "reason": "a held-out bundle is pinned to this mission; pass --held-out-bundle"}
+    elif settings is not None:
         working = herdr_roles()
         g1 = check_g1_liveness(
             state, processes=recorded_processes(events),
@@ -1249,9 +1246,6 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
             name: wrap_untrusted_output(redact_text(full[name]))
             for name in ("stdout_tail", "stderr_tail") if full.get(name)
         }}
-    elif _pinned_bundle(events):
-        g3 = {"passed": False, "status": "REQUIRED",
-              "reason": "a held-out bundle is pinned to this mission; pass the G3 flags"}
     gates = evaluate_gates(  # G1 again: G3 may have taken minutes
         state, recorded_processes(events), replayed=replayed_claims(events), g3_result=g3,
         herdr_roles=herdr_roles(),

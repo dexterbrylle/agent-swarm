@@ -40,9 +40,10 @@ def launch(procs, script: str) -> subprocess.Popen:
     return proc
 
 
-def record(store, role: str, proc: subprocess.Popen, pid_start: str | None = None) -> None:
+def record(store, role: str, proc: subprocess.Popen, pid_start: str | None = None, *,
+           dispatch_mode: str = "headless") -> None:
     token = f"tok-{role}"
-    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": token, "dispatch_mode": "headless"}, role)
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": token, "dispatch_mode": dispatch_mode}, role)
     store.append("m1", EventType.WORKER_RUNNING,
                  {"pid": proc.pid, "pgid": proc.pid, "spawn_token": token,
                   "pid_start": pid_start or spawn._process_info(proc.pid)[1]}, role)
@@ -54,9 +55,10 @@ def status(store, capsys) -> dict:
     return json.loads(capsys.readouterr().out)
 
 
-def test_exited_worker_needs_collect(mission, procs, capsys):
+@pytest.mark.parametrize("dispatch_mode", ["headless", "herdr-core"])
+def test_exited_worker_needs_collect(mission, procs, capsys, dispatch_mode):
     proc = launch(procs, "pass")
-    record(mission, "coder", proc)
+    record(mission, "coder", proc, dispatch_mode=dispatch_mode)
     proc.wait(timeout=10)  # exited and reaped: the pid is gone
     out = status(mission, capsys)
     assert out["workers"]["coder"]["state"] == "RUNNING"  # stored state is kept

@@ -904,6 +904,28 @@ def test_cli_a_recorded_test_without_a_bundle_runs_at_finish(tmp_path, capsys):
     assert code == 0 and g3["status"] == "PASS" and g3["exit_code"] == 0 and g3["held_out_bundle"] is None
 
 
+def test_finish_retry_requires_previously_pinned_bundle(tmp_path, capsys):
+    squad = tmp_path / "squad"
+    flags = ["--mission-id", "m1", "--squad-dir", str(squad)]
+    base, head = project(tmp_path / "base"), project(tmp_path / "head")
+    held = write(tmp_path / "held", {"tests/test_held_out.py": "def test_held():\n    assert False\n"})
+    bundle = tmp_path / "bundle"
+    lock_held_out_bundle([Path("tests")], bundle, repo_root=held)
+    code, _ = run_json(capsys, "start", "o", *flags, "--done", "d", "--base", str(base),
+                       "--test", shlex.join(PYTEST))
+    assert code == 0
+    dirs = ["--base-repo", str(base), "--head", str(head)]
+
+    code, out = run_json(capsys, "finish", *flags, *dirs, "--held-out-bundle", str(bundle))
+    assert code == 1 and out["gate_results"]["G3"]["exit_code"] == 1
+    store = LedgerStore(squad)
+    assert cli._pinned_bundle(store.events("m1")) == verify.bundle_digest(bundle)
+
+    code, out = run_json(capsys, "finish", *flags, *dirs)
+    assert code == 1 and out["gate_results"]["G3"]["status"] == "REQUIRED"
+    assert "g3_output" not in out and status_of(store) == "ACTIVE"
+
+
 def test_cli_finish_test_flag_without_a_bundle_runs(mission, tmp_path, capsys):
     store, flags = mission
     base, head = project(tmp_path / "base"), project(tmp_path / "head", CALC_BROKEN)
