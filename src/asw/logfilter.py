@@ -5,8 +5,8 @@ worker inside it, reads the worker's stdout and stderr through pipes and writes 
 its own stdout, the log. Nothing depends on the ``asw`` command that started it, so sanitizing
 goes on after that command has exited, and raw output exists only in pipes and in this process.
 
-Text is released line by line, so a secret that arrives in pieces is whole when it is checked, and
-JSONL stays JSONL. Memory is bounded by ``MAX_LINE`` per stream: a longer line is released in parts,
+Text is released at line boundaries, with possible continuations of known multiline secrets held
+until they can be checked. JSONL stays JSONL. A line longer than ``MAX_LINE`` is released in parts,
 each cut where no secret can be. Output without a newline still counts as progress: it only moves
 the log's modification time.
 
@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from asw.redact import (
+    _newline_spellings,
     _strip_sequences,
     PEM_BEGIN_RE,
     REDACTED_SECRET,
@@ -58,6 +59,7 @@ _BOOT = ("import sys; sys.path.append(sys.argv[1]); from asw.logfilter import ma
 _PARTIAL_TYPES = ("message_update", "tool_execution_update")
 _PARTIAL_PREFIX = re.compile(r'[ \t]*\{\s*"type"\s*:\s*"(message_update|tool_execution_update)"\s*[,}]')
 _PARTIAL_MARKER = re.compile(r'"type"\s*:\s*"(message_update|tool_execution_update)"')
+_LINE_CONTENT = re.compile(r"[^\r\n]+")
 
 
 def _partial_type(line: str) -> str | None:
@@ -109,7 +111,11 @@ class StreamSanitizer:
 
     def __init__(self, secrets: tuple[str, ...]) -> None:
         self._secrets = secrets
-        self._overlap = max(OVERLAP, 2 * max((len(s) for s in secrets), default=0))
+        multiline = {variant for secret in secrets if "\n" in secret for variant in _newline_spellings(secret)}
+        self._multiline = tuple((secret, secret[:secret.index("\n") + 1]) for secret in multiline)
+        self._pending = ""  # completed lines that may start a multiline secret
+        self._covered = 0  # leading characters of those lines already matched by a released secret
+        self._overlap = max(OVERLAP, 2 * max(map(len, secrets), default=0), 2 * max(map(len, multiline), default=0))
         self._chunks: list[str] = []  # the unfinished line
         self._held = 0
         self._key: str | None = None  # the line prefix of a private key whose end has not been seen
@@ -134,25 +140,106 @@ class StreamSanitizer:
         head, newline, rest = text.rpartition("\n")
         out = []
         if newline:
-            out.append(self._lines("".join([*self._chunks, head, "\n"])))
+            complete = "".join([*self._chunks, head, "\n"])
+            if self._multiline:
+                complete = self._multiline_text(complete, lookahead=rest)
+            if complete:
+                out.append(self._lines(complete))
             self._chunks, self._held = [], 0
         if rest:
             self._chunks.append(rest)
             self._held += len(rest)
         if self._held > MAX_LINE + self._overlap:
-            out.append(self._part_of_line())
+            if self._pending or self._covered:
+                # A pending value must finish before the safe cut on this overlong line.
+                line = "".join(self._chunks)
+                if self._pending:
+                    out.append(self._lines(self._multiline_text("", lookahead=line[:self._overlap])))
+                if self._covered:
+                    out.append(REDACTED_SECRET)
+                    line = line[self._covered:]
+                    self._covered = 0
+                self._chunks, self._held = [line], len(line)
+            if self._held > MAX_LINE + self._overlap:
+                out.append(self._part_of_line())
         return "".join(out).encode("utf-8", "surrogateescape")
 
     def finish(self) -> bytes:
         """The last, unterminated line. A stream that was cut off may end inside a known secret."""
         text = "".join(self._chunks) + self._tail.decode("utf-8", "surrogateescape")
         self._chunks, self._held, self._tail = [], 0, b""
+        if self._pending or self._covered:
+            text = self._multiline_text(text, final=True)
         text = redact_edges(self._lines(text), self._secrets) if text else ""
         self._dropping = False
         return text.encode("utf-8", "surrogateescape")
 
     def _redact(self, text: str) -> str:
         return redact_output(text, self._secrets)
+
+    def _multiline_text(self, text: str, *, final: bool = False, lookahead: str = "") -> str:
+        """Release lines before the earliest possible continuation, masking completed matches."""
+        text = self._pending + text
+        cut = len(text)
+        available = text + lookahead
+        spans = [(0, self._covered)] if self._covered else []
+        for secret, first in self._multiline:
+            start = available.find(first)
+            while 0 <= start < len(text):
+                if available.startswith(secret, start):
+                    spans.append((start, start + len(secret)))
+                elif len(available) - start < len(secret) and secret.startswith(available[start:]):
+                    if final:
+                        if len(available) - start >= 6:
+                            spans.append((start, len(available)))
+                    else:
+                        cut = min(cut, text.rfind("\n", 0, start) + 1)
+                start = available.find(first, start + 1)
+
+        self._pending = text[cut:]
+        if not cut:
+            return ""
+        if not spans:
+            return text[:cut]
+        # Leave PEM blocks for the existing private-key filter so it can track an open key across reads.
+        keys = self._key_ranges(text[:cut])
+        parts, end = [], 0
+        for start, stop in sorted(spans):
+            if start >= cut:
+                break
+            if start > end:
+                parts.append(text[end:start])
+            if stop > end:
+                start, limit = max(start, end), min(stop, cut)
+                for key_start, key_end_ in keys:
+                    if key_end_ <= start:
+                        continue
+                    if key_start >= limit:
+                        break
+                    if start < key_start:
+                        parts.append(_LINE_CONTENT.sub(REDACTED_SECRET, text[start:key_start]))
+                    parts.append(text[max(start, key_start):min(limit, key_end_)])
+                    start = min(limit, key_end_)
+                # Preserve line boundaries for the line-based filters and the stdout/stderr interleaver.
+                parts.append(_LINE_CONTENT.sub(REDACTED_SECRET, text[start:limit]))
+                end = stop
+        # Preserve a matched prefix in the pending lines while checking them for another secret.
+        self._covered = max(0, end - cut)
+        return "".join([*parts, text[end:cut]])
+
+    def _key_ranges(self, text: str) -> list[tuple[int, int]]:
+        ranges = []
+        if self._key is not None:
+            end, _ = key_end("\n" + text, 0, self._key)
+            if end > 1:
+                ranges.append((0, end - 1))
+        if "PRIVATE KEY" in text:
+            for begin in PEM_BEGIN_RE.finditer(text):
+                start = begin.start()
+                if not ranges or start >= ranges[-1][1]:
+                    end, _ = key_end(text, begin.end(), key_prefix(text, start))
+                    ranges.append((start, end))
+        return ranges
 
     def _lines(self, text: str) -> str:
         separator = ""
@@ -231,8 +318,24 @@ class StreamSanitizer:
 
 def sanitized_tail(stream: BinaryIO, limit: int, secrets: tuple[str, ...] | None = None) -> str:
     """The last ``limit`` characters of a captured stream, redacted before it is cut. Memory stays bounded."""
-    sanitizer = StreamSanitizer(sensitive_env_values() if secrets is None else secrets)
-    stream.seek(max(0, stream.seek(0, os.SEEK_END) - TAIL_WINDOW))
+    secrets = sensitive_env_values() if secrets is None else secrets
+    sanitizer = StreamSanitizer(secrets)
+    start = max(0, stream.seek(0, os.SEEK_END) - TAIL_WINDOW)
+    if start and secrets:
+        values = {value.encode("utf-8", "surrogateescape") for secret in secrets for value in _newline_spellings(secret)}
+        lookaround = max(1, max(map(len, values))) - 1
+        before = min(start, lookaround)
+        stream.seek(start - before)
+        edge = stream.read(before + lookaround)
+        # Rewind only for a literal that straddles the window, even if just one byte survives inside it.
+        offset = before
+        for value in values:
+            if len(value) > 1:
+                match = edge.find(value, max(0, before - len(value) + 1), before + len(value) - 1)
+                if 0 <= match < before:
+                    offset = min(offset, match)
+        start += offset - before
+    stream.seek(start)
     tail = b""
     while chunk := stream.read(READ_SIZE):
         tail = (tail + sanitizer.feed(chunk))[-4 * limit:]
@@ -306,6 +409,7 @@ class _Sidecar:
     def __init__(self, raw: Path, published: Path) -> None:
         self.raw, self.published = raw, published
         self.data = bytearray()
+        self.oversized = False
         raw.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(raw.parent, 0o700)
         os.mkfifo(raw, 0o600)
@@ -315,7 +419,7 @@ class _Sidecar:
 
     def receive(self) -> bool:
         """Take what has been written so far. True if there was anything."""
-        before = len(self.data)
+        received = False
         while self.fd is not None:
             try:
                 chunk = os.read(self.fd, READ_SIZE)
@@ -323,9 +427,14 @@ class _Sidecar:
                 break
             if not chunk:
                 break
-            if len(self.data) + len(chunk) <= MAX_SIDECAR:
-                self.data += chunk
-        return len(self.data) > before
+            received = True
+            if not self.oversized:
+                if len(self.data) + len(chunk) > MAX_SIDECAR:
+                    self.oversized = True
+                    self.data.clear()
+                else:
+                    self.data += chunk
+        return received
 
     def publish(self, secrets: tuple[str, ...]) -> None:
         """Write the sanitized copy and remove every trace of the raw one."""
@@ -334,15 +443,22 @@ class _Sidecar:
         try:
             self.receive()
             info = os.lstat(self.raw)
-            if stat.S_ISREG(info.st_mode):  # the worker replaced the FIFO with a file of its own
+            if not self.oversized and stat.S_ISREG(info.st_mode):  # the worker replaced the FIFO
                 fd = os.open(self.raw, os.O_RDONLY | os.O_NOFOLLOW)
                 with os.fdopen(fd, "rb") as stream:
-                    self.data = bytearray(stream.read(MAX_SIDECAR))
+                    replacement = stream.read(MAX_SIDECAR + 1)
+                self.oversized = len(replacement) > MAX_SIDECAR
+                self.data = bytearray() if self.oversized else bytearray(replacement)
         except OSError:
             pass
         finally:
             self.discard()
-        if self.data:
+        if self.oversized:
+            try:
+                print("asw logfilter: capture exceeded size limit", file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+        elif self.data:
             text = self.data.decode("utf-8", "replace")
             write_private_text(self.published, redact_output(text, secrets))
 
