@@ -260,7 +260,7 @@ def _event_summary(ev: LedgerEvent, clean: Callable[[Any], str]) -> str:
     elif et is EventType.DECISION:
         raw = p.get("what") or "decision"
     elif et is EventType.CHECKLIST_RESOLVED:
-        raw = p.get("id") or "checklist resolved"
+        raw = p.get("item_id") or p.get("id") or "checklist resolved"
     else:
         raw = "mission finished" if et is EventType.MISSION_FINISH else getattr(et, "value", str(et))
     return clean(raw)
@@ -384,10 +384,16 @@ def _render_waiting(snap: TuiSnapshot, width: int, height: int, opts: TuiOptions
     return lines[:height]
 
 
+def _placeholder(value: str, ascii_only: bool) -> str:
+    return "-" if ascii_only and value == "—" else value
+
+
 def _render_workers(workers: Sequence[WorkerRow], w: int, budget: int, frame: int, anim: bool, opts: TuiOptions) -> list[str]:
     if budget <= 0:
         return []
     m, wide, med = opts.color_mode, w >= 80, 60 <= w < 80
+    if (wide or med) and budget == 1 and workers:
+        return [_style(f"+{len(workers)} more", _MUTED, m)]
     lines: list[str] = []
     if wide or med:
         name_w = max(4, w - (58 if wide else 37))
@@ -413,10 +419,13 @@ def _render_workers(workers: Sequence[WorkerRow], w: int, budget: int, frame: in
         icon = _style(glyph, spec, m, bold=w_anim)
         st = one_line(row.state)
         st_spec = _CYAN if st == "running" else (_GREEN if st == "done" else (_ROSE if st in ("failed", "needs collect") else (_AMBER if st == "spawning" else _MUTED)))
+        model = _placeholder(one_line(row.model), opts.ascii_only)
+        elapsed = _placeholder(one_line(row.elapsed), opts.ascii_only)
+        tokens = _placeholder(one_line(row.tokens), opts.ascii_only)
         if wide:
-            lines.append(f"{icon} {_style(_pad(kind, 10), spec, m)} {_pad(one_line(row.name), name_w)} {_pad(one_line(row.model), 12)} {_style(_pad(st, 13), st_spec, m, bold=st in ('running', 'failed', 'needs collect'))} {_pad(one_line(row.elapsed), 7, right=True)} {_pad(one_line(row.tokens), 7, right=True)}")
+            lines.append(f"{icon} {_style(_pad(kind, 10), spec, m)} {_pad(one_line(row.name), name_w)} {_pad(model, 12)} {_style(_pad(st, 13), st_spec, m, bold=st in ('running', 'failed', 'needs collect'))} {_pad(elapsed, 7, right=True)} {_pad(tokens, 7, right=True)}")
         elif med:
-            lines.append(f"{icon} {_style(_pad(kind, 10), spec, m)} {_pad(one_line(row.name), name_w)} {_style(_pad(st, 13), st_spec, m, bold=st in ('running', 'failed', 'needs collect'))} {_pad(one_line(row.elapsed), 7, right=True)}")
+            lines.append(f"{icon} {_style(_pad(kind, 10), spec, m)} {_pad(one_line(row.name), name_w)} {_style(_pad(st, 13), st_spec, m, bold=st in ('running', 'failed', 'needs collect'))} {_pad(elapsed, 7, right=True)}")
         else:
             lines.append(f"{icon} {_pad(one_line(row.name), name_w)} {_style(_pad(st, state_w), st_spec, m, bold=st in ('running', 'failed', 'needs collect'))}")
     if over:
@@ -532,6 +541,77 @@ def _paint_tty(out: TextIO, frame: str, rows: int) -> None:
     out.flush()
 
 
+_ESC_TIMEOUT = 0.05
+
+
+class _KeyParser:
+    def __init__(self) -> None:
+        self._state = "normal"
+        self._esc_at = 0.0
+
+    def feed(self, data: bytes, now: float) -> list[str]:
+        keys: list[str] = []
+        for byte in data:
+            if byte == 0x03:
+                self._state = "normal"
+                keys.append("\x03")
+                continue
+            if self._state == "esc" and now - self._esc_at > _ESC_TIMEOUT:
+                self._state = "normal"
+            if self._state == "normal":
+                if byte == 0x1B:
+                    self._state = "esc"
+                    self._esc_at = now
+                else:
+                    keys.append(chr(byte))
+            elif self._state == "esc":
+                if byte == 0x5B:  # '[' -> CSI
+                    self._state = "csi"
+                elif byte == 0x4F:  # 'O' -> SS3
+                    self._state = "ss3"
+                elif byte == 0x1B:
+                    self._esc_at = now
+                else:
+                    self._state = "normal"
+            elif self._state == "ss3":
+                if byte == 0x1B:
+                    self._state = "esc"
+                    self._esc_at = now
+                else:
+                    self._state = "normal"
+            elif self._state == "csi":
+                if 0x40 <= byte <= 0x7E:
+                    self._state = "normal"
+                elif 0x20 <= byte <= 0x3F:
+                    pass
+                elif byte == 0x1B:
+                    self._state = "esc"
+                    self._esc_at = now
+                else:
+                    self._state = "normal"
+        return keys
+
+
+def _stream_encoding(out: TextIO) -> str:
+    enc = getattr(out, "encoding", None)
+    if isinstance(enc, str) and enc.strip():
+        return enc.strip()
+    return locale.getpreferredencoding(False) or ""
+
+
+def _encode_safe(frame: str, encoding: str | None, width: int) -> str:
+    if not encoding:
+        return frame
+    try:
+        frame.encode(encoding)
+        return frame
+    except UnicodeEncodeError:
+        safe = frame.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        return "\n".join(_clip_ansi(line, width) for line in safe.split("\n"))
+    except LookupError:
+        return frame
+
+
 def run_tui(
     *, squad_dir: str | Path, mission_id: str | None, interval: float, once: bool,
     poll_fn: Callable[[str | None], TuiSnapshot], env: Mapping[str, str] | None = None,
@@ -544,15 +624,20 @@ def run_tui(
     out, inp = (sys.stdout if stdout is None else stdout), (sys.stdin if stdin is None else stdin)
     out_tty, in_tty = bool(getattr(out, "isatty", lambda: False)()), bool(getattr(inp, "isatty", lambda: False)())
     no_anim = environ.get("ASW_NO_ANIM") == "1"
+    out_encoding = _stream_encoding(out)
     opts = TuiOptions(
         color_mode=detect_color_mode(environ, is_tty=out_tty),
-        ascii_only=(environ.get("ASW_ASCII") == "1") or ("utf" not in (locale.getpreferredencoding(False) or "").lower()),
+        ascii_only=(environ.get("ASW_ASCII") == "1") or ("utf" not in out_encoding.lower()),
         pinned_mission=mission_id, interval=float(interval), anim_fps=0.0 if no_anim else 4.0,
     )
 
     if once or not (out_tty and in_tty):
         cols, rows = _term_size(out)
-        out.write(render_tui_frame(poll_fn(opts.pinned_mission), width=cols, height=rows, frame_idx=0, options=opts) + "\n")
+        frame = _encode_safe(
+            render_tui_frame(poll_fn(opts.pinned_mission), width=cols, height=rows, frame_idx=0, options=opts),
+            out_encoding, cols,
+        )
+        out.write(frame + "\n")
         out.flush()
         return 0
 
@@ -593,7 +678,13 @@ def run_tui(
 
     def _paint(snap: TuiSnapshot, fidx: int) -> None:
         cols, rows = _term_size(out)
-        _paint_tty(out, render_tui_frame(snap, width=cols, height=rows, frame_idx=fidx, options=opts), rows)
+        frame = _encode_safe(
+            render_tui_frame(snap, width=cols, height=rows, frame_idx=fidx, options=opts),
+            out_encoding, cols,
+        )
+        _paint_tty(out, frame, rows)
+
+    key_parser = _KeyParser()
 
     try:
         for name, handler in (("SIGTERM", _set_flag("stop", None)), ("SIGHUP", _set_flag("stop", None)),
@@ -651,16 +742,19 @@ def run_tui(
                 continue
 
             dirty = False
-            if sig_state["resize"] or sig_state["resume"]:
-                sig_state["resize"] = sig_state["resume"] = False
+            if sig_state["resume"]:
+                sig_state["resume"] = False
+                _enter()
+                dirty = True
+            if sig_state["resize"]:
+                sig_state["resize"] = False
                 dirty = True
 
             if fd in readable:
                 data = os.read(fd, 64)
                 if not data:
                     return 0
-                for byte in data:
-                    ch = chr(byte)
+                for ch in key_parser.feed(data, time.monotonic()):
                     if ch in ("q", "Q", "\x03"):
                         return 0
                     if ch == " ":
