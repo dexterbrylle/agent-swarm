@@ -2415,3 +2415,88 @@ def test_d8_snapshot_builds_only_newest_200_event_lines(tmp_path):
     shown = sum(f"EVT-{index:03d}" in frame for index in range(1, 250))
     assert shown > 0
     assert f"+{250 - shown} more" in frame, frame
+
+
+_PTY_STALE_CONT_CHILD = r"""
+import sys, time
+from asw import tui
+
+SNAP = tui.TuiSnapshot(
+    mode="active", reason="", mission_id="m1", status="ACTIVE", playbook="",
+    objective="stale cont", wave=1, next_action="Next: asw finish",
+    checks_done=0, checks_total=0, gates=(("G1", "ok"), ("G2", "ok")),
+    workers=(tui.WorkerRow("coder", "worker", "running", False, "m", "00:01", "1k"),),
+    events=(), result_path="", result_ready=False, event_count=1, has_running=False,
+)
+calls = 0
+
+
+def poll(_):
+    global calls
+    calls += 1
+    if calls == 2:
+        sys.stdout.write("IN_SLOW_POLL")
+        sys.stdout.flush()
+        time.sleep(1.5)
+    return SNAP
+
+
+sys.exit(tui.run_tui(squad_dir=".", mission_id=None, interval=0.05, once=False, poll_fn=poll))
+"""
+
+
+def test_g1_sigcont_before_ctrl_z_during_slow_poll_still_stops():
+    with _pty_child(_PTY_STALE_CONT_CHILD) as (master, slave, before, proc):
+        buf = bytearray()
+        _read_until(master, buf, lambda b: b"IN_SLOW_POLL" in b and b"\x1b[?1049h" in b
+                    and b"\x1b[?2026l" in b, 5.0, "slow poll entry")
+        entries = buf.count(b"\x1b[?1049h")
+        leaves = buf.count(b"\x1b[?1049l")
+        paints = buf.count(b"\x1b[?2026l")
+        os.kill(proc.pid, signal.SIGCONT)
+        time.sleep(0.2)
+        os.kill(proc.pid, signal.SIGTSTP)
+
+        deadline = time.monotonic() + 4.0
+        stopped = None
+        while time.monotonic() < deadline:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+            if pid == proc.pid:
+                stopped = status
+                break
+            ready, _, _ = select.select([master], [], [], 0.02)
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    buf.extend(chunk)
+        assert stopped is not None and os.WIFSTOPPED(stopped), (
+            "child did not stop on Ctrl-Z after a stale SIGCONT during a slow poll")
+
+        drain_deadline = time.monotonic() + 0.3
+        while time.monotonic() < drain_deadline:
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+        assert buf.count(b"\x1b[?1049l") > leaves, "screen was not restored before stopping"
+        assert buf.count(b"\x1b[?1049h") == entries, (
+            "child re-entered the alternate screen instead of stopping after Ctrl-Z")
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+        stop_leaves = buf.count(b"\x1b[?1049l")
+
+        os.kill(proc.pid, signal.SIGCONT)
+        _read_until(master, buf, lambda b: b.count(b"\x1b[?1049h") > entries
+                    and b.count(b"\x1b[?2026l") > paints, 3.0, "re-entry after SIGCONT")
+        os.write(master, b"q")
+        _read_until(master, buf, lambda b: b.count(b"\x1b[?1049l") > stop_leaves, 5.0,
+                    "final leave")
+        assert _wait_exit(proc, 5.0) == 0

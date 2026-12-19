@@ -743,8 +743,12 @@ def run_tui(
         finally:
             sig_state["in_poll"] = False
 
+    def _on_tstp(signum: int, _frame: Any) -> None:
+        sig_state["resume"] = False
+        _set_flag("suspend", True)(signum, _frame)
+
     orphaned = _job_control_orphaned()
-    on_tstp: Any = signal.SIG_IGN if orphaned else _set_flag("suspend", True)
+    on_tstp: Any = signal.SIG_IGN if orphaned else _on_tstp
 
     def _enter() -> None:
         tty.setcbreak(fd)
