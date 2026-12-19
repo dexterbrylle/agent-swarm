@@ -2019,7 +2019,7 @@ def test_b6_mission_elapsed_in_header_and_frozen_when_finished(tmp_path):
     frame = tui.render_tui_frame(snap, width=60, height=12,
                                  options=tui.TuiOptions(color_mode="none", show_events=False))
     line = frame.split("\n")[1]
-    assert line.rstrip().endswith("wave 2  elapsed: 00:05  0 running  0 done  0 failed"), line
+    assert line.rstrip().endswith("wave 2 elapsed: 00:05  0 running  0 done  0 failed"), line
 
     finished_times = iter(["2026-12-19T07:00:00Z", "2026-12-19T08:01:05Z"])
     done = LedgerStore.init(tmp_path / "done", clock=lambda: next(finished_times))
@@ -2754,3 +2754,106 @@ def test_log_viewer_follows_mission_switch_with_worker_selected(tmp_path, monkey
     assert all(call in {("a", "cedar"), ("b", "delta")} for call in after), after
     assert calls[calls.index(("b", "delta")):] == [("b", "delta")] * len(calls[calls.index(("b", "delta")):])
     assert "> delta" in marks["final"] and "Traceback" not in marks["final"]
+
+
+def _log_switch_run(monkeypatch, snaps, log_fn, driver_body, keys=b""):
+    size = {"dims": (80, 24)}
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size(size["dims"]))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    state = {"done": False}
+
+    def driver():
+        try:
+            driver_body(out, size, state, write_fd)
+        finally:
+            os.kill(os.getpid(), signal.SIGINT)
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=0.1, once=False,
+                           log_fn=log_fn, poll_fn=snaps, env={"TERM": "xterm-256color", "ASW_NO_ANIM": "1"},
+                           stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    return code, out, state
+
+
+def test_m1_resize_during_log_read_never_paints_old_mission_log(monkeypatch, fake_termios):
+    state = {"switch": False, "reading": False}
+    snap_a = _snapshot(mission_id="mission-a", objective="OBJ_A", workers=(_worker("alpha", "worker"),))
+    snap_b = _snapshot(mission_id="mission-b", objective="OBJ_B", workers=(_worker("alpha", "worker"),))
+
+    def poll(_):
+        return snap_b if state["switch"] else snap_a
+
+    def log_fn(_index):
+        if state["switch"]:
+            state["reading"] = True
+            time.sleep(1.0)
+            return ("LOG_OF_B",)
+        return ("LOG_OF_A",)
+
+    def body(out, size, _state, _write_fd):
+        _wait_until(lambda: "LOG_OF_A" in out.latest_text(), 3.0, "mission A log")
+        state["switch"] = True
+        _wait_until(lambda: state["reading"], 3.0, "slow read of B")
+        before = len(out.raw_frames())
+        size["dims"] = (70, 20)
+        os.kill(os.getpid(), signal.SIGWINCH)
+        _wait_until(lambda: len(out.raw_frames()) > before, 0.5, "resize repaint")
+        state["frame"] = out.latest_text()
+
+    code, _out, _s = _log_switch_run(monkeypatch, poll, log_fn, body)
+    assert code == 0
+    assert "OBJ_B" in state["frame"] and "LOG_OF_A" not in state["frame"], state["frame"]
+
+
+def test_m2_resize_during_next_worker_log_read_keeps_queued_scroll(monkeypatch, fake_termios):
+    state = {"slow": False, "reading": False}
+    snap = _snapshot(workers=(_worker("alpha", "worker"), _worker("beta", "worker")))
+
+    def log_fn(index):
+        if index == 1:
+            if state["slow"]:
+                state["reading"] = True
+                time.sleep(1.0)
+            return tuple(f"BETA_LINE_{n}" for n in range(60))
+        return ("ALPHA_ONLY",)
+
+    def body(out, size, _state, write_fd):
+        _wait_until(lambda: "ALPHA_ONLY" in out.latest_text(), 3.0, "alpha log")
+        os.write(write_fd, b"\r")
+        _wait_until(lambda: "[Enter] back" in out.latest_text(), 3.0, "expanded log")
+        state["slow"] = True
+        os.write(write_fd, b"\tk")
+        _wait_until(lambda: state["reading"], 3.0, "slow read of beta")
+        before = len(out.raw_frames())
+        size["dims"] = (70, 16)
+        os.kill(os.getpid(), signal.SIGWINCH)
+        _wait_until(lambda: len(out.raw_frames()) > before, 0.5, "resize repaint")
+        _wait_until(lambda: "BETA_LINE_59" in out.latest_text() or "History" in out.latest_text(), 3.0, "beta log")
+        state["frame"] = out.latest_text()
+
+    code, _out, _s = _log_switch_run(monkeypatch, lambda _: snap, log_fn, body)
+    assert code == 0
+    assert "History" in state["frame"], state["frame"]
+
+
+def test_m3_many_events_do_not_push_a_worker_out_of_the_table():
+    workers = tuple(_worker(f"w{n:02d}", "worker") for n in range(25))
+    events = _events(*[("worker", "w00", f"event {n}") for n in range(200)])
+    snap = dataclasses.replace(_snapshot(workers=workers, events=events), event_count=200)
+    frame = _plain(tui.render_tui_frame(snap, width=100, height=36, options=tui.TuiOptions()))
+    assert "w18" in frame, frame
+
+
+def test_m4_second_header_line_fits_at_width_60_with_long_elapsed():
+    workers = (_worker("a", "worker", animating=True), _worker("b", "worker", state="done"),
+               _worker("c", "worker", state="failed"))
+    snap = dataclasses.replace(_snapshot(workers=workers), elapsed="01:01:05")
+    rows = _plain(tui.render_tui_frame(snap, width=60, height=24, options=tui.TuiOptions())).splitlines()
+    assert rows[1].rstrip().endswith("1 failed"), rows[1]

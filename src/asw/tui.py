@@ -554,7 +554,7 @@ def render_tui_frame(
         running = sum(row.animating for row in snapshot.workers)
         done = sum(row.state == "done" for row in snapshot.workers)
         failed = sum(row.state == "failed" for row in snapshot.workers)
-        meta = f"wave {snapshot.wave}  elapsed: {elapsed}{flags}  {running} running  {done} done  {failed} failed"
+        meta = f"wave {snapshot.wave} elapsed: {elapsed}{flags}  {running} running  {done} done  {failed} failed"
         header = [
             f"{_gradient(emb[0], m, bold=True)}  {_gradient('agent-swarm', m, bold=True)}  {_watch_clip(mission, max(0, bw - 15 - len(badge)))}  {_style(badge, badge_spec, m, bold=True)}",
             f"{_gradient(emb[1], m, bold=True)}  {_watch_clip(meta, bw)}",
@@ -591,7 +591,7 @@ def render_tui_frame(
         log_budget = max(3, body // 3) + int(h >= 18)
         body -= log_budget
     if opts.show_events and w >= 60 and body >= 5:
-        w_need, e_need = 1 + max(1, len(snapshot.workers)), 1 + max(1, len(snapshot.events))
+        w_need, e_need = 1 + max(1, len(snapshot.workers)), 1 + min(8, max(1, len(snapshot.events)))
         w_budget = min(w_need, max(3, body - min(e_need, max(2, body // 3))))
         e_budget = body - w_budget
     else:
@@ -788,7 +788,7 @@ def run_tui(
                                 "in_poll": False, "painting": False}
     prev_handlers: dict[int, Any] = {}
     sigint = getattr(signal, "SIGINT", None)
-    last_painted: dict[str, Any] = {"snap": None, "fidx": 0}
+    last_painted: dict[str, Any] = {"snap": None, "fidx": 0, "owner": None}
 
     class _PollInterrupted(BaseException):
         pass
@@ -858,7 +858,7 @@ def run_tui(
     def _paint(snap: TuiSnapshot, fidx: int) -> None:
         last_painted["snap"], last_painted["fidx"] = snap, fidx
         cols, rows = _term_size(out)
-        if opts.scroll:
+        if opts.scroll and opts.log:
             visible = max(1, rows - 2)
             available = len(_wrapped_tail(opts.log, cols, visible + opts.scroll))
             opts.scroll = min(opts.scroll, max(0, available - visible))
@@ -897,6 +897,9 @@ def run_tui(
             opts.selected = min(max(0, opts.selected), len(snapshot.workers) - 1)
             # A signal while the log is read must repaint this snapshot, never one from before the switch.
             last_painted["snap"] = snapshot
+            owner = (snapshot.mission_id, snapshot.workers[opts.selected].name)
+            if owner != last_painted["owner"]:
+                last_painted["owner"], opts.log, opts.preview = owner, (), ()
             tail = _call_slow(lambda: log_fn(opts.selected))
         if tail != opts.log:
             opts.log = tail
