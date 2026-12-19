@@ -1805,23 +1805,22 @@ def test_fix11_large_escape_burst_does_not_toggle_ascii(monkeypatch, fake_termio
 
     def slow_poll(_):
         polls["count"] += 1
-        if polls["count"] >= 2:
+        if polls["count"] == 2:
+            # 22 up-arrows = 66 bytes: a 64-byte read ends on ESC, then the next poll sleeps 80ms.
+            os.write(write_fd, b"\x1b[A" * 22)
+        elif polls["count"] >= 3:
             time.sleep(0.08)
         return snap
 
     def driver():
         try:
-            _wait_until(lambda: len(out.raw_frames()) >= 1, 2.0, "initial paint")
-            # 22 up-arrow sequences = 66 bytes (> 64); split at 64 leaves trailing ESC before an 80ms poll.
-            os.write(write_fd, b"\x1b[A" * 22)
-            start_polls = polls["count"]
-            _wait_until(lambda: polls["count"] >= start_polls + 2, 2.0, "polls after escape burst")
+            _wait_until(lambda: polls["count"] >= 5, 2.0, "polls after escape burst")
         finally:
             os.write(write_fd, b"q")
 
     thread, errors = _start_driver(driver)
     try:
-        code = tui.run_tui(squad_dir=".", mission_id=None, interval=0.01, once=False,
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=0.0001, once=False,
                            poll_fn=slow_poll, env={"TERM": "xterm-256color"},
                            stdout=out, stdin=_FakeTTYIn(read_fd))
     finally:
