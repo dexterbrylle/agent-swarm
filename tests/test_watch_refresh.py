@@ -55,7 +55,7 @@ def test_watch_follows_current_and_falls_back_to_latest_init(tmp_path):
     frames = watch(tmp_path, lambda: current.write_text("missing"), current.unlink,
                    lambda: store.append("c", EventType.MISSION_INIT, {"objective": "third"}))
     assert "first" in frames[0] and "Unknown mission" in frames[1]
-    assert "second" in frames[2] and "third" in frames[3]
+    assert "second" in frames[2] and "second" in frames[3]
 
 
 @pytest.mark.parametrize("in_place", [True, False])
@@ -94,6 +94,100 @@ def test_watch_neutralizes_terminal_controls(tmp_path):
     store.append("m", EventType.WORKER_SPAWNING, {"harness": escape, "provider_family": escape}, "coder")
     frame, = watch(tmp_path)
     assert all(c.isprintable() or c == "\n" for c in frame)
+
+
+def test_b3_unpinned_watch_keeps_shown_mission_until_current_changes(tmp_path):
+    store = LedgerStore.init(tmp_path)
+    store.append("a", EventType.MISSION_INIT, {"objective": "mission A"})
+    store.append("b", EventType.MISSION_INIT, {"objective": "mission B newer"})
+    current = tmp_path / "current"
+    current.write_text("a")
+    frames = watch(tmp_path, current.unlink,
+                   lambda: store.append("a", EventType.DECISION),
+                   lambda: current.write_text("b"))
+    assert "mission A" in frames[0]
+    assert "mission A" in frames[1] and "mission B newer" not in frames[1]
+    assert "mission A" in frames[2] and "mission B newer" not in frames[2]
+    assert "mission B newer" in frames[3] and "mission A" not in frames[3]
+
+
+@pytest.mark.parametrize("remove_current", [True, False])
+def test_b3_watch_recovers_when_replacement_lacks_shown_mission(tmp_path, remove_current):
+    store = LedgerStore.init(tmp_path / "squad")
+    store.append("a", EventType.MISSION_INIT, {"objective": "old A"})
+    (store.squad_dir / "current").write_text("a")
+    other = LedgerStore.init(tmp_path / "other")
+    other.append("x", EventType.MISSION_INIT, {"objective": "replacement X"})
+
+    def replace():
+        other.db_path.replace(store.db_path)
+
+    first = (lambda: (store.squad_dir / "current").unlink()) if remove_current else (lambda: None)
+    frames = watch(store.squad_dir, first, replace)
+    assert "old A" in frames[0] and "old A" in frames[1]
+    assert "replacement X" in frames[2] and "Unknown mission" not in frames[2]
+
+
+@pytest.mark.parametrize("view", ["plain", "tui"])
+@pytest.mark.parametrize("mode", ["once", "continuous"])
+def test_b4_clean_closed_ledger_reads_create_no_files(tmp_path, capsys, monkeypatch, view, mode):
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad, clock=lambda: "2026-01-01T00:00:00Z")
+    store.append("m", EventType.MISSION_INIT, {"objective": "read only"})
+    before = store.db_path.read_bytes()
+    flags = ["watch", *(["--render-tui"] if view == "tui" else []), "--squad-dir", str(squad)]
+    if mode == "once":
+        assert cli.main([*flags, "--once"]) == 0
+    elif view == "tui":
+        from asw import tui
+
+        def fake_run(**kwargs):
+            for _ in range(2):
+                kwargs["poll_fn"](kwargs.get("mission_id"))
+            return 0
+
+        monkeypatch.setattr(tui, "run_tui", fake_run)
+        assert cli.main([*flags, "--interval", "0.01"]) == 0
+    else:
+        calls = []
+
+        def stop(_):
+            calls.append(1)
+            if len(calls) >= 2:
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(cli.time, "sleep", stop)
+        assert cli.main([*flags, "--interval", "0.01"]) == 0
+    capsys.readouterr()
+    assert sorted(path.name for path in squad.iterdir()) == ["ledger.db"]
+    assert store.db_path.read_bytes() == before
+
+
+def test_b4_continuous_watch_sees_open_wal_and_checkpointed_events(tmp_path):
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: "2026-01-01T00:00:00Z")
+    store.append("m", EventType.MISSION_INIT, {"objective": "wal"})
+    writer = {}
+
+    def open_writer():
+        conn = store.connect()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO events (mission_id, event_type, role, timestamp, payload_json) VALUES (?,?,?,?,?)",
+            ("m", "worker_spawning", "coder", "2026-01-01T00:00:01Z", '{"model":"wal-open"}'),
+        )
+        conn.execute("COMMIT")
+        writer["conn"] = conn
+        assert (store.db_path.parent / "ledger.db-wal").exists()
+
+    def close_writer():
+        writer["conn"].close()
+        assert not (store.db_path.parent / "ledger.db-wal").exists()
+
+    frames = watch(store.squad_dir, open_writer, close_writer,
+                   lambda: store.append("m", EventType.WORKER_FAIL, {"reason": "closed"}, "coder"))
+    assert "wal-open" in frames[1]
+    assert "wal-open" in frames[2]
+    assert "Next: failed coder" in frames[3]
 
 
 def test_viewer_never_recreates_disappearing_database(tmp_path):
