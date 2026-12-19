@@ -157,10 +157,10 @@ def test_karpathy_doctrine_exists_and_is_linked():
 def test_agentswarm_config_has_models_for_every_role_and_provider():
     config = load_config(ROOT / "agentswarm.toml")
     defaults = {
-        "lead": ("anthropic", "high"),
+        "lead": ("anthropic", "medium"),
         "scout": ("anthropic", "medium"),
-        "worker": ("pi", "high"),
-        "challenger": ("google", "high"),
+        "worker": ("openai", "high"),
+        "challenger": ("google", "medium"),
         "judge": ("google", "high"),
     }
     strongest = {
@@ -181,9 +181,17 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
         assert (role_config["provider_family"], role_config["effort"]) == (provider, effort)
         assert "model" not in role_config  # one source of truth: the per-provider table
         expected = fast if role == "scout" else strongest
-        assert {family: entry for family, entry in role_config["models"].items()} == {
-            family: {"model": model} for family, model in expected.items()
-        }
+        entries = {family: {"model": model} for family, model in expected.items()}
+        if role == "worker":
+            entries["openai"]["effort"] = "low"
+        if role == "challenger":
+            entries["google"]["model"] = "gemini-4-neon-medium"
+        assert role_config["models"] == entries
+    assert config["roles"]["reviewer"] == {
+        "provider_family": "google",
+        "effort": "medium",
+        "models": {"google": {"model": "gemini-4-neon-medium"}},
+    }
 
 
 def test_agentswarm_uses_native_harnesses_and_herdr_defaults():

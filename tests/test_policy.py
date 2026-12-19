@@ -45,7 +45,7 @@ def test_resolve_role_model_uses_provider_settings(role, provider):
     config = load_config(ROOT / "agentswarm.toml")
     settings = config["roles"][role]["models"][provider]
     assert resolve_role_model(role, f" {provider.upper()} ", config=config) == (
-        provider, settings["model"], config["roles"][role]["effort"],
+        provider, settings["model"], settings.get("effort", config["roles"][role]["effort"]),
     )
 
 
@@ -75,7 +75,7 @@ def test_resolve_role_model_overrides_take_precedence():
         "openai", "custom", "",
     )
     assert resolve_role_model("worker", "openai", effort_override="max") == ("openai", "gpt-6.2-sol", "max")
-    assert resolve_role_model("worker", "openai", model_override="custom") == ("openai", "custom", "high")
+    assert resolve_role_model("worker", "openai", model_override="custom") == ("openai", "custom", "low")
 
 
 def test_resolve_role_model_supports_legacy_role_defaults():
@@ -93,7 +93,7 @@ def test_resolve_role_model_supports_legacy_role_defaults():
 def test_resolve_role_model_allows_a_decoupled_harness_but_rejects_unknown_ones():
     config = load_config(ROOT / "agentswarm.toml")
     config["harnesses"]["openai"] = "pi"
-    assert resolve_role_model("worker", "openai", config=config) == ("openai", "gpt-6.2-sol", "high")
+    assert resolve_role_model("worker", "openai", config=config) == ("openai", "gpt-6.2-sol", "low")
     config["harnesses"]["openai"] = "bogus"
     with pytest.raises(ValueError, match="Unknown harness: bogus"):
         resolve_role_model("worker", "openai", config=config)
@@ -102,7 +102,7 @@ def test_resolve_role_model_allows_a_decoupled_harness_but_rejects_unknown_ones(
 def test_build_worker_policy_resolves_configured_model_and_effort():
     policy = build_worker_policy("worker", "codebase_write", "openai", model=None)
     assert (policy.provider_family, policy.harness, policy.model, policy.effort) == (
-        "openai", "codex", "gpt-6.2-sol", "high",
+        "openai", "codex", "gpt-6.2-sol", "low",
     )
     policy = build_worker_policy("coder", "codebase_write", "google", role_profile="worker", effort="max")
     assert (policy.role, policy.model, policy.effort) == ("coder", "gemini-4-neon-high", "max")

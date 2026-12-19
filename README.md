@@ -80,7 +80,7 @@ asw audit                                          # read-only report over every
 
 ## Configuration: `agentswarm.toml`
 
-Each role (`lead`, `scout`, `worker`, `challenger`, `judge`) sets a default provider and effort under `[roles.<role>]` and pins one model per provider under `[roles.<role>.models.<provider>]`. Scouts get the fast model; every other role gets the strongest.
+Each role profile sets a default provider and effort under `[roles.<role>]`. Each configured provider pins a model and can override the effort under `[roles.<role>.models.<provider>]`. Workers default to Codex at low effort. Use `--provider pi` for DeepSeek workers. The `challenger` and `reviewer` profiles default to Gemini Neon at medium effort.
 
 | Provider | CLI | Strongest / fast | Runtime guard |
 | --- | --- | --- | --- |

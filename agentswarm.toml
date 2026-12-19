@@ -17,15 +17,14 @@ google = "agy"
 pi = "pi"
 
 # --- Roles ----------------------------------------------------------------------
-# Each role names its default provider and one effort for every provider.
+# Each role names its default provider and effort. Model entries can override effort.
 # Rules that keep this file strong and reproducible:
-#   - Every role except scout uses each vendor's strongest model; scouts use its fast model.
 #   - Every model is pinned. No "default", so a spawn resolves the same on every machine,
 #     whatever each CLI's own settings say.
 #   - A provider family runs only its own vendor's models, so I7 cross-vendor checks hold.
 #     pi runs DeepSeek.
-#   - Default author (worker: pi/DeepSeek) and default reviewers (challenger, judge:
-#     google) are different vendors, and both differ from the lead (anthropic).
+#   - Workers default to Codex and can use DeepSeek via Pi with --provider pi.
+#     The lead uses Anthropic and reviewers default to Google.
 #
 #               anthropic          openai         google                    pi
 #   strongest   claude-opus-5-5    gpt-6.2-sol    gemini-4-neon-high        deepseek/deepseek-v4-pro
@@ -33,26 +32,30 @@ pi = "pi"
 
 [roles.lead]
 provider_family = "anthropic"
-effort = "high"
+effort = "medium"
 
 [roles.scout]
 provider_family = "anthropic"
 effort = "medium"
 
 [roles.worker]
-provider_family = "pi"
+provider_family = "openai"
 effort = "high"
 
 [roles.challenger]
 provider_family = "google"
-effort = "high"
+effort = "medium"
+
+[roles.reviewer]
+provider_family = "google"
+effort = "medium"
 
 [roles.judge]
 provider_family = "google"
 effort = "high"
 
 [panels]
-arena = ["anthropic", "openai", "pi"]
+arena = ["anthropic", "openai", "google"]
 arena_judge = ["google", "anthropic", "openai"]
 interrogate = ["anthropic", "openai", "google"]
 
@@ -111,6 +114,7 @@ model = "claude-opus-5-5"
 
 [roles.worker.models.openai]
 model = "gpt-6.2-sol"
+effort = "low"
 
 [roles.worker.models.google]
 model = "gemini-4-neon-high"
@@ -125,10 +129,13 @@ model = "claude-opus-5-5"
 model = "gpt-6.2-sol"
 
 [roles.challenger.models.google]
-model = "gemini-4-neon-high"
+model = "gemini-4-neon-medium"
 
 [roles.challenger.models.pi]
 model = "deepseek/deepseek-v4-pro"
+
+[roles.reviewer.models.google]
+model = "gemini-4-neon-medium"
 
 [roles.judge.models.anthropic]
 model = "claude-opus-5-5"
