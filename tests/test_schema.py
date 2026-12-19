@@ -297,7 +297,7 @@ def test_pyproject_uses_only_setuptools_to_build():
     tomllib = pytest.importorskip("tomllib")
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["build-system"] == {
-        "requires": ["setuptools"],
+        "requires": ["setuptools>=77"],
         "build-backend": "setuptools.build_meta",
     }
     assert "hatch" not in pyproject["tool"]

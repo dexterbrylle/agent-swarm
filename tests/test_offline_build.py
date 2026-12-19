@@ -76,8 +76,32 @@ def test_wheel_and_sdist_have_identical_asw_files(distributions):
 def test_release_metadata():
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
-    assert project["version"] == "0.4.0.dev0"
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    package = next(p for p in lock["package"] if p["name"] == project["name"])
+    assert project["version"] == package["version"]
     assert project["description"]
     assert project["readme"] == "README.md"
     assert project["license"] == "MIT"
     assert project["urls"].keys() >= {"Homepage", "Repository", "Issues"}
+
+
+def test_sdist_contains_checkout_files_and_schema_runs(distributions, tmp_path):
+    sdist, _ = distributions
+    with tarfile.open(sdist) as archive:
+        archive.extractall(tmp_path, filter="data")
+    root = next(tmp_path.iterdir())
+    for name in ("pyproject.toml", "README.md", "LICENSE", "agentswarm.toml",
+                 "doctrine", "skills/agent-swarm-skill", "src", "tests", "examples"):
+        source = ROOT / name
+        files = [source] if source.is_file() else [p for p in source.rglob("*") if p.is_file()]
+        files = [p for p in files if "__pycache__" not in p.parts and p.suffix != ".pyc"]
+        assert files, name
+        for path in files:
+            assert (root / path.relative_to(ROOT)).read_bytes() == path.read_bytes()
+    for path in root.rglob("*"):
+        assert not ({".venv", ".agent-swarm", "dist", "build", "__pycache__"} & set(path.relative_to(root).parts))
+        assert path.suffix != ".pyc"
+    env = {**os.environ, "PYTHONPATH": f"{root / 'src'}:{root / 'tests'}"}
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/test_schema.py", "--tb=short"],
+                            cwd=root, env=env, capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stdout + result.stderr
