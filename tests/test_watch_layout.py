@@ -46,7 +46,8 @@ def test_w1_terminal_frames(ledger, monkeypatch, tty, once):
             raise KeyboardInterrupt
 
     monkeypatch.setattr(cli.time, "sleep", tick)
-    assert cli.main(["watch", "--squad-dir", str(ledger.squad_dir), *(["--once"] if once else [])]) == 0
+    assert cli.main(["watch", "--no-render-tui", "--squad-dir", str(ledger.squad_dir),
+                     *(["--once"] if once else [])]) == 0
     output = out.getvalue()
     if tty and not once:
         assert output.count("\x1b[H") == output.count("\x1b[J") == 2
@@ -200,3 +201,33 @@ def test_r2_narrow_terminal(ledger, width):
     ledger.append("m", EventType.WORKER_SPAWNING, {}, "worker")
     out = cli.render_dashboard(cli.mission_state(ledger.events("m")), NOW, width=width)
     assert all(sum(cli._watch_char_width(c) for c in line) <= width for line in out.splitlines())
+
+
+@pytest.mark.parametrize("command", [["watch"], ["status", "--watch"]])
+@pytest.mark.parametrize("flags,out_tty,in_tty,tui", [
+    ([], True, True, True),
+    ([], False, True, False),
+    ([], True, False, False),
+    (["--once"], True, True, False),
+    (["--no-render-tui"], True, True, False),
+    (["--render-tui", "--once"], False, False, True),
+])
+def test_tui_is_the_default_only_in_a_terminal(ledger, monkeypatch, command, flags, out_tty, in_tty, tui):
+    class Stream(StringIO):
+        def __init__(self, tty):
+            super().__init__()
+            self.tty = tty
+
+        def isatty(self):
+            return self.tty
+
+    def stop(_):
+        raise KeyboardInterrupt
+
+    used = []
+    monkeypatch.setattr(cli.sys, "stdout", Stream(out_tty))
+    monkeypatch.setattr(cli.sys, "stdin", Stream(in_tty))
+    monkeypatch.setattr(cli.time, "sleep", stop)
+    monkeypatch.setattr(cli, "_watch_tui", lambda args: used.append(args) or 0)
+    assert cli.main([*command, *flags, "--squad-dir", str(ledger.squad_dir)]) == 0
+    assert bool(used) is tui

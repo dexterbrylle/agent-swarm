@@ -1838,7 +1838,10 @@ def _watch_tui(args: argparse.Namespace) -> int:
 def cmd_watch(args: argparse.Namespace) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise ValueError("--interval must be positive and finite")
-    if getattr(args, "render_tui", False):
+    tui = args.render_tui
+    if tui is None:  # pipes and --once keep the plain text that scripts read
+        tui = not args.once and sys.stdin.isatty() and sys.stdout.isatty()
+    if tui:
         return _watch_tui(args)
     path = Path(args.squad_dir) / DB_NAME
     identity = previous = None
@@ -3157,8 +3160,8 @@ def _build_parser() -> argparse.ArgumentParser:
     status.add_argument("--watch", action="store_true", help="a live dashboard")
     status.add_argument("--interval", type=float, default=1.0)
     status.add_argument("--once", action="store_true")
-    status.add_argument("--render-tui", action="store_true",
-                        help="with --watch, render the persistent animated TUI")
+    status.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
+                        help="with --watch, use the animated TUI (default in a terminal)")
     status.add_argument("--write-resume", action="store_true")
     status.add_argument("--inline-caps", action="store_true",
                         help="cap worker summaries at 2,000 characters each and 6,000 in all; spill the rest")
@@ -3199,7 +3202,8 @@ def _build_parser() -> argparse.ArgumentParser:
     watch = add("watch", cmd_watch, "show a live dashboard", mission="given", squad="lenient")
     watch.add_argument("--interval", type=float, default=1.0)
     watch.add_argument("--once", action="store_true")
-    watch.add_argument("--render-tui", action="store_true", help="render the persistent animated TUI")
+    watch.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
+                       help="use the animated TUI (default in a terminal)")
 
     scrub = add("scrub", cmd_scrub, None, mission="none", squad="lenient")
     scrub.add_argument("--file")
