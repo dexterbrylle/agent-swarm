@@ -1059,3 +1059,271 @@ def test_identity_color_modes_and_no_color():
         frame = tui.render_tui_frame(snapshot, width=100, height=24,
                                      options=tui.TuiOptions(color_mode=mode))
         assert "\x1b" not in frame
+
+
+# --- Regression tests: F1..F5 ----------------------------------------------
+
+
+def test_fix1_escape_sequences_ignored_and_plain_keys_work(monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    snap = _snapshot(workers=(_worker("coder", "worker", state="done"),), has_running=False)
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+
+    def driver():
+        try:
+            _wait_until(lambda: len(out.raw_frames()) >= 1, 2.0, "initial paint")
+            # CSI arrow, SGR mouse wheel, SS3, ESC+char, and several in one read followed by Space.
+            os.write(write_fd, b"\x1b[A\x1b[<64;10;10M\x1bOA\x1bOP\x1ba\x1bm ")
+            _wait_until(lambda: "[PAUSED]" in out.latest_text(), 2.0, "pause after escape burst")
+            latest = out.latest_text()
+            assert "[a] ascii" in latest, f"escape sequence toggled ASCII mode: {latest!r}"
+            assert "[PIN]" not in latest, f"mouse wheel toggled pin: {latest!r}"
+            # Plain 'q' immediately after a CSI sequence still quits.
+            os.write(write_fd, b"\x1b[Bq")
+        except BaseException:
+            os.write(write_fd, b"q")
+            raise
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=30.0, once=False,
+                           poll_fn=lambda _: snap, env={"TERM": "xterm-256color"},
+                           stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+
+
+def test_fix1_split_sequences_and_lone_esc_no_idle_wakeup(monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    snap = _snapshot(workers=(_worker("coder", "worker", state="done"),), has_running=False)
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    polls: list[float] = []
+
+    def poll(_):
+        polls.append(time.monotonic())
+        return snap
+
+    def driver():
+        try:
+            _wait_until(lambda: len(out.raw_frames()) >= 1, 2.0, "initial paint")
+            # Split CSI across two reads: ESC then [A.
+            os.write(write_fd, b"\x1b")
+            time.sleep(0.01)
+            os.write(write_fd, b"[A")
+            # Split SGR mouse wheel across two reads.
+            os.write(write_fd, b"\x1b[<64;")
+            time.sleep(0.01)
+            os.write(write_fd, b"10;10M")
+            # Split SS3 across two reads.
+            os.write(write_fd, b"\x1bO")
+            time.sleep(0.01)
+            os.write(write_fd, b"A")
+            # Lone ESC must not add idle wakeups and must not swallow a later 'q'.
+            os.write(write_fd, b"\x1b")
+            quiet_until = time.monotonic() + 0.25
+            while time.monotonic() < quiet_until:
+                time.sleep(0.01)
+            assert len(out.raw_frames()) == 1, "escape/lone-ESC caused unexpected repaint"
+            assert len(polls) == 1, "lone ESC caused extra poll"
+            os.write(write_fd, b"q")
+        except BaseException:
+            os.write(write_fd, b"q")
+            raise
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=30.0, once=False,
+                           poll_fn=poll, env={"TERM": "xterm-256color"},
+                           stdout=out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    assert len(out.raw_frames()) == 1
+    assert len(polls) == 1
+
+
+def test_fix2_ascii_stream_subprocess_and_placeholders(tmp_path):
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad, clock=lambda: START)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "Ship café 界"})
+    store.append("m1", EventType.WORKER_SPAWNING, {}, "coder")
+    (squad / "current").write_text("m1")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(ROOT / "src"), env.get("PYTHONPATH", "")) if p)
+    env["PYTHONIOENCODING"] = "ascii"
+    done = subprocess.run(
+        [sys.executable, "-m", "asw.cli", "watch", "--render-tui", "--once", "--squad-dir", str(squad)],
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert all(ord(c) < 128 for c in done.stdout), f"non-ASCII leaked: {done.stdout!r}"
+    assert "Ship caf? ?" in done.stdout
+    assert "—" not in done.stdout
+    assert "[#]" in done.stdout
+    # Worker row with empty model/elapsed/tokens uses "-" placeholders in ASCII mode.
+    coder_row = next(line for line in done.stdout.splitlines() if "coder" in line and "[#]" in line)
+    assert coder_row.count(" -") >= 2, coder_row
+
+
+def test_fix2_stream_encoding_and_painting_path_and_width_bounds(monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((60, 14)))
+    combining_text = "e\u0301" * 70 + " café 界"
+    snap = _snapshot(
+        objective=combining_text,
+        workers=(tui.WorkerRow("coder", "worker", "done", False, "—", "—", "—"),),
+        events=(tui.EventLine("07:00:00", "lead", "lead", "RUN", combining_text),),
+        mode="finished", status="FINISHED",
+        result_path="/very/long/path/" + ("a" * 80) + "/result.json", result_ready=True,
+        has_running=False,
+    )
+
+    class _EncodedTTYOut(_FakeTTYOut):
+        def __init__(self, encoding: str, tty: bool = True):
+            super().__init__(tty=tty)
+            self.encoding = encoding
+
+        def write(self, text: str) -> int:
+            # Enforce strict stream encoding just like a real TextIOWrapper.
+            text.encode(self.encoding)
+            return super().write(text)
+
+    # 1. Stream encoding="ascii" overrides UTF-8 locale in both one-shot and interactive painting.
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    once_out = _EncodedTTYOut("ascii", tty=False)
+    assert tui.run_tui(squad_dir=".", mission_id=None, interval=1.0, once=True,
+                       poll_fn=lambda _: snap, env={"TERM": "dumb"},
+                       stdout=once_out, stdin=_FakeTTYIn(tty=False)) == 0
+    once_text = "".join(once_out.writes())
+    assert "—" not in once_text and "…" not in once_text and "..." in once_text
+    assert "?" in once_text
+    assert all(_display_width(line) <= 60 for line in once_text.rstrip("\n").split("\n"))
+
+    tty_out = _EncodedTTYOut("ascii", tty=True)
+    read_fd, write_fd = os.pipe()
+
+    def driver():
+        try:
+            _wait_until(lambda: len(tty_out.raw_frames()) >= 1, 2.0, "initial ascii paint")
+            # Toggle 'a' (unicode mode) on an ASCII stream: must still not raise UnicodeEncodeError.
+            os.write(write_fd, b"a")
+            _wait_until(lambda: len(tty_out.raw_frames()) >= 2, 2.0, "toggled paint on ascii stream")
+        finally:
+            os.write(write_fd, b"q")
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=30.0, once=False,
+                           poll_fn=lambda _: snap, env={"TERM": "xterm-256color"},
+                           stdout=tty_out, stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    for frame in tty_out.raw_frames():
+        rows = _painted_rows(frame)
+        assert all(_display_width(row) <= 60 for row in rows)
+
+    # 2. Stream encoding="utf-8" overrides ascii locale and stays byte-identical to UTF-8 render.
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "ascii")
+    utf_out = _EncodedTTYOut("utf-8", tty=False)
+    assert tui.run_tui(squad_dir=".", mission_id=None, interval=1.0, once=True,
+                       poll_fn=lambda _: snap, env={"TERM": "dumb"},
+                       stdout=utf_out, stdin=_FakeTTYIn(tty=False)) == 0
+    expected = tui.render_tui_frame(
+        snap, width=60, height=14, frame_idx=0,
+        options=tui.TuiOptions(color_mode="none", ascii_only=False),
+    ) + "\n"
+    assert "".join(utf_out.writes()) == expected
+
+
+@pytest.mark.parametrize("width", [60, 80, 100])
+@pytest.mark.parametrize("count", [1, 3])
+def test_fix3_one_row_worker_budget_shows_more_instead_of_header(width, count):
+    workers = tuple(_worker(f"coder-{i}", "worker", state="running") for i in range(count))
+    snap = _snapshot(workers=workers)
+    frame = tui.render_tui_frame(
+        snap, width=width, height=7, frame_idx=0,
+        options=tui.TuiOptions(color_mode="none", show_events=False),
+    )
+    lines = frame.split("\n")
+    assert len(lines) <= 7
+    assert all(_display_width(line) <= width for line in lines)
+    assert f"+{count} more" in frame, f"missing +{count} more in {width}x7 frame:\n{frame}"
+    assert "ROLE" not in frame, f"header shown instead of +{count} more:\n{frame}"
+
+
+def test_fix4_pty_sigstop_shell_reset_sigcont_reenters_and_quits():
+    with _pty_child() as (master, slave, before, proc):
+        buf = bytearray()
+        _read_until(master, buf, lambda b: b"\x1b[?1049h" in b and b"\x1b[?25l" in b
+                    and b"\x1b[?2026l" in b, 5.0, "entry")
+        assert termios.tcgetattr(slave) != before
+
+        # External SIGSTOP (uncatchable) + shell resetting terminal back to line mode.
+        os.kill(proc.pid, signal.SIGSTOP)
+        deadline = time.monotonic() + 5.0
+        stopped = None
+        while time.monotonic() < deadline:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+            if pid == proc.pid:
+                stopped = status
+                break
+            time.sleep(0.01)
+        assert stopped is not None and os.WIFSTOPPED(stopped), "child did not stop on SIGSTOP"
+
+        termios.tcsetattr(slave, termios.TCSADRAIN, before)
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+
+        os.kill(proc.pid, signal.SIGCONT)
+        _read_until(
+            master, buf,
+            lambda b: b.count(b"\x1b[?1049h") >= 2
+            and b.count(b"\x1b[?25l") >= 2
+            and b.count(b"\x1b[?2026l") >= 2,
+            5.0, "SIGCONT re-entry after SIGSTOP",
+        )
+        assert termios.tcgetattr(slave) != before, "cbreak not re-entered after SIGCONT"
+
+        # Single 'q' (no newline) must quit immediately in cbreak mode and restore original termios.
+        os.write(master, b"q")
+        _read_until(master, buf, lambda b: b"\x1b[?25h" in b and b"\x1b[?1049l" in b,
+                    5.0, "exit restore")
+        assert _wait_exit(proc, 5.0) == 0
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+
+
+def test_fix5_checklist_resolved_event_prefers_item_id_then_id(tmp_path):
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: START)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "Checklist test"})
+    store.append("m1", EventType.CHECKLIST_RESOLVED, {"item_id": "chk-item-42"}, "lead")
+    store.append("m1", EventType.CHECKLIST_RESOLVED, {"item_id": "chk-preferred", "id": "chk-ignored"}, "lead")
+    store.append("m1", EventType.CHECKLIST_RESOLVED, {"id": "chk-legacy-7"}, "lead")
+    store.append("m1", EventType.CHECKLIST_RESOLVED, {}, "lead")
+    events = store.events("m1")
+    state = cli.mission_state(events)
+    snap = tui.build_snapshot(
+        state, NOW, set(), spellings=[], events=events,
+        result_path=tmp_path / "result.json",
+        needs_collect_fn=cli._needs_collect,
+        age_seconds_fn=cli._age_seconds,
+    )
+    check_summaries = [ev.summary for ev in snap.events if ev.kind == "CHECK"]
+    assert check_summaries == ["chk-item-42", "chk-preferred", "chk-legacy-7", "checklist resolved"]
+    frame = tui.render_tui_frame(
+        snap, width=100, height=24, frame_idx=0,
+        options=tui.TuiOptions(color_mode="none", show_events=True),
+    )
+    assert "chk-item-42" in frame
+    assert "chk-preferred" in frame
+    assert "chk-legacy-7" in frame
+
