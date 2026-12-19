@@ -272,8 +272,8 @@ def test_cli_has_no_checkout_relative_lookups_or_pythonpath_injection():
 
 def test_launcher_runs_watch_with_the_current_interpreter_only(tmp_path):
     plan = cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)
-    assert plan["watch_argv"] == [sys.executable, "-m", "asw.cli", "watch", "--squad-dir",
-                                  str((tmp_path / ".agent-swarm").resolve())]
+    assert plan["watch_argv"] == [sys.executable, "-m", "asw.cli", "watch", "--render-tui",
+                                  "--squad-dir", str((tmp_path / ".agent-swarm").resolve())]
 
 
 @pytest.mark.parametrize(("lead", "provider", "model", "flags"), [

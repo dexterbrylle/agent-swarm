@@ -66,7 +66,7 @@ def test_l2_outside_executes_only_the_lead(launch, monkeypatch, capsys):
     assert cli.agent_swarm_main(["review retries", "--lead", "codex", "--squad-dir", str(squad_dir)]) == 0
     assert calls == [("codex", plan["lead_argv"])]
     captured = capsys.readouterr()
-    assert shlex.split(captured.err) == ["asw", "watch", "--squad-dir", str(squad_dir)]
+    assert shlex.split(captured.err) == ["asw", "watch", "--render-tui", "--squad-dir", str(squad_dir)]
     assert captured.out == ""
 
 
@@ -115,7 +115,7 @@ def test_l4_failed_pane_reports_fallback_and_execs_once(launch, monkeypatch, cap
     assert calls == [*pane_calls, plan["lead_argv"]]
     failure, command = capsys.readouterr().err.splitlines()
     assert reason in failure
-    assert shlex.split(command) == ["asw", "watch", "--squad-dir", str(squad_dir)]
+    assert shlex.split(command) == ["asw", "watch", "--render-tui", "--squad-dir", str(squad_dir)]
 
 
 def test_l5_dry_run_is_inert_and_help_lists_watch(launch, monkeypatch, capsys):
