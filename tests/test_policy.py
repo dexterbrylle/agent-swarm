@@ -54,7 +54,7 @@ def test_load_config_uses_bundled_defaults_outside_the_repo(tmp_path, monkeypatc
     assert not (tmp_path / "agentswarm.toml").exists()
     config = load_config()
     assert config["runtime"]["worktree_root"] == "~/.local/share/agent-swarm/worktrees"
-    assert config["roles"]["worker"]["models"]["pi"]["model"] == "deepseek/deepseek-v4-pro"
+    assert config["roles"]["worker"]["models"]["pi"]["model"] == "default"
 
 
 def test_two_vendor_panels_parse_with_the_python_310_fallback(tmp_path, monkeypatch):
@@ -112,8 +112,11 @@ def test_strip_vendor_labels_redacts_configured_models():
     config = load_config(ROOT / "agentswarm.toml")
     for role in config["roles"].values():
         for settings in role["models"].values():
-            # pi models are "provider/id": each part is redacted on its own
-            assert set(strip_vendor_labels(settings["model"]).split("/")) == {"[REDACTED_VENDOR]"}
+            model = settings["model"]
+            if model != "default":
+                assert set(strip_vendor_labels(model).split("/")) == {"[REDACTED_VENDOR]"}
+    assert strip_vendor_labels("default") == "default"
+    assert strip_vendor_labels("deepseek/deepseek-v4-pro") == "[REDACTED_VENDOR]/[REDACTED_VENDOR]"
 
 
 @pytest.mark.parametrize(("family", "harness"), [
