@@ -827,7 +827,7 @@ def run_tui(
                 _leave()
                 if sig_state["stop"] is not None:
                     return _stop_code(int(sig_state["stop"]))
-                if (tstp := getattr(signal, "SIGTSTP", None)) is not None:
+                if not sig_state["resume"] and (tstp := getattr(signal, "SIGTSTP", None)) is not None:
                     signal.signal(tstp, signal.SIG_DFL)
                     os.kill(os.getpid(), tstp)
                     signal.signal(tstp, on_tstp)

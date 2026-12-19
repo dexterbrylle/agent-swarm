@@ -2285,6 +2285,118 @@ sys.exit(tui.run_tui(squad_dir=".", mission_id=None, interval=0.1, once=False, p
                 pass
 
 
+def test_e1_ctrl_z_then_fg_under_wrapper_reenters(tmp_path):
+    import shlex
+    import shutil
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is required for the interactive wrapper regression")
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad)
+    store.append("fixture", EventType.MISSION_INIT, {"objective": "foreground test"})
+
+    prompt, enter, leave, paint = (
+        b"REVIEW_PROMPT> ", b"\x1b[?1049h", b"\x1b[?1049l", b"\x1b[?2026l")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(ROOT / "src"), env.get("PYTHONPATH", "")) if p)
+    env.update({"PS1": prompt.decode(), "TERM": "xterm-256color", "NO_COLOR": "1"})
+    shell_pid, master = pty.fork()
+    if shell_pid == 0:
+        os.environ.update(env)
+        os.execl(bash, "bash", "--noprofile", "--norc", "-i")
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    output = bytearray()
+
+    def expect(token, start, timeout=3.0):
+        _read_until(master, output, lambda data: token in data[start:], timeout, repr(token))
+
+    def find_watcher():
+        rows = subprocess.run(["ps", "-ww", "-eo", "pid=,command="],
+                              capture_output=True, text=True, check=False).stdout
+        for line in rows.splitlines():
+            parts = line.strip().split(None, 1)
+            if (len(parts) == 2 and str(squad) in parts[1]
+                    and "-m asw.cli watch" in parts[1] and "/bin/sh -c" not in parts[1]):
+                return int(parts[0])
+        return None
+
+    try:
+        expect(prompt, 0)
+        argv = [sys.executable, "-m", "asw.cli", "watch", "--squad-dir", str(squad),
+                "--interval", "0.1"]
+        job = "/bin/sh -c " + shlex.quote(shlex.join(argv) + "; :")
+        os.write(master, (job + "\n").encode())
+        expect(paint, 0)
+        expect(enter, 0)
+        watcher_pid = find_watcher()
+        assert watcher_pid is not None, "could not find the wrapped watcher process"
+
+        for _ in range(2):
+            start = len(output)
+            os.write(master, b"\x1a")
+            expect(prompt, start)
+            expect(leave, start)
+            deadline = time.monotonic() + 2.0
+            state = ""
+            while time.monotonic() < deadline:
+                state = subprocess.run(["ps", "-o", "stat=", "-p", str(watcher_pid)],
+                                       capture_output=True, text=True, check=False).stdout.strip()
+                if state.startswith("T"):
+                    break
+                time.sleep(0.02)
+            assert state.startswith("T"), f"wrapped watcher was not stopped by Ctrl-Z: {state!r}"
+            time.sleep(0.15)
+            resume = len(output)
+            os.write(master, b"fg\n")
+            expect(b"/bin/sh -c ", resume)
+            expect(enter, resume, 2.0)
+            expect(paint, resume, 2.0)
+
+        start = len(output)
+        os.write(master, b"q")
+        expect(leave, start)
+        expect(prompt, start)
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        try:
+            os.kill(shell_pid, signal.SIGHUP)
+        except OSError:
+            pass
+        rows = subprocess.run(["ps", "-ww", "-eo", "pid=,command="],
+                              capture_output=True, text=True, check=False).stdout
+        for line in rows.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and str(squad) in parts[1]:
+                try:
+                    os.kill(int(parts[0]), signal.SIGKILL)
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 3.0
+        while True:
+            try:
+                pid, _ = os.waitpid(shell_pid, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if pid == shell_pid:
+                break
+            if time.monotonic() >= deadline:
+                try:
+                    os.kill(shell_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    os.waitpid(shell_pid, 0)
+                except OSError:
+                    pass
+                break
+            time.sleep(0.02)
+
+
 def test_d8_snapshot_builds_only_newest_200_event_lines(tmp_path):
     store = LedgerStore.init(tmp_path / "squad", clock=lambda: START)
     store.append("m", EventType.MISSION_INIT, {"objective": "many events"})

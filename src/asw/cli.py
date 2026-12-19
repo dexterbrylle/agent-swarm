@@ -336,7 +336,7 @@ def _watch_selection(
 ) -> tuple[str | None, bool, str | None]:
     """Pick the mission to show, ignoring a recovered ``current`` until it changes value."""
     if pinned is not None:
-        return pinned, False, None
+        return pinned, False, ignored_current
     current = read_current(squad_dir)
     if current is not None and current != ignored_current:
         return current, False, None
