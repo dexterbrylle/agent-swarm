@@ -43,7 +43,7 @@ def make_repo(path: Path) -> Path:
 
 
 def write_config(tmp_path: Path, worktree_root: Path) -> Path:
-    domains = "".join((REPO / "agentswarm.toml").read_text(encoding="utf-8").partition("[domains")[1:])
+    domains = "".join((REPO / "agentswarm.toml").read_text(encoding="utf-8").partition("\n[domains.")[1:])
     config = tmp_path / "agentswarm.toml"
     config.write_text(
         f'[runtime]\nworktree_root = "{worktree_root}"\n'

@@ -52,7 +52,7 @@ def squad(tmp_path, monkeypatch):
     monkeypatch.setenv("SYNTH_VENDOR_API_KEY", LITERAL)
     monkeypatch.chdir(tmp_path)
     config = tmp_path / "agentswarm.toml"
-    domains = (Path(__file__).parents[1] / "agentswarm.toml").read_text().partition("[domains")
+    domains = (Path(__file__).parents[1] / "agentswarm.toml").read_text().partition("\n[domains.")
     config.write_text('[roles.worker]\nprovider_family = "openai"\nmodel = "codex-model"\n'
                       '[roles.google]\nprovider_family = "google"\nmodel = "gemini-model"\n' + domains[1] + domains[2])
     return tmp_path / "squad"

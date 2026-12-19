@@ -134,7 +134,7 @@ def git_project(tmp_path, monkeypatch):
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "one")
     config = tmp_path / "agentswarm.toml"
-    domains = "".join((REPO / "agentswarm.toml").read_text(encoding="utf-8").partition("[domains")[1:])
+    domains = "".join((REPO / "agentswarm.toml").read_text(encoding="utf-8").partition("\n[domains.")[1:])
     config.write_text(
         f'[runtime]\nworktree_root = "{tmp_path / "trees"}"\ndispatch_mode = "headless"\n'
         '[roles.worker]\nprovider_family = "openai"\nmodel = "m"\n' + domains,

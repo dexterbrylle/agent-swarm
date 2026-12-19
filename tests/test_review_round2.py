@@ -195,7 +195,7 @@ def test_abort_repeats_cleanup_when_a_worker_spawns_during_prune(tmp_path, monke
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run([*git, "commit", "--allow-empty", "-qm", "init"], cwd=repo, check=True)
     cfg = tmp_path / "c.toml"
-    domains = "".join((REPO / "agentswarm.toml").read_text(encoding="utf-8").partition("[domains")[1:])
+    domains = "".join((REPO / "agentswarm.toml").read_text(encoding="utf-8").partition("\n[domains.")[1:])
     cfg.write_text(f'[runtime]\nworktree_root = "{trees}"\n'
                    f'[prompts]\nworker_doctrine = "{REPO / "doctrine" / "worker.md"}"\n'
                    '[roles.worker]\nprovider_family = "openai"\nmodel = "m"\n' + domains, encoding="utf-8")
