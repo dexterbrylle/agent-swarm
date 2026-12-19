@@ -51,6 +51,7 @@ from asw.schema import (
     EvidenceRecord,
     LedgerEvent,
     MissionState,
+    WorkerRunState,
     to_canonical_json,
     to_dict,
 )
@@ -79,6 +80,7 @@ from asw.spawn import (
     uses_herdr,
     validate_budget,
     wait_worker,
+    worker_exited,
 )
 from asw.store import (
     DB_NAME,
@@ -127,7 +129,7 @@ DEFAULT_SESSION = "agent-swarm"
 EXIT_OK, EXIT_GATE_BLOCKED, EXIT_ERROR = 0, 1, 2
 BUNDLE_PIN = "held_out_bundle_sha256"
 G3_PERSISTED = (
-    "passed", "exit_code", "reason", "tamper_detected", "manifest_ok", "manifest_sha256",
+    "passed", "exit_code", "reason", "tamper_detected", "manifest_ok", "manifest_sha256", "held_out_bundle",
     "base_sha", "head_sha",
 )
 
@@ -491,6 +493,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     """Record a mission (objective, plan, pinned bundle, defaults) and make it current."""
     if args.amend:
         return _start_amend(args)
+    if args.replace_checklist:
+        raise ValueError("--replace-checklist needs --amend")
     objective, done = args.objective, args.done
     if objective is None or not objective.strip():
         raise ValueError("asw start needs an OBJECTIVE")
@@ -612,6 +616,8 @@ def _start_amend(args: argparse.Namespace) -> int:
     """The old ``plan``: checklist, pairs, wave and budgets (which only tighten after a spawn)."""
     if args.objective is not None or args.done is not None:
         raise ValueError("--amend takes no OBJECTIVE or --done")
+    if args.replace_checklist and not args.check:
+        raise ValueError("--replace-checklist needs --check: the rows that replace the checklist")
     refuse_secret("A path given to asw start", args.bundle_dir, args.held_out_root, *(args.held_out or []))
     mission_id = args.mission_id or read_current(args.squad_dir)
     if mission_id is None:
@@ -630,11 +636,10 @@ def _start_amend(args: argparse.Namespace) -> int:
             payload["cross_vendor_pairs"] = pairs
         if budget:
             payload["budget"] = budget
-        if args.check:
-            payload["checklist"] = checklist_rows(args.check)
+        given_rows = checklist_rows(args.check) if args.check else None
         if args.wave is not None:
             payload["wave"] = args.wave
-        if not payload and not args.held_out:
+        if not payload and given_rows is None and not args.held_out:
             raise ValueError("Nothing to amend: give --check, --pair, --wave, a budget, or --held-out")
         bundle: OwnedDirectory | None = None
         if args.held_out:
@@ -668,6 +673,12 @@ def _start_amend(args: argparse.Namespace) -> int:
                         raise ValueError("Cannot lock a held-out bundle after the first spawn: pins never move")
                     if _pinned_bundle(tx.events(mission_id)):
                         raise ValueError("This mission already has a pinned held-out bundle: pins never move")
+                if given_rows is not None:  # merged under the lock, so a concurrent amend is never lost
+                    checklist = checklist_history(tx.events(mission_id))
+                    planned = (given_rows if args.replace_checklist
+                               else _merge_checklist(checklist.planned_rows(), given_rows))
+                    if not checklist.matches_plan(planned):
+                        payload["checklist"] = planned
                 if args.wave is not None:
                     limit = budget.get("max_waves", state.budget.max_waves)
                     if not state.wave <= args.wave <= limit:
@@ -696,19 +707,22 @@ def _amend_is_noop(state: MissionState, payload: Mapping[str, Any]) -> bool:
         normalized = [(p["author"], p["reviewer"]) for p in payload["cross_vendor_pairs"]]
         if normalized != state.cross_vendor_pairs:
             return False
-    if "checklist" in payload:
-        existing = [
-            {
-                "id": row.get("id"),
-                "item": row.get("item"),
-                "required": row.get("required", True),
-                **({"claim_id": row["claim_id"]} if row.get("claim_id") else {}),
-            }
-            for row in state.checklist
-        ]
-        if payload["checklist"] != existing:
-            return False
-    return True
+    return "checklist" not in payload
+
+
+def _merge_checklist(existing: list[dict[str, Any]], given: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``existing`` with each ``given`` row replacing the row of its id in place, and new ids appended.
+
+    No row is ever dropped: only ``--replace-checklist`` removes rows.
+    """
+    merged = {}
+    for row in existing:
+        if row["id"] in merged:
+            raise ValueError(f"Ambiguous checklist id: {row['id']!r}. Use --replace-checklist to supply the full checklist")
+        merged[row["id"]] = row
+    for row in given:
+        merged[row["id"]] = row
+    return list(merged.values())
 
 
 INLINE_PER_WORKER, INLINE_PER_WAVE = 2000, 6000
@@ -757,8 +771,25 @@ def cmd_status(args: argparse.Namespace) -> int:
         data = _capped_status(state, spill_dir)
     else:
         data, _ = redact_data(to_dict(state))
-    _emit({**data, "evidence_coverage": coverage})
+    _emit({**data, **_uncollected_view(state, data), "evidence_coverage": coverage})
     return EXIT_OK
+
+
+def _uncollected_view(state: MissionState, data: dict[str, Any]) -> dict[str, Any]:
+    """Flag each worker whose process ended but whose result nobody collected. Read-only: stored state is kept."""
+    live = {WorkerRunState.SPAWNING.value, WorkerRunState.RUNNING.value}
+    uncollected = []
+    for role, worker in sorted(state.workers.items()):
+        gone = worker["state"] in live and worker_exited(worker.get("details", {}))
+        if role in data.get("workers", {}):
+            data["workers"][role]["needs_collect"] = gone
+        if gone:
+            uncollected.append(role)
+    view: dict[str, Any] = {"uncollected": uncollected}
+    if uncollected:
+        view["next_step"] = ("Worker process exited; run `asw collect ROLE` for: "
+                             + ", ".join(one_line(r) for r in uncollected))
+    return view
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -892,19 +923,19 @@ def _allowed_prefixes(given: list[str], config_path: str | None) -> tuple[str, .
 def _g3_settings(args: argparse.Namespace, defaults: Mapping[str, Any]) -> dict[str, Any] | None:
     """Base, head, bundle, command, timeout and prefixes for G3: the flags, else the mission's defaults.
 
-    None when no held-out bundle is recorded or given. Once one is, every part must resolve.
+    None only when no held-out bundle and no test command is recorded or given. Once either is,
+    every part but the bundle must resolve: a configured G3 command always runs, bundle or not.
     """
     bundle = args.held_out_bundle or defaults.get("held_out_bundle")
     if args.test is not None and args.g3_cmd_json is not None:
         raise ValueError("Give --test or --g3-cmd-json, not both")
     refuse_secret_command("--test", args.test)
     refuse_secret_command("--g3-cmd-json", args.g3_cmd_json)
-    if bundle is None:
-        given = [flag for flag, value in (("--base-repo", args.base_repo), ("--head", args.head_repo),
-                                          ("--test", args.test), ("--g3-cmd-json", args.g3_cmd_json))
+    if bundle is None and args.test is None and args.g3_cmd_json is None and not defaults.get("g3_cmd"):
+        given = [flag for flag, value in (("--base-repo", args.base_repo), ("--head", args.head_repo))
                  if value is not None]
         if given:
-            raise ValueError(f"{', '.join(given)} need a held-out bundle (--held-out-bundle or asw start --held-out)")
+            raise ValueError(f"{', '.join(given)} need a G3 test command (--test, or asw start --test)")
         return None
     if args.g3_cmd_json is not None:
         command = json.loads(args.g3_cmd_json)
@@ -920,7 +951,8 @@ def _g3_settings(args: argparse.Namespace, defaults: Mapping[str, Any]) -> dict[
     head = args.head_repo or str(git_toplevel(Path.cwd()) or Path.cwd().resolve())
     missing = [name for name, value in (("--base-repo", base), ("--test", command)) if not value]
     if missing:
-        raise ValueError(f"G3 is configured by the held-out bundle but has no {' or '.join(missing)}")
+        source = "the held-out bundle" if bundle is not None else "the test command"
+        raise ValueError(f"G3 is configured by {source} but has no {' or '.join(missing)}")
     # --allowed-prefix, else [verify] of a --config given here, else as recorded at start.
     if args.allowed_prefix or args.config or not defaults.get("allowed_prefixes"):
         prefixes = _allowed_prefixes(args.allowed_prefix, args.config or defaults.get("config"))
@@ -1174,13 +1206,15 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
     defaults = state.defaults
     _, _, env_policy = _resolve_mission_config(args, defaults)
     settings = _g3_settings(args, defaults)
-    digest = bundle_digest(Path(settings["bundle"])) if settings is not None else None
+    digest = bundle_digest(Path(settings["bundle"])) if settings is not None and settings["bundle"] else None
     with store.transaction() as tx:
         state = _state_in(tx, args.mission_id)
         if state.status != "ACTIVE":
             return None, None
-        pin = _pin_bundle(tx, args.mission_id, digest) if digest is not None else None
+        if digest is not None:
+            _pin_bundle(tx, args.mission_id, digest)
         events = tx.events(args.mission_id)
+        pin = _pinned_bundle(events)
     snapshot = events[-1].seq
     # Only recorded herdr dispatches (or the flag) ask Herdr, and a failed query raises: G1 never
     # passes on an unanswered question.
@@ -1191,7 +1225,10 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
 
     g3 = None
     g3_output: dict[str, Any] = {}
-    if settings is not None:
+    if pin is not None and digest is None:
+        g3 = {"passed": False, "status": "REQUIRED",
+              "reason": "a held-out bundle is pinned to this mission; pass --held-out-bundle"}
+    elif settings is not None:
         working = herdr_roles()
         g1 = check_g1_liveness(
             state, processes=recorded_processes(events),
@@ -1199,7 +1236,8 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
         )
         # Clean-base G3 itself refuses to run anything unless G1 passed.
         full = run_clean_base_g3(
-            Path(settings["base"]), Path(settings["head"]), Path(settings["bundle"]), settings["command"],
+            Path(settings["base"]), Path(settings["head"]),
+            Path(settings["bundle"]) if settings["bundle"] else None, settings["command"],
             g1_result=g1, timeout_s=settings["timeout"], expected_manifest_sha256=pin,
             allowed_diff_prefixes=settings["prefixes"], env_policy=env_policy,
         )
@@ -1208,9 +1246,6 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
             name: wrap_untrusted_output(redact_text(full[name]))
             for name in ("stdout_tail", "stderr_tail") if full.get(name)
         }}
-    elif _pinned_bundle(events):
-        g3 = {"passed": False, "status": "REQUIRED",
-              "reason": "a held-out bundle is pinned to this mission; pass the G3 flags"}
     gates = evaluate_gates(  # G1 again: G3 may have taken minutes
         state, recorded_processes(events), replayed=replayed_claims(events), g3_result=g3,
         herdr_roles=herdr_roles(),
@@ -2786,6 +2821,9 @@ def _build_parser() -> argparse.ArgumentParser:
     start.add_argument("--done", help="the falsifiable done predicate (required)")
     start.add_argument("--amend", action="store_true",
                        help="update the active mission's checklist, pairs, wave or budgets")
+    start.add_argument("--replace-checklist", action="store_true",
+                       help="with --amend: replace the whole checklist with the --check rows given "
+                            "(default: add them, updating rows whose id already exists)")
     start.add_argument("--playbook", choices=PLAYBOOKS, default="investigate")
     start.add_argument("--check", action="append", default=[], metavar="ROW",
                        help="required checklist row: text, ID=CLAIM_ID or JSON (repeatable)")
@@ -2799,7 +2837,9 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="held-out file or directory to lock and pin (repeatable)")
     start.add_argument("--held-out-root", metavar="DIR", help="what --held-out paths are relative to")
     start.add_argument("--bundle-dir", metavar="DIR", help="where the locked bundle goes")
-    start.add_argument("--test", metavar="CMD", help="the held-out test command G3 runs (refused if it contains a credential)")
+    start.add_argument("--test", metavar="CMD",
+                       help="the test command G3 runs at finish, with the held-out bundle if there is one "
+                            "(refused if it contains a credential)")
     start.add_argument("--test-timeout", type=float, default=120.0, metavar="S")
     start.add_argument("--allowed-prefix", action="append", default=[],
                        help="directory prefix or exact file path G3 takes from the head "

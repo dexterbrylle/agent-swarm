@@ -65,7 +65,8 @@ asw finish
 `asw` has twelve commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `finish`, `status`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
 
 ```bash
-asw start --amend --check write-docs --max-usd 5   # replace the checklist rows, tighten budgets
+asw start --amend --check write-docs --max-usd 5   # add checklist rows (same id: update), tighten budgets
+asw start --amend --replace-checklist --check docs  # replace the whole checklist
 asw resolve write-docs --why "README updated" --evidence "commit abc123"   # a manual row needs a reason
 asw collect coder --no-block
 asw status [--events | --watch | --write-resume]
@@ -99,7 +100,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 
 1. **G1 Liveness.** No `SPAWNING` or `RUNNING` workers in the ledger and no live mission process groups.
 2. **G2 Coverage.** Every required checklist row is resolved and no claim is `INCONCLUSIVE`.
-3. **G3 Integrity.** The held-out tests run on a clean copy of base plus only the paths allowed by `--allowed-prefix`. Any change to runner files (`conftest.py`, `pyproject.toml`, `.pth`, symlinks) fails.
+3. **G3 Integrity.** The held-out tests run on a clean copy of base plus only the paths allowed by `--allowed-prefix`. Without a held-out bundle, the `--test` command runs the same way; a recorded command is never skipped. Any change to runner files (`conftest.py`, `pyproject.toml`, `.pth`, symlinks) fails.
 4. **G4 Evidence.** Every `VERIFIED` claim has an `asw verify` event with base-versus-head replay or a SHA-256 artifact hash and pinned time window. The latest verification wins.
 
 ## Invariants

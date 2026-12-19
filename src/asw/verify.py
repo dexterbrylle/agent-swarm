@@ -524,7 +524,7 @@ def _allowed_paths(
 def run_clean_base_g3(
     base_repo: Path,
     head_repo: Path,
-    held_out_bundle: Path,
+    held_out_bundle: Path | None,
     test_command: list[str],
     *,
     g1_result: dict[str, Any] | None = None,
@@ -535,13 +535,17 @@ def run_clean_base_g3(
 ) -> dict[str, Any]:
     """Run the held-out tests on base + the allowed part of head's diff + the bundle.
 
-    ``expected_manifest_sha256`` is the digest pinned before any worker ran.
+    With no bundle (``held_out_bundle`` None) the test command still runs on base + the allowed
+    part of head's diff, so a configured command is never skipped. ``expected_manifest_sha256`` is
+    the digest pinned before any worker ran.
     """
     shas: dict[str, str | None] = {}
+    bundled = held_out_bundle is not None
+    tests = "held-out tests" if bundled else "G3 tests"
 
     def refused(reason: str, *, manifest_ok: bool | None = None) -> dict[str, Any]:
         verdict = {"passed": False, "reason": redact_text(reason), "tamper_detected": [], "exit_code": None, **shas}
-        return verdict if manifest_ok is None else {**verdict, "manifest_ok": manifest_ok}
+        return verdict if manifest_ok is None or not bundled else {**verdict, "manifest_ok": manifest_ok}
 
     # Also for a command recorded by an earlier version: it is never run.
     if command_has_secret(test_command):
@@ -550,18 +554,19 @@ def run_clean_base_g3(
         return refused(f"the G3 command cannot be used: {reason}")
     if g1_result is not None and not g1_result.get("passed", False):
         return refused("G1 must pass before G3")
-    base, head, bundle = Path(base_repo), Path(head_repo), Path(held_out_bundle)
+    base, head = Path(base_repo), Path(head_repo)
+    bundle = Path(held_out_bundle) if held_out_bundle is not None else None
     if not (base.is_dir() and head.is_dir()):
         return refused("base or head repository does not exist")
     shas.update(base_sha=git_head(base), head_sha=git_head(head))
     if base.resolve() == head.resolve():
         return refused("base and head are the same directory")
-    if _inside(bundle, head):
+    if bundle is not None and _inside(bundle, head):
         return refused("held-out bundle is inside the head repository")
     prefixes = tuple(prefix.rstrip("/") + "/" for prefix in allowed_diff_prefixes)
     if any(prefix in ("/", "./", "../") for prefix in prefixes):
         raise ValueError(f"Unsafe allowed_diff_prefixes: {allowed_diff_prefixes}")
-    problems, held_out, digest = _load_bundle(bundle)
+    problems, held_out, digest = _load_bundle(bundle) if bundle is not None else ([], {}, None)
     if expected_manifest_sha256 is not None and digest != expected_manifest_sha256:
         return {**refused(PIN_MISMATCH, manifest_ok=False), "manifest_sha256": digest}
     if problems:
@@ -624,11 +629,12 @@ def run_clean_base_g3(
                     "tamper_detected": tampered}
 
     if code is None:
-        reason = "held-out tests timed out"
+        reason = f"{tests} timed out"
     elif code != 0:
-        reason = f"held-out tests failed with exit {code}"
+        reason = f"{tests} failed with exit {code}"
     else:
-        reason = "tampering outside the allowed paths" if tampered else "held-out tests passed"
+        reason = "tampering outside the allowed paths" if tampered else f"{tests} passed"
+    manifest = {"manifest_ok": True, "manifest_sha256": digest} if bundled else {"held_out_bundle": None}
     return {
         "passed": code == 0 and not tampered,
         "exit_code": code,
@@ -636,8 +642,7 @@ def run_clean_base_g3(
         "tamper_detected": tampered,
         "stdout_tail": stdout,
         "stderr_tail": stderr,
-        "manifest_ok": True,
-        "manifest_sha256": digest,
+        **manifest,
         **shas,
     }
 

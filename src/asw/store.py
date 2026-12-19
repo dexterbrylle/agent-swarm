@@ -512,6 +512,16 @@ class Checklist:
         for entry in named:
             entry.manual = event
 
+    def planned_rows(self) -> list[dict[str, Any]]:
+        """Rows as recorded in the plan, before applying manual or claim resolutions."""
+        return [dict(entry.row) for entry in self._rows]
+
+    def matches_plan(self, items: list[Any]) -> bool:
+        def with_defaults(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [{"required": True, **row} for row in rows]
+
+        return with_defaults(self.planned_rows()) == with_defaults(_planned_checklist(items))
+
     def manual_resolution(self, item_id: str) -> LedgerEvent | None:
         """The manual resolution that currently stands for a row, or None."""
         return next((entry.manual for entry in self._rows if entry.row["id"] == item_id), None)

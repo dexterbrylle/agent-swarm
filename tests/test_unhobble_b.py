@@ -501,7 +501,8 @@ def test_a_blocked_finish_removes_nothing_and_abort_cleans_up(repo, config_path,
 
 def test_finish_without_a_bundle_and_with_overrides(mission, capsys):
     code, out = run(capsys, "finish", "--test", "true")
-    assert code == 2 and "held-out bundle" in out["message"]
+    assert code == 2 and "has no --base-repo" in out["message"]  # a configured G3 command never passes unrun
+    assert (mission / "current").exists()
     code, out = run(capsys, "finish")
     assert code == 0 and out["gate_results"]["G3"]["status"] == "NOT_CONFIGURED" and out["pruned"] == []
     assert not (mission / "current").exists()
