@@ -176,6 +176,7 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
         "pi": "deepseek/deepseek-flash",
     }
     assert config["panels"]["arena_judge"] == ["google", "anthropic", "openai"]
+    assert set(config["panels"]["arena_judge"]) - set(config["panels"]["arena"])
     for role, (provider, effort) in defaults.items():
         role_config = config["roles"][role]
         assert (role_config["provider_family"], role_config["effort"]) == (provider, effort)
