@@ -597,12 +597,12 @@ class _KeyParser:
         return keys
 
 
-def _read_nonblocking(fd: int, size: int = 64) -> bytes | None:
+def _read_nonblocking(fd: int, size: int = 4096) -> bytes | None:
     """Read up to ``size`` bytes without blocking; return None on EAGAIN/EINTR, b'' on EOF."""
     was_blocking = os.get_blocking(fd)
-    if was_blocking:
-        os.set_blocking(fd, False)
     try:
+        if was_blocking:
+            os.set_blocking(fd, False)
         return os.read(fd, size)
     except (BlockingIOError, InterruptedError):
         return None
@@ -672,8 +672,9 @@ def run_tui(
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
-    sig_state: dict[str, Any] = {"stop": None, "resize": False, "suspend": False, "resume": False}
+    sig_state: dict[str, Any] = {"stop": None, "resize": False, "suspend": False, "resume": False, "in_poll": False}
     prev_handlers: dict[int, Any] = {}
+    sigint = getattr(signal, "SIGINT", None)
 
     def _wake() -> None:
         try:
@@ -681,11 +682,28 @@ def run_tui(
         except OSError:
             pass
 
+    def _stop_code(signum: int) -> int:
+        return 0 if signum == sigint else 128 + int(signum)
+
     def _set_flag(key: str, val: Any) -> Callable[[int, Any], None]:
         def _handler(signum: int, _frame: Any) -> None:
             sig_state[key] = signum if val is None else val
             _wake()
         return _handler
+
+    def _on_sigint(signum: int, _frame: Any) -> None:
+        sig_state["stop"] = signum
+        _wake()
+        if sig_state["in_poll"]:
+            sig_state["in_poll"] = False
+            raise KeyboardInterrupt
+
+    def _call_poll() -> TuiSnapshot:
+        sig_state["in_poll"] = True
+        try:
+            return poll_fn(opts.pinned_mission)
+        finally:
+            sig_state["in_poll"] = False
 
     on_tstp = _set_flag("suspend", True)
 
@@ -695,12 +713,19 @@ def run_tui(
         out.flush()
 
     def _leave() -> None:
-        for fn in (lambda: (out.write("\x1b[?25h\x1b[?1049l"), out.flush()),
-                   lambda: termios.tcsetattr(fd, termios.TCSADRAIN, old_termios)):
-            try:
-                fn()
-            except (OSError, termios.error):
-                pass
+        old_mask = None
+        if prev_handlers and hasattr(signal, "pthread_sigmask"):
+            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, prev_handlers)
+        try:
+            for fn in (lambda: (out.write("\x1b[?25h\x1b[?1049l"), out.flush()),
+                       lambda: termios.tcsetattr(fd, termios.TCSADRAIN, old_termios)):
+                try:
+                    fn()
+                except (OSError, termios.error):
+                    pass
+        finally:
+            if old_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
     def _paint(snap: TuiSnapshot, fidx: int) -> None:
         cols, rows = _term_size(out)
@@ -713,16 +738,17 @@ def run_tui(
     key_parser = _KeyParser()
 
     try:
-        for name, handler in (("SIGTERM", _set_flag("stop", None)), ("SIGHUP", _set_flag("stop", None)),
+        for name, handler in (("SIGINT", _on_sigint),
+                              ("SIGTERM", _set_flag("stop", None)), ("SIGHUP", _set_flag("stop", None)),
                               ("SIGWINCH", _set_flag("resize", True)), ("SIGTSTP", on_tstp),
                               ("SIGCONT", _set_flag("resume", True))):
             if (sig := getattr(signal, name, None)) is not None:
                 prev_handlers[sig] = signal.signal(sig, handler)
 
         _enter()
-        snapshot = poll_fn(opts.pinned_mission)
+        snapshot = _call_poll()
         if sig_state["stop"] is not None:
-            return 128 + int(sig_state["stop"])
+            return _stop_code(int(sig_state["stop"]))
         now = time.monotonic()
         next_poll, frame_idx = now + opts.interval, 0
         anim_step = (1.0 / opts.anim_fps) if opts.anim_fps > 0 else 0.25
@@ -732,7 +758,7 @@ def run_tui(
 
         while True:
             if sig_state["stop"] is not None:
-                return 128 + int(sig_state["stop"])
+                return _stop_code(int(sig_state["stop"]))
             if sig_state["suspend"]:
                 sig_state["suspend"] = False
                 _leave()
@@ -740,6 +766,8 @@ def run_tui(
                     signal.signal(tstp, signal.SIG_DFL)
                     os.kill(os.getpid(), tstp)
                     signal.signal(tstp, on_tstp)
+                if sig_state["stop"] is not None:
+                    return _stop_code(int(sig_state["stop"]))
                 sig_state["resume"] = False
                 _enter()
                 _paint(snapshot, frame_idx)
@@ -763,7 +791,7 @@ def run_tui(
                 except OSError:
                     pass
             if sig_state["stop"] is not None:
-                return 128 + int(sig_state["stop"])
+                return _stop_code(int(sig_state["stop"]))
             if sig_state["suspend"]:
                 continue
 
@@ -777,7 +805,7 @@ def run_tui(
                 dirty = True
 
             if fd in readable:
-                data = _read_nonblocking(fd, 64)
+                data = _read_nonblocking(fd, 4096)
                 if data == b"":
                     return 0
                 if data:
@@ -798,9 +826,9 @@ def run_tui(
 
             now = time.monotonic()
             if now >= next_poll:
-                snapshot = poll_fn(opts.pinned_mission)
+                snapshot = _call_poll()
                 if sig_state["stop"] is not None:
-                    return 128 + int(sig_state["stop"])
+                    return _stop_code(int(sig_state["stop"]))
                 now = time.monotonic()
                 next_poll = now + opts.interval
                 animating = snapshot.has_running and not opts.paused and opts.anim_fps > 0
