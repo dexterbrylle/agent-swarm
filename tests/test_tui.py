@@ -1652,6 +1652,11 @@ def _drain_available(fd: int, buf: bytearray) -> None:
         buf.extend(chunk)
 
 
+# A Linux pty never blocks in TCSADRAIN, so the child may exit before the second signal;
+# the exit code and restored terminal are still checked there.
+PTY_HOLDS_DRAIN = sys.platform == "darwin"
+
+
 def test_fix9_pty_sigwinch_during_drain_restores_termios():
     with _pty_child() as (master, slave, before, proc):
         buf = bytearray()
@@ -1664,11 +1669,11 @@ def test_fix9_pty_sigwinch_during_drain_restores_termios():
         os.write(master, b"q")
         _wait_until(lambda: _has_unread(master), 5.0, "leave bytes queued on pty")
         time.sleep(0.05)
-        assert proc.poll() is None, "child exited before drain completed"
+        assert proc.poll() is None or not PTY_HOLDS_DRAIN, "child exited before drain completed"
 
-        os.kill(proc.pid, signal.SIGWINCH)
+        proc.send_signal(signal.SIGWINCH)
         time.sleep(0.05)
-        assert proc.poll() is None, "SIGWINCH interrupted tcsetattr(TCSADRAIN)"
+        assert proc.poll() is None or not PTY_HOLDS_DRAIN, "SIGWINCH interrupted tcsetattr(TCSADRAIN)"
 
         _read_until(master, buf, lambda b: b"\x1b[?25h" in b and b"\x1b[?1049l" in b,
                     5.0, "leave restore after SIGWINCH")
@@ -1689,12 +1694,12 @@ def test_fix9_pty_second_sigint_during_exit_restores_terminal():
         os.kill(proc.pid, signal.SIGINT)
         _wait_until(lambda: _has_unread(master), 5.0, "leave bytes queued after first SIGINT")
         time.sleep(0.05)
-        assert proc.poll() is None, "child exited before drain completed"
+        assert proc.poll() is None or not PTY_HOLDS_DRAIN, "child exited before drain completed"
 
         # Second SIGINT during exit must not abort _leave() or raise KeyboardInterrupt out of run_tui.
-        os.kill(proc.pid, signal.SIGINT)
+        proc.send_signal(signal.SIGINT)
         time.sleep(0.05)
-        assert proc.poll() is None, "second SIGINT aborted tcsetattr(TCSADRAIN)"
+        assert proc.poll() is None or not PTY_HOLDS_DRAIN, "second SIGINT aborted tcsetattr(TCSADRAIN)"
 
         _read_until(master, buf, lambda b: b"\x1b[?25h" in b and b"\x1b[?1049l" in b,
                     5.0, "leave restore after double SIGINT")
