@@ -542,6 +542,7 @@ def _paint_tty(out: TextIO, frame: str, rows: int) -> None:
 
 
 _ESC_TIMEOUT = 0.05
+_SEQ_TIMEOUT = 0.5
 
 
 class _KeyParser:
@@ -558,6 +559,8 @@ class _KeyParser:
                 continue
             if self._state == "esc" and now - self._esc_at > _ESC_TIMEOUT:
                 self._state = "normal"
+            elif self._state in ("csi", "ss3") and now - self._esc_at > _SEQ_TIMEOUT:
+                self._state = "normal"
             if self._state == "normal":
                 if byte == 0x1B:
                     self._state = "esc"
@@ -567,8 +570,10 @@ class _KeyParser:
             elif self._state == "esc":
                 if byte == 0x5B:  # '[' -> CSI
                     self._state = "csi"
+                    self._esc_at = now
                 elif byte == 0x4F:  # 'O' -> SS3
                     self._state = "ss3"
+                    self._esc_at = now
                 elif byte == 0x1B:
                     self._esc_at = now
                 else:
@@ -583,13 +588,34 @@ class _KeyParser:
                 if 0x40 <= byte <= 0x7E:
                     self._state = "normal"
                 elif 0x20 <= byte <= 0x3F:
-                    pass
+                    self._esc_at = now
                 elif byte == 0x1B:
                     self._state = "esc"
                     self._esc_at = now
                 else:
                     self._state = "normal"
         return keys
+
+
+def _read_nonblocking(fd: int, size: int = 64) -> bytes | None:
+    """Read up to ``size`` bytes without blocking; return None on EAGAIN/EINTR, b'' on EOF."""
+    was_blocking = os.get_blocking(fd)
+    if was_blocking:
+        os.set_blocking(fd, False)
+    try:
+        return os.read(fd, size)
+    except (BlockingIOError, InterruptedError):
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            return None
+        raise
+    finally:
+        if was_blocking:
+            try:
+                os.set_blocking(fd, True)
+            except OSError:
+                pass
 
 
 def _stream_encoding(out: TextIO) -> str:
@@ -751,23 +777,24 @@ def run_tui(
                 dirty = True
 
             if fd in readable:
-                data = os.read(fd, 64)
-                if not data:
+                data = _read_nonblocking(fd, 64)
+                if data == b"":
                     return 0
-                for ch in key_parser.feed(data, time.monotonic()):
-                    if ch in ("q", "Q", "\x03"):
-                        return 0
-                    if ch == " ":
-                        opts.paused, dirty = not opts.paused, True
-                    elif ch in ("a", "A"):
-                        opts.ascii_only, dirty = not opts.ascii_only, True
-                    elif ch in ("e", "E"):
-                        opts.show_events, dirty = not opts.show_events, True
-                    elif ch in ("m", "M"):
-                        opts.pinned_mission = None if opts.pinned_mission is not None else (snapshot.mission_id or None)
-                        dirty = True
-                animating = snapshot.has_running and not opts.paused and opts.anim_fps > 0
-                next_anim = (time.monotonic() + anim_step) if (animating and next_anim is None) else (next_anim if animating else None)
+                if data:
+                    for ch in key_parser.feed(data, time.monotonic()):
+                        if ch in ("q", "Q", "\x03"):
+                            return 0
+                        if ch == " ":
+                            opts.paused, dirty = not opts.paused, True
+                        elif ch in ("a", "A"):
+                            opts.ascii_only, dirty = not opts.ascii_only, True
+                        elif ch in ("e", "E"):
+                            opts.show_events, dirty = not opts.show_events, True
+                        elif ch in ("m", "M"):
+                            opts.pinned_mission = None if opts.pinned_mission is not None else (snapshot.mission_id or None)
+                            dirty = True
+                    animating = snapshot.has_running and not opts.paused and opts.anim_fps > 0
+                    next_anim = (time.monotonic() + anim_step) if (animating and next_anim is None) else (next_anim if animating else None)
 
             now = time.monotonic()
             if now >= next_poll:
