@@ -1761,9 +1761,85 @@ def render_dashboard(
     return "\n".join(_watch_clip(line, width) for line in lines)
 
 
+def _watch_tui(args: argparse.Namespace) -> int:
+    from asw import tui
+
+    path = Path(args.squad_dir) / DB_NAME
+    identity = previous = store = None
+    spellings: list[str] = []
+    cached_mission = cached_state = cached_replayed = None
+    cached_events: list[LedgerEvent] = []
+
+    def reset() -> None:
+        nonlocal previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
+        previous = None
+        spellings = []
+        cached_mission = cached_state = cached_replayed = None
+        cached_events = []
+
+    def poll_snapshot(pinned: str | None) -> Any:
+        nonlocal identity, store, previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
+        rendering = False
+        try:
+            stat = path.stat()
+            stamp = (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
+            if identity != stamp:
+                store = LedgerStore(args.squad_dir)
+                identity = stamp
+                reset()
+            requested = pinned if pinned is not None else read_current(args.squad_dir)
+            if requested is not None and requested != cached_mission:
+                reset()
+            events = store.status_events(requested, previous)
+            if events:
+                mission_id = events[-1].mission_id
+                if mission_id != cached_mission:
+                    reset()
+                state = mission_state(events)
+                replayed = replayed_claims(events)
+                spellings = held_out_redactions(state, events)
+                previous = (state.mission_id, events[-1].seq)
+                cached_mission, cached_state, cached_replayed, cached_events = (
+                    state.mission_id, state, replayed, events)
+            if cached_state is None:
+                return tui.waiting_snapshot("no mission events")
+            rendering = True
+            result_path = Path(args.squad_dir) / cached_state.mission_id / "result.json"
+            return tui.build_snapshot(
+                cached_state, utc_now(), cached_replayed, spellings=spellings, events=cached_events,
+                result_path=result_path, needs_collect_fn=_needs_collect, age_seconds_fn=_age_seconds,
+            )
+        except (OSError, ValueError, sqlite3.DatabaseError, AttributeError, KeyError, TypeError) as exc:
+            message = str(exc)
+            if isinstance(exc, FileNotFoundError):
+                reason = "no ledger yet"
+            elif message.startswith("Unknown mission:"):
+                reason = "Unknown mission"
+            elif message == "No mission in this ledger":
+                reason = message
+            elif rendering:
+                secrets = (*sensitive_env_values(), *spellings)
+                reason = one_line(redact_held_out(redact_output(message, secrets), spellings))
+            else:
+                reason = "cannot read ledger"
+            identity = None
+            reset()
+            return tui.waiting_snapshot(reason)
+
+    return tui.run_tui(
+        squad_dir=args.squad_dir,
+        mission_id=args.mission_id,
+        interval=args.interval,
+        once=args.once,
+        poll_fn=poll_snapshot,
+    )
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise ValueError("--interval must be positive and finite")
+    if getattr(args, "render_tui", False):
+        return _watch_tui(args)
     path = Path(args.squad_dir) / DB_NAME
     identity = previous = None
     spellings: list[str] = []
@@ -3081,6 +3157,8 @@ def _build_parser() -> argparse.ArgumentParser:
     status.add_argument("--watch", action="store_true", help="a live dashboard")
     status.add_argument("--interval", type=float, default=1.0)
     status.add_argument("--once", action="store_true")
+    status.add_argument("--render-tui", action="store_true",
+                        help="with --watch, render the persistent animated TUI")
     status.add_argument("--write-resume", action="store_true")
     status.add_argument("--inline-caps", action="store_true",
                         help="cap worker summaries at 2,000 characters each and 6,000 in all; spill the rest")
@@ -3121,6 +3199,7 @@ def _build_parser() -> argparse.ArgumentParser:
     watch = add("watch", cmd_watch, "show a live dashboard", mission="given", squad="lenient")
     watch.add_argument("--interval", type=float, default=1.0)
     watch.add_argument("--once", action="store_true")
+    watch.add_argument("--render-tui", action="store_true", help="render the persistent animated TUI")
 
     scrub = add("scrub", cmd_scrub, None, mission="none", squad="lenient")
     scrub.add_argument("--file")
@@ -3228,6 +3307,7 @@ def build_launch_plan(
         "-m",
         "asw.cli",
         "watch",
+        "--render-tui",
         "--squad-dir",
         squad_path,
     ]
