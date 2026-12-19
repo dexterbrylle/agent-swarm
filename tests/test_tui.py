@@ -1838,4 +1838,244 @@ def test_fix11_large_escape_burst_does_not_toggle_ascii(monkeypatch, fake_termio
         "escape burst split across reads and toggled ASCII mode")
 
 
+# --- Review fixes: B1-B8 ----------------------------------------------------
+
+
+@contextlib.contextmanager
+def _orphan_pty_child(script: str = _PTY_CHILD):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(ROOT / "src"), env.get("PYTHONPATH", "")) if p)
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "xterm-256color"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script], stdin=slave, stdout=slave, stderr=slave,
+        env=env, close_fds=True, start_new_session=True,
+    )
+    try:
+        yield master, slave, proc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for fd in (master, slave):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def test_b1_orphaned_watcher_ignores_sigstp_and_keeps_repainting():
+    with _orphan_pty_child(_PTY_POLLING_CHILD) as (master, slave, proc):
+        buf = bytearray()
+        _read_until(master, buf, lambda b: b"\x1b[?1049h" in b and b"POLL_MARKER_1" in b
+                    and b"\x1b[?2026l" in b, 5.0, "orphan entry and first paint")
+        entries, leaves = buf.count(b"\x1b[?1049h"), buf.count(b"\x1b[?1049l")
+        os.kill(proc.pid, signal.SIGTSTP)
+        os.kill(proc.pid, signal.SIGCONT)
+        _read_until(master, buf, lambda b: b"POLL_MARKER_3" in b, 3.0,
+                    "repainting after ignored SIGTSTP")
+        assert os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)[0] == 0, "child stopped on SIGTSTP"
+        assert buf.count(b"\x1b[?1049h") == entries, "orphaned watcher re-entered alternate screen"
+        assert buf.count(b"\x1b[?1049l") == leaves, "orphaned watcher left alternate screen"
+        os.write(master, b"q")
+        _read_until(master, buf, lambda b: b.count(b"\x1b[?1049l") > leaves, 5.0, "final leave")
+        assert _wait_exit(proc, 5.0) == 0
+        assert os.get_blocking(slave) is True
+
+
+def test_b2_sigwinch_repaints_last_snapshot_during_slow_poll(monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size(size["dims"]))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    size = {"dims": (80, 24)}
+    snap = _snapshot(objective="RESIZE_SNAPSHOT", workers=(_worker("coder", "worker"),))
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    polls = {"count": 0}
+    result: dict = {}
+
+    def slow_poll(_):
+        polls["count"] += 1
+        if polls["count"] == 2:
+            time.sleep(3.0)
+        return snap
+
+    def driver():
+        try:
+            deadline = time.monotonic() + 3.0
+            while polls["count"] < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            before = len(out.raw_frames())
+            size["dims"] = (60, 20)
+            started = time.monotonic()
+            os.kill(os.getpid(), signal.SIGWINCH)
+            deadline = started + 0.3
+            while len(out.raw_frames()) <= before and time.monotonic() < deadline:
+                time.sleep(0.005)
+            result["delay"] = time.monotonic() - started if len(out.raw_frames()) > before else None
+            result["rows"] = _painted_rows(out.raw_frames()[-1]) if out.raw_frames() else []
+        finally:
+            os.kill(os.getpid(), signal.SIGINT)
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=0.05, once=False,
+                           poll_fn=slow_poll, env={"TERM": "xterm-256color"}, stdout=out,
+                           stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    assert result["delay"] is not None and result["delay"] < 0.3, (
+        f"no prompt resize repaint during slow poll: {result}")
+    assert all(_display_width(row) <= 60 for row in result["rows"])
+    assert any("RESIZE_SNAPSHOT" in row for row in result["rows"])
+
+
+@pytest.mark.parametrize(("sig", "expected"), [
+    (signal.SIGINT, 0), (signal.SIGTERM, 128 + signal.SIGTERM), (signal.SIGHUP, 128 + signal.SIGHUP),
+])
+def test_b2_stop_signals_quit_promptly_during_slow_poll(sig, expected):
+    with _pty_child(_PTY_SLOW_POLL_CHILD) as (master, slave, before, proc):
+        buf = bytearray()
+        _read_until(master, buf, lambda b: b"IN_SLOW_POLL" in b, 5.0, "slow poll entry")
+        started = time.monotonic()
+        os.kill(proc.pid, sig)
+        _read_until(master, buf, lambda b: b"\x1b[?25h" in b and b"\x1b[?1049l" in b,
+                    1.0, "prompt restore during slow poll")
+        code = _wait_exit(proc, 1.0)
+        assert time.monotonic() - started < 1.0
+        assert code == expected
+        assert _normalized_termios(termios.tcgetattr(slave)) == _normalized_termios(before)
+        assert os.get_blocking(slave) is True
+
+
+def test_b3_tui_view_keeps_shown_mission_when_current_removed(tmp_path, monkeypatch, fake_termios):
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+    squad = tmp_path / "squad"
+    store = LedgerStore.init(squad, clock=lambda: START)
+    store.append("a", EventType.MISSION_INIT, {"objective": "Mission A"})
+    store.append("b", EventType.MISSION_INIT, {"objective": "Mission B newer"})
+    current = squad / "current"
+    current.write_text("a")
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stdin", _FakeTTYIn(read_fd))
+
+    def driver():
+        try:
+            _wait_until(lambda: "Mission A" in out.latest_text(), 3.0, "mission A")
+            current.unlink()
+            _wait_until(lambda: "Mission B newer" in out.latest_text(), 1.0, "stale switch to B")
+        except AssertionError:
+            pass
+        finally:
+            os.write(write_fd, b"q")
+
+    thread, errors = _start_driver(driver)
+    try:
+        code = cli.main(["watch", "--render-tui", "--squad-dir", str(squad), "--interval", "0.05"])
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    _join_driver(thread, errors)
+    assert code == 0
+    frames = [_painted_text(f) for f in out.raw_frames()]
+    after_a = frames[next(i for i, f in enumerate(frames) if "Mission A" in f):]
+    assert all("Mission A" in f and "Mission B newer" not in f for f in after_a)
+
+
+def test_b5_no_color_when_either_stream_is_not_a_tty():
+    snap = _snapshot(mission_id="m1", objective="NO_COLOR_MARKER")
+    for out_tty, in_tty in ((True, False), (False, True)):
+        out, inp = _FlagIO(out_tty), _FlagIO(in_tty)
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=1.0, once=False,
+                           poll_fn=lambda _: snap, stdout=out, stdin=inp,
+                           env={"TERM": "xterm-256color", "COLORTERM": "truecolor"})
+        assert code == 0
+        text = out.getvalue()
+        assert "NO_COLOR_MARKER" in text
+        assert "\x1b" not in text
+
+
+def test_b6_mission_elapsed_in_header_and_frozen_when_finished(tmp_path):
+    squad = tmp_path / "squad"
+    times = iter(["2026-12-19T07:00:00Z", "2026-12-19T07:00:05Z", "2026-12-19T07:00:05Z"])
+    store = LedgerStore.init(squad, clock=lambda: next(times))
+    store.append("m", EventType.MISSION_INIT, {"objective": "elapsed"})
+    store.append("m", EventType.MISSION_PLAN, {"wave": 2})
+    events = store.events("m")
+    state = cli.mission_state(events)
+    snap = tui.build_snapshot(state, NOW, set(), spellings=[], events=events,
+                              result_path=tmp_path / "result.json",
+                              needs_collect_fn=cli._needs_collect, age_seconds_fn=cli._age_seconds)
+    frame = tui.render_tui_frame(snap, width=60, height=12,
+                                 options=tui.TuiOptions(color_mode="none", show_events=False))
+    line = frame.split("\n")[1]
+    assert "wave 2  elapsed: 00:05  events=2" in line, line
+
+    finished_times = iter(["2026-12-19T07:00:00Z", "2026-12-19T08:01:05Z"])
+    done = LedgerStore.init(tmp_path / "done", clock=lambda: next(finished_times))
+    done.append("m", EventType.MISSION_INIT, {"objective": "finished"})
+    done.append("m", EventType.MISSION_FINISH)
+    done_events = done.events("m")
+    done_state = cli.mission_state(done_events)
+    done_snap = tui.build_snapshot(done_state, "2026-12-19T09:30:00Z", set(), spellings=[],
+                                   events=done_events, result_path=tmp_path / "result.json",
+                                   needs_collect_fn=cli._needs_collect, age_seconds_fn=cli._age_seconds)
+    done_frame = tui.render_tui_frame(done_snap, width=60, height=12,
+                                      options=tui.TuiOptions(color_mode="none", show_events=False))
+    assert "elapsed: 01:01:05" in done_frame.split("\n")[1]
+
+
+def test_b7_events_fill_pane_and_more_counts_every_ledger_event(tmp_path):
+    store = LedgerStore.init(tmp_path / "squad", clock=lambda: START)
+    store.append("m", EventType.MISSION_INIT, {"objective": "events"})
+    for index in range(1, 13):
+        store.append("m", EventType.DECISION, {"what": f"EVT-{index:02d}"})
+    events = store.events("m")
+    state = cli.mission_state(events)
+    snap = tui.build_snapshot(state, NOW, set(), spellings=[], events=events,
+                              result_path=tmp_path / "result.json",
+                              needs_collect_fn=cli._needs_collect, age_seconds_fn=cli._age_seconds)
+    tall = tui.render_tui_frame(snap, width=80, height=30,
+                                options=tui.TuiOptions(color_mode="none", show_events=True))
+    assert all(f"EVT-{index:02d}" in tall for index in range(1, 13))
+    short = tui.render_tui_frame(snap, width=80, height=14,
+                                 options=tui.TuiOptions(color_mode="none", show_events=True))
+    lines = short.split("\n")
+    assert len(lines) <= 14 and all(_display_width(line) <= 80 for line in lines)
+    shown = [index for index in range(1, 13) if f"EVT-{index:02d}" in short]
+    assert shown and max(shown) == 12
+    assert f"+{len(events) - len(shown)} more" in short, short
+
+
+def test_b8_model_column_grows_with_spare_width():
+    long_model = "m" * 30
+    snap = _snapshot(workers=(_worker("coder", "worker", model=long_model),))
+    wide = tui.render_tui_frame(snap, width=160, height=12,
+                                options=tui.TuiOptions(color_mode="none", show_events=False))
+    wide_lines = wide.split("\n")
+    assert long_model in wide and all(_display_width(line) <= 160 for line in wide_lines)
+    wide_hdr = next(line for line in wide_lines if "MODEL" in line)
+    wide_row = next(line for line in wide_lines if long_model in line)
+    assert wide_hdr.index("MODEL") == wide_row.index(long_model)
+
+    narrow = tui.render_tui_frame(snap, width=80, height=12,
+                                  options=tui.TuiOptions(color_mode="none", show_events=False))
+    narrow_lines = narrow.split("\n")
+    assert long_model not in narrow and all(_display_width(line) <= 80 for line in narrow_lines)
+    narrow_hdr = next(line for line in narrow_lines if "MODEL" in line)
+    narrow_row = next(line for line in narrow_lines if "coder" in line)
+    assert "m" * 12 in narrow_row
+    assert narrow_hdr.index("MODEL") == narrow_row.index("m" * 12)
+
+
 

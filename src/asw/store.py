@@ -211,7 +211,12 @@ def _open_database(db_path: Path, mode: str) -> sqlite3.Connection:
     """Open an existing database; unlike a plain path, a ``rw`` or ``ro`` URI never creates one."""
     _check_files(db_path)
     prefix = "file://" if db_path.is_absolute() else "file:"
-    return sqlite3.connect(f"{prefix}{quote(os.fsencode(db_path))}?mode={mode}", uri=True, isolation_level=None)
+    uri = f"{prefix}{quote(os.fsencode(db_path))}?mode={mode}"
+    # A cleanly closed WAL ledger has no sidecars; immutable avoids creating them. A live WAL
+    # ledger keeps the normal locking connection so it sees committed WAL events.
+    if mode == "ro" and not any(os.path.lexists(f"{db_path}{s}") for s in ("-wal", "-shm", "-journal")):
+        uri += "&immutable=1"
+    return sqlite3.connect(uri, uri=True, isolation_level=None)
 
 
 def _check_schema(conn: sqlite3.Connection, db_path: Path) -> bool:
@@ -311,6 +316,7 @@ class LedgerStore:
         self.squad_dir = Path(squad_dir)
         self.db_path = self.squad_dir / DB_NAME
         self.clock = clock or utc_now
+        self._read_identity: tuple[Any, ...] | None = None
         assert_local_filesystem(self.db_path, fs_detector)
         if not _check_files(self.db_path):
             raise FileNotFoundError(f"No ledger at {self.db_path}; run `asw start` first")
@@ -406,27 +412,78 @@ class LedgerStore:
     ) -> list[LedgerEvent]:
         """Read one initialized mission, or return [] if its append-only tail is unchanged."""
         # A disappearing ledger must never be recreated by a dashboard refresh.
-        conn = _open_database(self.db_path, "ro")
-        try:
-            if mission_id is None:
-                row = conn.execute(
-                    "SELECT mission_id FROM events WHERE event_type = 'mission_init' ORDER BY seq DESC LIMIT 1"
-                ).fetchone()
-                if row is None:
-                    raise ValueError("No mission in this ledger")
-                mission_id = row[0]
-            if previous is not None and previous[0] == mission_id:
-                latest = conn.execute(
-                    "SELECT MAX(seq) FROM events WHERE mission_id = ?", (mission_id,)
-                ).fetchone()[0]
-                if latest == previous[1]:
-                    return []
-            events = _select_events(conn, mission_id)
-            if not any(e.event_type is EventType.MISSION_INIT for e in events):
-                raise ValueError(f"Unknown mission: {mission_id}")
-            return events
-        finally:
+        def fingerprint() -> tuple[Any, ...]:
+            parts: list[Any] = []
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                try:
+                    info = os.lstat(f"{self.db_path}{suffix}")
+                except FileNotFoundError:
+                    parts.append(None)
+                else:
+                    parts.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+            return tuple(parts)
+
+        def changed(before: tuple[Any, ...], after: tuple[Any, ...], immutable: bool) -> bool:
+            if immutable:
+                return after != before
+            # A WAL writer may append without touching ledger.db; its sidecar presence and
+            # the database identity are what make a normal-locking read unsafe to keep.
+            return after[0] != before[0] or tuple(p is not None for p in after[1:]) != tuple(
+                p is not None for p in before[1:])
+
+        def identity(parts: tuple[Any, ...]) -> tuple[Any, ...]:
+            db = parts[0]
+            return (None if db is None else (db[0], db[1], db[4]),
+                    tuple(p is not None for p in parts[1:]))
+
+        while True:
+            immutable = not any(os.path.lexists(f"{self.db_path}{s}") for s in ("-wal", "-shm", "-journal"))
+            before = fingerprint()
+            try:
+                conn = _open_database(self.db_path, "ro")
+            except sqlite3.DatabaseError:
+                if changed(before, fingerprint(), immutable):
+                    previous = None
+                    continue
+                raise
+            try:
+                conn.execute("BEGIN")
+                if mission_id is None:
+                    row = conn.execute(
+                        "SELECT mission_id FROM events WHERE event_type = 'mission_init' ORDER BY seq DESC LIMIT 1"
+                    ).fetchone()
+                    if row is None:
+                        raise ValueError("No mission in this ledger")
+                    requested = row[0]
+                else:
+                    requested = mission_id
+                result = None
+                if (previous is not None and previous[0] == requested
+                        and self._read_identity == identity(before)):
+                    latest = conn.execute(
+                        "SELECT MAX(seq) FROM events WHERE mission_id = ?", (requested,)
+                    ).fetchone()[0]
+                    if latest == previous[1]:
+                        result = []
+                if result is None:
+                    events = _select_events(conn, requested)
+                    if not any(e.event_type is EventType.MISSION_INIT for e in events):
+                        raise ValueError(f"Unknown mission: {requested}")
+                    result = events
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.close()
+                # A read that raced a ledger change is not a valid snapshot; retry.
+                if changed(before, fingerprint(), immutable):
+                    previous = None
+                    continue
+                raise
             conn.close()
+            if changed(before, fingerprint(), immutable):
+                previous = None
+                continue
+            self._read_identity = identity(before)
+            return result
 
 
 # --- deterministic fold -----------------------------------------------------
