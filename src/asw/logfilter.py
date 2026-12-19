@@ -29,7 +29,8 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from asw.redact import (
-    _newline_spellings,
+    _multiline_pattern,
+    _multiline_patterns,
     _strip_sequences,
     PEM_BEGIN_RE,
     REDACTED_SECRET,
@@ -112,11 +113,16 @@ class StreamSanitizer:
 
     def __init__(self, secrets: tuple[str, ...]) -> None:
         self._secrets = secrets
-        multiline = {variant for secret in secrets if "\n" in secret for variant in _newline_spellings(secret)}
-        self._multiline = tuple((secret, secret[:secret.index("\n") + 1]) for secret in multiline)
+        multiline = {secret.replace("\r\n", "\n") for secret in secrets if "\n" in secret}
+        self._multiline = tuple(
+            (secret, _multiline_pattern([secret.split("\n", 1)[0], ""]), _multiline_patterns(secret)[0][0])
+            for secret in multiline
+        )
         self._pending = ""  # completed lines that may start a multiline secret
         self._covered = 0  # leading characters of those lines already matched by a released secret
-        self._overlap = max(OVERLAP, 2 * max(map(len, secrets), default=0), 2 * max(map(len, multiline), default=0))
+        self._overlap = max(OVERLAP, 2 * max(map(len, secrets), default=0),
+                            2 * max((len(longest) for secret in multiline
+                                     for _, longest in _multiline_patterns(secret)), default=0))
         self._chunks: list[str] = []  # the unfinished line
         self._held = 0
         self._key: str | None = None  # the line prefix of a private key whose end has not been seen
@@ -184,18 +190,23 @@ class StreamSanitizer:
         cut = len(text)
         available = text + lookahead
         spans = [(0, self._covered)] if self._covered else []
-        for secret, first in self._multiline:
-            start = available.find(first)
-            while 0 <= start < len(text):
-                if available.startswith(secret, start):
-                    spans.append((start, start + len(secret)))
-                elif len(available) - start < len(secret) and secret.startswith(available[start:]):
+        for secret, first, pattern in self._multiline:
+            for prefix in first.finditer(available):
+                start = prefix.start()
+                if start >= len(text):
+                    break
+                if match := pattern.match(available, start):
+                    spans.append(match.span())
+                    continue
+                if len(available) - start >= len(secret) + secret.count("\n"):
+                    continue
+                suffix = available[start:].replace("\r\n", "\n")
+                if secret.startswith(suffix) or (suffix.endswith("\r") and secret.startswith(suffix[:-1] + "\n")):
                     if final:
                         if len(available) - start >= 6:
                             spans.append((start, len(available)))
                     else:
                         cut = min(cut, text.rfind("\n", 0, start) + 1)
-                start = available.find(first, start + 1)
 
         self._pending = text[cut:]
         if not cut:
@@ -323,8 +334,13 @@ def sanitized_tail(stream: BinaryIO, limit: int, secrets: tuple[str, ...] | None
     sanitizer = StreamSanitizer(secrets)
     start = max(0, stream.seek(0, os.SEEK_END) - TAIL_WINDOW)
     if start and secrets:
-        values = {value.encode("utf-8", "surrogateescape") for secret in secrets for value in _newline_spellings(secret)}
-        lookaround = max(1, max(map(len, values))) - 1
+        values = {secret.encode("utf-8", "surrogateescape") for secret in secrets if "\n" not in secret}
+        multiline = {
+            (re.compile(pattern.pattern.encode("utf-8", "surrogateescape")), len(longest.encode("utf-8", "surrogateescape")))
+            for secret in secrets if "\n" in secret
+            for pattern, longest in _multiline_patterns(secret.replace("\r\n", "\n"))
+        }
+        lookaround = max(1, max(map(len, values), default=0), max((size for _, size in multiline), default=0)) - 1
         before = min(start, lookaround)
         stream.seek(start - before)
         edge = stream.read(before + lookaround)
@@ -335,6 +351,13 @@ def sanitized_tail(stream: BinaryIO, limit: int, secrets: tuple[str, ...] | None
                 match = edge.find(value, max(0, before - len(value) + 1), before + len(value) - 1)
                 if 0 <= match < before:
                     offset = min(offset, match)
+        for pattern, size in multiline:
+            match = pattern.search(edge, max(0, before - size + 1))
+            while match is not None and match.start() < offset:
+                if match.end() > before:
+                    offset = match.start()
+                    break
+                match = pattern.search(edge, match.start() + 1)
         start += offset - before
     stream.seek(start)
     tail = b""

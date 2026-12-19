@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import subprocess
 import sys
@@ -6,7 +7,7 @@ import sys
 import pytest
 
 from asw import logfilter
-from asw.redact import REDACTED_SECRET, sensitive_env_values
+from asw.redact import REDACTED_SECRET, redact_output, sensitive_env_values
 from asw.spawn import extract_host_result_and_usage
 
 
@@ -25,6 +26,79 @@ def test_multiline_secret_at_every_read_boundary(value_break, output_break, pref
         assert REDACTED_SECRET.encode() in output
         assert output.startswith(b"before" + output_break.encode() + prefix.encode())
         assert output.endswith(b"after" + output_break.encode())
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+@pytest.mark.parametrize("value_breaks", [("\n", "\n"), ("\r\n", "\r\n"), ("\n", "\r\n")])
+def test_mixed_endings_at_every_byte_split(depth, value_breaks):
+    lines = ("aébcdefgh", "ijklmnop", "qrstuvwx")
+    secrets = sensitive_env_values({"API_KEY": lines[0] + value_breaks[0] + lines[1] + value_breaks[1] + lines[2]})
+    value = lines[0] + "\r\n" + lines[1] + "\n" + lines[2]
+    for _ in range(depth):
+        value = json.dumps(value, ensure_ascii=False)[1:-1]
+    text = f"before\r\nresult: {value}\nafter\r\n"
+    assert redact_output(text, secrets) == f"before\r\nresult: {REDACTED_SECRET}\nafter\r\n"
+    raw = text.encode()
+    marker = REDACTED_SECRET if depth else f"{REDACTED_SECRET}\r\n{REDACTED_SECRET}\n{REDACTED_SECRET}"
+    expected = f"before\r\nresult: {marker}\nafter\r\n".encode()
+    for split in range(len(raw) + 1):
+        sanitizer = logfilter.StreamSanitizer(secrets)
+        assert sanitizer.feed(raw[:split]) + sanitizer.feed(raw[split:]) + sanitizer.finish() == expected
+
+
+def test_mixed_endings_with_a_hundred_lines():
+    lines = [f"block-{i:03}" for i in range(100)]
+    value = "".join(line + ("\r\n" if i % 2 else "\n") for i, line in enumerate(lines[:-1])) + lines[-1]
+    secrets = ("\n".join(lines),)
+    for _ in range(3):
+        assert redact_output(value, secrets) == REDACTED_SECRET
+        sanitizer = logfilter.StreamSanitizer(secrets)
+        raw = value.encode() + b"\n"
+        output = b"".join(sanitizer.feed(bytes([byte])) for byte in raw) + sanitizer.finish()
+        assert output.count(REDACTED_SECRET.encode()) >= 1
+        assert all(line.encode() not in output for line in lines)
+        value = json.dumps(value)[1:-1]
+
+
+@pytest.mark.parametrize("prefix", [REDACTED_SECRET, "[REDACTED_PREFIX]"])
+def test_mixed_endings_with_json_lines_and_redacted_prefix(prefix):
+    secrets = (f'{prefix}\n"ijklmnop"\nqrstuvwx',)
+    value = f'{prefix}\r\n"ijklmnop"\nqrstuvwx'
+    assert redact_output(f"before\n{value}\nafter\n", secrets) == f"before\n{REDACTED_SECRET}\nafter\n"
+
+
+def test_mixed_endings_in_nested_json():
+    value = "aébcdefgh\nijklmnop\r\nqrstuvwx"
+    secrets = ("aébcdefgh\nijklmnop\nqrstuvwx",)
+    document = json.dumps({"message": json.dumps({"value": value}), "other": "ordinary"})
+    output = json.loads(redact_output(document, secrets))
+    assert json.loads(output["message"]) == {"value": REDACTED_SECRET}
+    assert output["other"] == "ordinary"
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_mixed_endings_across_tail_window(monkeypatch, depth):
+    secrets = ("aébcdefgh\r\nijklmnop\r\nqrstuvwx",)
+    value, after = "aébcdefgh\r\nijklmnop\nqrstuvwx", b"\r\nordinary end\n"
+    for _ in range(depth):
+        value = json.dumps(value, ensure_ascii=False)[1:-1]
+    raw = value.encode()
+    for retained in range(1, len(raw)):
+        monkeypatch.setattr(logfilter, "TAIL_WINDOW", retained + len(after))
+        tail = logfilter.sanitized_tail(io.BytesIO(b"ordinary before " + raw + after), 200, secrets)
+        assert tail.startswith(REDACTED_SECRET)
+        assert tail.replace(REDACTED_SECRET, "").lstrip("\r\n") == after.decode().lstrip("\r\n")
+
+
+def test_mixed_endings_in_sidecar(tmp_path):
+    raw, published = tmp_path / "raw" / "capture", tmp_path / "published"
+    sidecar = logfilter._Sidecar(raw, published)
+    try:
+        os.write(sidecar._writer, b"before\nabcdefgh\r\nijklmnop\nqrstuvwx\nafter\n")
+        sidecar.publish(("abcdefgh\r\nijklmnop\r\nqrstuvwx",))
+        assert published.read_text() == f"before\n{REDACTED_SECRET}\nafter\n"
+    finally:
+        sidecar.discard()
 
 
 @pytest.mark.parametrize("secrets", [("abcdefgh",), ("abcdefgh\nijklmnop",)])
