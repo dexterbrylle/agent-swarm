@@ -517,11 +517,11 @@ def test_cli_finish_blocks_inconclusive_claim_and_open_checklist(mission, tmp_pa
 @pytest.mark.parametrize("watch", [["status", "--watch"], ["watch"]])
 def test_cli_fail_and_watch_once(mission, capsys, watch):
     squad, flags = mission
-    LedgerStore(squad).append("m1", EventType.WORKER_SPAWNING, {"harness": "codex\x1b[2J"}, "coder")
+    LedgerStore(squad).append("m1", EventType.WORKER_SPAWNING, {"model": "codex\x1b[2J"}, "coder")
     assert run(capsys, "collect", *flags, "scout", "--fail", "no result file")[0] == 0
     code, frame = run(capsys, *watch, *flags, "--once")
     assert code == 0
-    assert "G1:BLOCK" in frame and "scout" in frame and "FAILED" in frame and "codex" in frame
+    assert "G1:BLOCK" in frame and "Next: failed scout" in frame and "codex" in frame
     assert "events=4" in frame and "\x1b" not in frame
 
 

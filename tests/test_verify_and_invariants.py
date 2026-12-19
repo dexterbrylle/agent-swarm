@@ -731,7 +731,7 @@ def test_watch_marks_unconfigured_g3_and_self_reported_g4(mission, tmp_path, cap
     complete(capsys, tmp_path, flags,
              claim(evidence={"command": "x", "mode": "REPLAY_VERIFIED", "exit_code": 0}))
     assert cli.main(["watch", *flags, "--once"]) == 0
-    assert "G3:- G4:BLOCK" in capsys.readouterr().out
+    assert "G3:off G4:BLOCK" in capsys.readouterr().out
 
 
 # --- Wave 1: bundle lock, allowed prefixes, resolvable checklists -----------
