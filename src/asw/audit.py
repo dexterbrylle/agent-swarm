@@ -26,11 +26,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from asw.evidence import NEXT_STEPS, VERDICTS, claim_coverage, parse_iso_instant
+from asw.evidence import NEXT_STEPS, VERDICTS, claim_coverage, event_time as _event_time
+from asw.evidence import parse_ledger_time as _parse_time
 from asw.redact import contains_secret
-from asw.schema import EventType, LedgerEvent, valid_claim_id
+from asw.schema import EventType, LedgerEvent, valid_claim_id, worker_result_from_dict
 from asw.spawn import mission_state
-from asw.store import FINISHED_STATUS, effective_spend, malformed_spend_count, raw_spend
+from asw.store import FINISHED_STATUS, ROLE_RE, effective_spend, malformed_spend_count, raw_spend
 
 DEFAULT_STALE_HOURS = 24.0
 DEFAULT_ABANDONED_HOURS = 168.0
@@ -59,27 +60,6 @@ def safe_id(value: Any, *, scope_key: bytes | None = None, namespace: str = "id"
     return f"h:{digest}"
 
 
-def _parse_time(text: Any) -> datetime | None:
-    if not isinstance(text, str) or not text.strip():
-        return None
-    candidate = text.strip()
-    try:
-        return parse_iso_instant(candidate)
-    except ValueError:
-        pass
-    try:
-        parsed = datetime.fromisoformat(candidate[:-1] + "+00:00" if candidate.endswith("Z") else candidate)
-        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
-    except (ValueError, OverflowError):  # an offset can push a valid date out of range
-        return None
-
-
-def _event_time(event: LedgerEvent) -> datetime | None:
-    """When the event was recorded; None for a time no asw ledger can hold."""
-    moment = _parse_time(event.timestamp)
-    return moment if moment is not None and 2000 <= moment.year < 2100 else None
-
-
 def _optional(value: Any, kind: type) -> bool:
     return value is None or isinstance(value, kind)
 
@@ -89,8 +69,9 @@ def _name(value: Any) -> bool:
 
 
 def _claim_ok(claim: Any) -> bool:
-    return (isinstance(claim, dict) and valid_claim_id(claim.get("claim_id")) and isinstance(claim.get("verdict"), str)
-            and claim["verdict"] in VERDICTS and _optional(claim.get("evidence"), dict))
+    return (valid_claim_id(claim.get("claim_id")) and isinstance(claim.get("verdict"), str)
+            and claim["verdict"] in VERDICTS and _optional(claim.get("evidence"), dict)
+            and isinstance(claim.get("summary", ""), str))
 
 
 def _well_formed(event: LedgerEvent) -> bool:
@@ -100,14 +81,14 @@ def _well_formed(event: LedgerEvent) -> bool:
     kind, data = event.event_type, event.payload
     try:
         mission_state([event])
+        if kind is EventType.WORKER_COMPLETE:
+            worker_result_from_dict(data["result"])
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         return False
     if kind in _ROLE_EVENTS and not _name(event.role):
         return False
     if kind is EventType.WORKER_COMPLETE:
-        result = data.get("result")
-        claims = result.get("claims") if isinstance(result, dict) else None
-        return isinstance(result, dict) and _optional(claims, list) and all(map(_claim_ok, claims or []))
+        return True
     if kind is EventType.CLAIM_VERIFIED:
         return _claim_ok(data)
     if kind is EventType.CHECKLIST_RESOLVED:
@@ -160,7 +141,7 @@ def _lifecycle(
     stale_h: float,
     abandoned_h: float,
 ) -> dict[str, Any]:
-    finished = [e for e in events if e.event_type is EventType.MISSION_FINISH]
+    finished = [e for e in events if e.event_type is EventType.MISSION_FINISH and _event_time(e) is not None]
     parsed_times = [dt for e in events if (dt := _event_time(e)) is not None]
     last = max(parsed_times) if parsed_times else None
     raw_age_h = (as_of - last).total_seconds() / 3600.0 if last is not None else None
@@ -186,7 +167,7 @@ def _lifecycle(
     return {
         "status": status,
         "has_finish_event": bool(finished),
-        "finish_events": sum(e.event_type is EventType.MISSION_FINISH for e in events),
+        "finish_events": len(finished),
         "idle_hours": age_h,
         "open_launches": open_launches,
     }
@@ -210,9 +191,9 @@ def audit_mission(
     parsed_times = [dt for e in valid if (dt := _event_time(e)) is not None]
     first_ts = _format_utc(min(parsed_times)) if parsed_times else None
     last_ts = _format_utc(max(parsed_times)) if parsed_times else None
-    bad_ts = sum(_event_time(e) is None for e in valid)
+    bad_ts = sum(_event_time(e) is None for e in events)
     coverage = claim_coverage(
-        valid,
+        (event for event in events if ROLE_RE.fullmatch(event.role or "")),
         role_formatter=lambda r: safe_id(r, scope_key=scope_key, namespace="role"),
         claim_formatter=lambda c: safe_id(c, scope_key=scope_key, namespace="claim"),
     )
