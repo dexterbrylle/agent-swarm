@@ -14,7 +14,7 @@ import sys
 import termios
 import time
 import tty
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
@@ -83,6 +83,7 @@ class WorkerRow:
     model: str
     elapsed: str
     tokens: str
+    key: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -337,7 +338,7 @@ def build_snapshot(
         worker_rows.append(WorkerRow(
             name=clean(role), role_kind=classify_role(role, det), state=st_lbl, animating=anim,
             model=clean(det.get("model") or "—") or "—", elapsed=_fmt_elapsed(age),
-            tokens=_fmt_tokens(w.get("tokens_used"), clean),
+            tokens=_fmt_tokens(w.get("tokens_used"), clean), key=role,
         ))
 
     ev_lines: list[EventLine] = []
@@ -857,11 +858,12 @@ def run_tui(
             if old_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
-    def _owner(snap: TuiSnapshot) -> tuple[str, int, str] | None:
+    def _owner(snap: TuiSnapshot) -> tuple[str, str] | None:
         if not snap.workers:
             return None
         index = min(max(0, opts.selected), len(snap.workers) - 1)
-        return (snap.mission_id, index, snap.workers[index].name)
+        row = snap.workers[index]
+        return (snap.mission_id, row.key or row.name)
 
     def _sync_log_owner(snap: TuiSnapshot) -> None:
         owner = _owner(snap)
@@ -1044,20 +1046,14 @@ def run_tui(
                 previous = snapshot
                 snapshot = _call_poll()
                 old_index = opts.selected
-                old = previous.workers[old_index].name if old_index < len(previous.workers) else None
-                names = [row.name for row in snapshot.workers]
-                if previous.mission_id != snapshot.mission_id or old not in names:
+                old_row = previous.workers[old_index] if old_index < len(previous.workers) else None
+                old_key = (old_row.key or old_row.name) if old_row is not None else None
+                keys = [row.key or row.name for row in snapshot.workers]
+                if previous.mission_id != snapshot.mission_id or old_key is None or old_key not in keys:
                     opts.selected, opts.expanded, opts.scroll = 0, False, 0
                     read_tail = True
                 else:
-                    matches = [i for i, name in enumerate(names) if name == old]
-                    new_index = matches[0] if len(matches) == 1 else (
-                        old_index if old_index < len(names) and names[old_index] == old else matches[0]
-                    )
-                    moved_owner = (previous.mission_id, old_index, old)
-                    if last_painted["owner"] == moved_owner:
-                        last_painted["owner"] = (snapshot.mission_id, new_index, old)
-                    opts.selected = new_index
+                    opts.selected = keys.index(old_key)
                     if not opts.paused and (not opts.scroll or not opts.log):
                         read_tail = True
                 if sig_state["stop"] is not None:

@@ -2981,3 +2981,134 @@ def test_q4_header_fits_two_digit_wave_at_width_60():
     rows = _plain(tui.render_tui_frame(snap, width=60, height=24, options=tui.TuiOptions())).splitlines()
     assert rows[1].rstrip().endswith("1 failed"), rows[1]
     assert _display_width(rows[1]) <= 60
+
+
+def _s1_redacted_snapshot(roles, models, order=None):
+    from asw.schema import MissionState
+
+    state = MissionState("m1", "Watch roles", "done", "", workers={
+        role: {"state": "running", "details": {"model": models[role]}} for role in roles
+    })
+    snap = tui.build_snapshot(state, "2026-12-19T07:00:00Z", set(), spellings=[], events=[],
+                              result_path=Path("result.json"), needs_collect_fn=lambda *_: False,
+                              age_seconds_fn=lambda *_: None)
+    if order is not None:
+        by_model = {row.model: row for row in snap.workers}
+        snap = dataclasses.replace(snap, workers=tuple(by_model[models[role]] for role in order))
+    return snap
+
+
+def _s1_log_title(text):
+    return next((line for line in text.splitlines() if "log  /" in line), "")
+
+
+def test_s1_removed_duplicate_name_worker_never_shows_previous_log(monkeypatch):
+    secrets = ("demoalpha", "demobeta")
+    monkeypatch.setattr(tui, "sensitive_env_values", lambda: secrets)
+    roles = ("worker-demoalpha", "worker-demobeta")
+    models = {roles[0]: "MODEL_ALPHA", roles[1]: "MODEL_BETA"}
+    current = {"roles": roles, "polls": 0, "after_poll": False, "raised": False}
+    frames = []
+
+    def poll(out):
+        current["polls"] += 1
+        if current["polls"] > 1:
+            if out.raw_frames():
+                before = len(out.raw_frames())
+                signal.raise_signal(signal.SIGWINCH)
+                assert len(out.raw_frames()) == before + 1
+                frames.append(("poll", out.latest_text()))
+            current["roles"] = (roles[0],)
+            current["after_poll"] = True
+        snap = _s1_redacted_snapshot(current["roles"], models)
+        if len(snap.workers) > 1:
+            assert snap.workers[0].name == snap.workers[1].name
+        return snap
+
+    def log(index, out):
+        role = sorted(current["roles"])[index]
+        if current["after_poll"] and not current["raised"]:
+            current["raised"] = True
+            before = len(out.raw_frames())
+            signal.raise_signal(signal.SIGWINCH)
+            assert len(out.raw_frames()) == before + 1
+            frames.append(("read", out.latest_text()))
+        return (f"{models[role]}_LOG",)
+
+    code, out = _fake_log_session(
+        monkeypatch, poll, log, iter([(0, b"\t"), (10, b""), (0, b"q")]))
+    assert code == 0
+    poll_frames = [text for kind, text in frames if kind == "poll"]
+    read_frames = [text for kind, text in frames if kind == "read"]
+    assert poll_frames and "MODEL_BETA" in _s1_log_title(poll_frames[0])
+    assert "MODEL_BETA_LOG" in poll_frames[0] and "MODEL_ALPHA_LOG" not in poll_frames[0]
+    assert read_frames and "MODEL_BETA_LOG" not in read_frames[0], read_frames[0]
+    final = out.latest_text()
+    assert "MODEL_ALPHA" in _s1_log_title(final) and "MODEL_ALPHA_LOG" in final, final
+    assert "MODEL_BETA_LOG" not in final, final
+
+
+def test_s1_reordered_duplicate_name_workers_keep_selected_log(monkeypatch):
+    secrets = ("demoalpha", "demobeta")
+    monkeypatch.setattr(tui, "sensitive_env_values", lambda: secrets)
+    roles = ("worker-demoalpha", "worker-demobeta")
+    models = {roles[0]: "MODEL_ALPHA", roles[1]: "MODEL_BETA"}
+    current = {"order": list(roles), "polls": 0, "after_poll": False, "raised": False}
+    frames = []
+
+    def poll(out):
+        current["polls"] += 1
+        if current["polls"] > 1:
+            if out.raw_frames():
+                before = len(out.raw_frames())
+                signal.raise_signal(signal.SIGWINCH)
+                assert len(out.raw_frames()) == before + 1
+                frames.append(("poll", out.latest_text()))
+            current["order"] = [roles[1], roles[0]]
+            current["after_poll"] = True
+        snap = _s1_redacted_snapshot(roles, models, current["order"])
+        assert snap.workers[0].name == snap.workers[1].name
+        return snap
+
+    def log(index, out):
+        role = current["order"][index]
+        if current["after_poll"] and not current["raised"]:
+            current["raised"] = True
+            before = len(out.raw_frames())
+            signal.raise_signal(signal.SIGWINCH)
+            assert len(out.raw_frames()) == before + 1
+            frames.append(("read", out.latest_text()))
+        return (f"{models[role]}_LOG",)
+
+    code, out = _fake_log_session(
+        monkeypatch, poll, log, iter([(0, b"\t"), (10, b""), (0, b"q")]))
+    assert code == 0
+    poll_frames = [text for kind, text in frames if kind == "poll"]
+    read_frames = [text for kind, text in frames if kind == "read"]
+    assert poll_frames and "MODEL_BETA" in _s1_log_title(poll_frames[0])
+    assert "MODEL_BETA_LOG" in poll_frames[0]
+    assert read_frames and "MODEL_BETA" in _s1_log_title(read_frames[0]), read_frames[0]
+    assert "MODEL_BETA_LOG" in read_frames[0] and "MODEL_ALPHA_LOG" not in read_frames[0]
+    final = out.latest_text()
+    assert "MODEL_BETA" in _s1_log_title(final), final
+    assert "MODEL_BETA_LOG" in final and "MODEL_ALPHA_LOG" not in final, final
+
+
+def test_key_with_secret_is_never_rendered_or_repr(monkeypatch):
+    from asw.schema import MissionState
+
+    secret = "topsecretkey"
+    role = f"worker-{secret}"
+    monkeypatch.setattr(tui, "sensitive_env_values", lambda: (secret,))
+    state = MissionState("m1", "Watch roles", "done", "", workers={
+        role: {"state": "running", "details": {"model": "MODEL_X"}},
+    })
+    snap = tui.build_snapshot(state, "2026-12-19T07:00:00Z", set(), spellings=[], events=[],
+                              result_path=Path("result.json"), needs_collect_fn=lambda *_: False,
+                              age_seconds_fn=lambda *_: None)
+    assert snap.workers[0].key == role
+    assert secret not in repr(snap)
+    for opts in (tui.TuiOptions(color_mode="none"),
+                 tui.TuiOptions(color_mode="none", expanded=True, log=("hello",))):
+        frame = tui.render_tui_frame(snap, width=100, height=24, options=opts)
+        assert secret not in frame, frame
