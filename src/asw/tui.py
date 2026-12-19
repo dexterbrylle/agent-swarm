@@ -555,6 +555,8 @@ def render_tui_frame(
         done = sum(row.state == "done" for row in snapshot.workers)
         failed = sum(row.state == "failed" for row in snapshot.workers)
         meta = f"wave {snapshot.wave} elapsed: {elapsed}{flags}  {running} running  {done} done  {failed} failed"
+        if len(meta) > bw:
+            meta = meta.replace("  ", " ")
         header = [
             f"{_gradient(emb[0], m, bold=True)}  {_gradient('agent-swarm', m, bold=True)}  {_watch_clip(mission, max(0, bw - 15 - len(badge)))}  {_style(badge, badge_spec, m, bold=True)}",
             f"{_gradient(emb[1], m, bold=True)}  {_watch_clip(meta, bw)}",
@@ -855,7 +857,19 @@ def run_tui(
             if old_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
+    def _owner(snap: TuiSnapshot) -> tuple[str, int, str] | None:
+        if not snap.workers:
+            return None
+        index = min(max(0, opts.selected), len(snap.workers) - 1)
+        return (snap.mission_id, index, snap.workers[index].name)
+
+    def _sync_log_owner(snap: TuiSnapshot) -> None:
+        owner = _owner(snap)
+        if owner != last_painted["owner"]:
+            last_painted["owner"], opts.log, opts.preview = owner, (), ()
+
     def _paint(snap: TuiSnapshot, fidx: int) -> None:
+        _sync_log_owner(snap)
         last_painted["snap"], last_painted["fidx"] = snap, fidx
         cols, rows = _term_size(out)
         if opts.scroll and opts.log:
@@ -891,19 +905,20 @@ def run_tui(
             _on_sigwinch(signum, _frame)
 
     def refresh_log() -> None:
+        if snapshot.workers:
+            opts.selected = min(max(0, opts.selected), len(snapshot.workers) - 1)
+        _sync_log_owner(snapshot)
         if not log_fn or not snapshot.workers:
             tail: tuple[str, ...] = ()
         else:
-            opts.selected = min(max(0, opts.selected), len(snapshot.workers) - 1)
             # A signal while the log is read must repaint this snapshot, never one from before the switch.
             last_painted["snap"] = snapshot
-            owner = (snapshot.mission_id, snapshot.workers[opts.selected].name)
-            if owner != last_painted["owner"]:
-                last_painted["owner"], opts.log, opts.preview = owner, (), ()
             tail = _call_slow(lambda: log_fn(opts.selected))
         if tail != opts.log:
             opts.log = tail
             opts.preview = tuple(map(preview_line, tail))
+        if not tail:
+            opts.scroll = 0
 
     key_parser = _KeyParser()
     handlers = [("SIGINT", _on_stop), ("SIGTERM", _on_stop), ("SIGHUP", _on_stop),
@@ -989,7 +1004,8 @@ def run_tui(
                             return 0
                         if ch in ("j", "k", "\t") and snapshot.workers:
                             if opts.expanded and ch != "\t":
-                                opts.scroll = max(0, opts.scroll + (1 if ch == "k" else -1))
+                                if opts.log:
+                                    opts.scroll = max(0, opts.scroll + (1 if ch == "k" else -1))
                                 if not opts.scroll and not opts.paused:
                                     read_tail = True
                                 dirty = True
@@ -1027,14 +1043,22 @@ def run_tui(
             if now >= next_poll:
                 previous = snapshot
                 snapshot = _call_poll()
-                old = previous.workers[opts.selected].name if opts.selected < len(previous.workers) else None
+                old_index = opts.selected
+                old = previous.workers[old_index].name if old_index < len(previous.workers) else None
                 names = [row.name for row in snapshot.workers]
                 if previous.mission_id != snapshot.mission_id or old not in names:
                     opts.selected, opts.expanded, opts.scroll = 0, False, 0
                     read_tail = True
                 else:
-                    opts.selected = names.index(old)
-                    if not opts.paused and not opts.scroll:
+                    matches = [i for i, name in enumerate(names) if name == old]
+                    new_index = matches[0] if len(matches) == 1 else (
+                        old_index if old_index < len(names) and names[old_index] == old else matches[0]
+                    )
+                    moved_owner = (previous.mission_id, old_index, old)
+                    if last_painted["owner"] == moved_owner:
+                        last_painted["owner"] = (snapshot.mission_id, new_index, old)
+                    opts.selected = new_index
+                    if not opts.paused and (not opts.scroll or not opts.log):
                         read_tail = True
                 if sig_state["stop"] is not None:
                     return _stop_code(int(sig_state["stop"]))

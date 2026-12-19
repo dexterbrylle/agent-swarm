@@ -2857,3 +2857,127 @@ def test_m4_second_header_line_fits_at_width_60_with_long_elapsed():
     snap = dataclasses.replace(_snapshot(workers=workers), elapsed="01:01:05")
     rows = _plain(tui.render_tui_frame(snap, width=60, height=24, options=tui.TuiOptions())).splitlines()
     assert rows[1].rstrip().endswith("1 failed"), rows[1]
+
+
+def _fake_log_session(monkeypatch, poll, log, actions, *, interval=10, size=(80, 24)):
+    tick = 0
+    out = _FakeTTYOut()
+    read_fd, write_fd = os.pipe()
+
+    def select_ready(reads, _writes, _errors, _timeout):
+        nonlocal tick
+        advance, keys = next(actions)
+        tick += advance
+        if keys:
+            os.write(write_fd, keys)
+        ready = [reads[1]]
+        if keys:
+            ready.append(read_fd)
+        return ready, [], []
+
+    try:
+        monkeypatch.setattr(tui.time, "monotonic", lambda: tick)
+        monkeypatch.setattr(tui.select, "select", select_ready)
+        monkeypatch.setattr(tui, "_job_control_orphaned", lambda: True)
+        monkeypatch.setattr(tui, "_term_size", lambda _: size)
+        monkeypatch.setattr(tui.termios, "tcgetattr", lambda _: [])
+        monkeypatch.setattr(tui.termios, "tcsetattr", lambda *_: None)
+        monkeypatch.setattr(tui.tty, "setcbreak", lambda _: None)
+        monkeypatch.setattr(tui.locale, "getpreferredencoding", lambda *_: "UTF-8")
+        code = tui.run_tui(squad_dir=".", mission_id=None, interval=interval, once=False,
+                           log_fn=lambda index: log(index, out), poll_fn=lambda _: poll(out),
+                           env={"TERM": "dumb", "ASW_NO_ANIM": "1"}, stdout=out,
+                           stdin=_FakeTTYIn(read_fd))
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    return code, out
+
+
+def test_q1_empty_expanded_log_stays_live_after_queued_scroll(monkeypatch):
+    snap = _snapshot(workers=(_worker("alpha", "worker"), _worker("beta", "worker")))
+    polls, available, reads = 0, False, []
+
+    def poll(_):
+        nonlocal polls
+        polls += 1
+        return snap
+
+    def log(index, _out):
+        reads.append((index, available))
+        if index == 0:
+            return ("ALPHA_TEXT",)
+        return ("BETA_TEXT",) if available else ()
+
+    def actions():
+        nonlocal available
+        yield 0, b"\r"
+        yield 0, b"\tk"
+        available = True
+        yield 10, b""
+        yield 10, b""
+        yield 0, b"q"
+
+    code, out = _fake_log_session(monkeypatch, poll, log, actions())
+    assert code == 0
+    assert polls == 3 and (1, False) in reads
+    assert (1, True) in reads, reads
+    assert "BETA_TEXT" in out.latest_text(), out.latest_text()
+
+
+def test_q2_resize_during_poll_after_tab_never_paints_previous_log(monkeypatch):
+    snap = _snapshot(workers=(_worker("alpha", "worker"), _worker("beta", "worker")))
+    frames = []
+
+    def poll(out):
+        if out.raw_frames():
+            before = len(out.raw_frames())
+            signal.raise_signal(signal.SIGWINCH)
+            assert len(out.raw_frames()) == before + 1
+            frames.append(out.latest_text())
+        return snap
+
+    def log(index, _out):
+        return (("ALPHA_TEXT", "BETA_TEXT")[index],)
+
+    code, _out = _fake_log_session(monkeypatch, poll, log, iter([(10, b"\t"), (0, b"q")]))
+    assert code == 0 and frames
+    assert "ALPHA_TEXT" not in frames[0], frames[0]
+
+
+def test_q3_redacted_workers_are_distinct_log_owners(monkeypatch):
+    from asw.schema import MissionState
+
+    roles = ("worker-demoalpha", "worker-demobeta")
+    state = MissionState("m1", "Watch roles", "done", "", workers={
+        roles[0]: {"state": "running", "details": {"model": "FIRST_MODEL"}},
+        roles[1]: {"state": "running", "details": {"model": "SECOND_MODEL"}},
+    })
+    monkeypatch.setattr(tui, "sensitive_env_values", lambda: ("demoalpha", "demobeta"))
+    snap = tui.build_snapshot(state, "2026-12-19T07:00:00Z", set(), spellings=[], events=[],
+                              result_path=Path("result.json"), needs_collect_fn=lambda *_: False,
+                              age_seconds_fn=lambda *_: None)
+    assert snap.workers[0].name == snap.workers[1].name
+    frames = []
+
+    def log(index, out):
+        if index == 1:
+            before = len(out.raw_frames())
+            signal.raise_signal(signal.SIGWINCH)
+            assert len(out.raw_frames()) == before + 1
+            frames.append(out.latest_text())
+        return (("FIRST_WORKER_TEXT", "SECOND_WORKER_TEXT")[index],)
+
+    code, out = _fake_log_session(monkeypatch, lambda _: snap, log, iter([(0, b"\t"), (0, b"q")]))
+    assert code == 0 and frames
+    assert "FIRST_WORKER_TEXT" not in frames[0], frames[0]
+    assert "SECOND_WORKER_TEXT" in out.latest_text()
+
+
+def test_q4_header_fits_two_digit_wave_at_width_60():
+    workers = (_worker("a", "worker", animating=True), _worker("b", "worker", state="done"),
+               _worker("c", "worker", state="failed"))
+    snap = dataclasses.replace(_snapshot(workers=workers), elapsed="01:01:05", wave=10)
+    rows = _plain(tui.render_tui_frame(snap, width=60, height=24, options=tui.TuiOptions())).splitlines()
+    assert rows[1].rstrip().endswith("1 failed"), rows[1]
+    assert _display_width(rows[1]) <= 60
