@@ -14,6 +14,7 @@ import pytest
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli
 from asw import fsutil
+from asw.audit import LIST_CAP
 from asw.fsutil import fix_permissions, private_mkdir, scan_permissions, validate_remediation_scope
 from asw.schema import EventType
 from asw.store import LedgerStore
@@ -562,3 +563,69 @@ def test_scan_leaves_bytes_times_and_listing_unchanged(tmp_path, live):
     assert scan_permissions(root)["complete"] is True
     assert fingerprint(root) == before and ((root / "ledger.db-wal") in root.iterdir()) is live
     conn.close()
+
+
+def test_doctor_caps_large_permission_lists_and_fixes_all_entries(tmp_path, capsys, ready):
+    root = make_ledger(tmp_path / ".agent-swarm")
+    for n in range(LIST_CAP + 15):
+        (root / "m1" / "logs" / f"w{n}.log").write_text("log")
+    expose(root)
+    full = scan_permissions(root)
+    total = full["insecure"]
+    assert total > LIST_CAP and len(full["findings"]) == total
+
+    code, out = doctor_exit(capsys, root)
+    perms = out["permissions"]
+    assert code == 0 and perms["scanned"] == full["scanned"] and perms["insecure"] == total
+    assert perms["ok"] is False and perms["complete"] is True
+    assert len(perms["findings"]) == LIST_CAP
+    assert perms["omitted"] == {"findings": total - LIST_CAP}
+    assert perms["skipped"] == [] and perms["failures"] == []
+
+    code, fixed_out = doctor_exit(capsys, root, "--fix-permissions")
+    fixed = fixed_out["fixed_permissions"]
+    assert code == 0 and fixed["ok"] is True and fixed["complete"] is True
+    assert fixed["changed"] == total and fixed["remaining"] == 0
+    assert len(fixed["entries"]) == LIST_CAP
+    assert fixed["omitted"] == {"entries": total - LIST_CAP}
+    assert fixed_out["permissions"]["insecure"] == 0
+    assert "omitted" not in fixed_out["permissions"]
+    assert not any(v & 0o077 for v in modes(root).values())
+
+
+def test_doctor_has_no_omitted_key_on_small_run(exposed, capsys, ready):
+    code, before = doctor_exit(capsys, exposed)
+    assert code == 0 and "omitted" not in before["permissions"]
+    code, after = doctor_exit(capsys, exposed, "--fix-permissions")
+    assert code == 0 and "omitted" not in after["permissions"] and "omitted" not in after["fixed_permissions"]
+
+
+def test_doctor_caps_skipped_and_failures_under_both_sections(tmp_path, capsys, ready, monkeypatch):
+    def fake_scan(_):
+        return {
+            "ok": False, "complete": False, "scanned": 310, "insecure": LIST_CAP,
+            "symlinks_skipped": LIST_CAP + 2, "hardlinks_skipped": 0, "legacy_squad_present": False,
+            "findings": [{"path": f"f{i}"} for i in range(LIST_CAP)],
+            "skipped": [{"path": f"s{i}"} for i in range(LIST_CAP + 2)],
+            "failures": [{"path": f"x{i}"} for i in range(LIST_CAP + 3)],
+        }
+
+    def fake_fix(_):
+        return {
+            "ok": False, "complete": False, "changed": LIST_CAP + 4, "remaining": 1,
+            "entries": [{"path": f"e{i}"} for i in range(LIST_CAP + 4)],
+            "skipped": [{"path": f"s{i}"} for i in range(LIST_CAP + 1)],
+            "failures": [{"path": f"x{i}"} for i in range(LIST_CAP + 5)],
+        }
+
+    monkeypatch.setattr(cli, "scan_permissions", fake_scan)
+    monkeypatch.setattr(cli, "fix_permissions", fake_fix)
+    _, out = doctor_exit(capsys, tmp_path / ".agent-swarm", "--fix-permissions")
+    perms, fixed = out["permissions"], out["fixed_permissions"]
+    assert len(perms["findings"]) == len(perms["skipped"]) == len(perms["failures"]) == LIST_CAP
+    assert perms["omitted"] == {"skipped": 2, "failures": 3}
+    assert perms["scanned"] == 310 and perms["insecure"] == LIST_CAP
+    assert len(fixed["entries"]) == len(fixed["skipped"]) == len(fixed["failures"]) == LIST_CAP
+    assert fixed["omitted"] == {"entries": 4, "skipped": 1, "failures": 5}
+    assert fixed["changed"] == LIST_CAP + 4 and fixed["remaining"] == 1
+
