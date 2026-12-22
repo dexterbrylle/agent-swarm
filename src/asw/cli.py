@@ -25,7 +25,7 @@ from typing import Any, ContextManager, Iterable, Mapping
 from asw import herdr, resources, schema
 from asw.evidence import ClaimLedger, claim_coverage, claim_generations, event_time, replayed_claims
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
-from asw.audit import DEFAULT_ABANDONED_HOURS, DEFAULT_STALE_HOURS, audit_ledger
+from asw.audit import DEFAULT_ABANDONED_HOURS, DEFAULT_STALE_HOURS, LIST_CAP, audit_ledger
 from asw.fsutil import fix_permissions, ledger_path, private_mkdir, scan_permissions, write_private_text
 from asw.ownership import OwnedDirectory, claimed_directory, exclusive
 from asw.policy import (
@@ -3057,6 +3057,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                                   f"Run agent-swarm --lead {available[0]}")
     if len(available) == 1:
         next_steps.append(f"Install a second agent CLI for cross-vendor review. Only {available[0]} is on PATH.")
+    def _cap(report: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+        capped = dict(report)
+        omitted = {key: len(report[key]) - LIST_CAP for key in keys if len(report[key]) > LIST_CAP}
+        for key in omitted:
+            capped[key] = report[key][:LIST_CAP]
+        if omitted:
+            capped["omitted"] = omitted
+        return capped
+
     _emit({
         "ok": ok,
         "clis": found,
@@ -3066,8 +3075,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "local_fs": local_fs,
         "config": config,
         "skills": skills,
-        "permissions": permissions,
-        **({"fixed_permissions": fixed} if fixed is not None else {}),
+        "permissions": _cap(permissions, ("findings", "skipped", "failures")),
+        **({"fixed_permissions": _cap(fixed, ("entries", "skipped", "failures"))} if fixed is not None else {}),
         "notes": notes,
         "next_steps": next_steps,
     })
