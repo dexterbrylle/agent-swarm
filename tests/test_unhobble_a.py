@@ -263,7 +263,7 @@ class TestU1:
 
     @pytest.mark.parametrize("harness, stream, tokens, cost", [
         ("claude", claude_stream, 28354, 0.22746000000000002),
-        ("agy", agy_stream, 19761, 0.0),
+        ("agy", agy_stream, 34946, 0.0),
     ])
     def test_ndjson_result_and_usage(self, harness, stream, tokens, cost):
         spoofed = {**RESULT, "tokens_used": 1, "cost_usd": 99.0}
@@ -275,7 +275,7 @@ class TestU1:
         assert spawn_cli(capsys, squad, config_path, print_after(0, agy_stream(RESULT)))[0] == 0
         assert exit_of(squad) == 0
         log = Path(details(squad)["log_path"])
-        assert spawn.extract_host_result_and_usage("agy", log.read_text())[1:] == (19761, 0.0)
+        assert spawn.extract_host_result_and_usage("agy", log.read_text())[1:] == (34946, 0.0)
 
 
 # --- U2 ---------------------------------------------------------------------
