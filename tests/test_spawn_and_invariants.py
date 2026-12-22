@@ -5,6 +5,7 @@ No test launches a real harness: every spawn runs ``sys.executable``.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -453,13 +454,15 @@ def test_headless_commands(tmp_path, provider, model, guard_flag):
     instruction = f"Read and execute {brief}"
     expected = {
         "anthropic": ["claude", "-p", "--output-format", "stream-json", "--verbose", "--json-schema", SCHEMA_JSON,
-                      *guard.cli_flags, *add_dir, "--model", model, instruction],
+                      *guard.cli_flags, *add_dir,
+                      "--tools", "Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands",
+                      "--model", model, instruction],
         "google": ["agy", "--output-format", "stream-json", "--json-schema", str(schema),
                    *guard.cli_flags, *add_dir, "--model", model, "-p", instruction],
         "openai": ["codex", "exec", "--json", "--skip-git-repo-check", *guard.cli_flags, "--model", model,
                    "--output-schema", str(schema), "-o", str(last), "-"],
         "pi": ["pi", "-p", "--mode", "json", "--no-session", *guard.cli_flags,
-               "--tools", "read,find,grep", "--no-mcp", "--model", model],
+               "--tools", "read,find,grep", "--no-mcp", "--no-skills", "--no-prompt-templates", "--model", model],
     }[provider]
     assert command == expected and guard_flag in guard.cli_flags
     if provider in ("openai", "pi"):  # the brief arrives on stdin: no path into .agent-swarm
@@ -604,8 +607,8 @@ def envelope(harness, result, *, noise=False):
     elif harness == "agy":
         out = json.dumps({"conversation_id": "c", "status": "SUCCESS", "response": text, "duration_seconds": 3.4,
                           "num_turns": 1, "cost_usd": 1.25,
-                          "usage": {"input_tokens": 1500, "output_tokens": 500, "thinking_tokens": 20,
-                                    "cache_read_tokens": 0, "total_tokens": 2000}})
+                          "usage": {"input_tokens": 1000, "output_tokens": 500, "thinking_tokens": 20,
+                                    "cache_read_tokens": 500, "total_tokens": 1500}})
     elif harness == "codex":
         out = jsonl({"type": "thread.started", "thread_id": "t"},
                     {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
@@ -616,7 +619,7 @@ def envelope(harness, result, *, noise=False):
     else:
         message = {"role": "assistant", "content": [{"type": "thinking", "thinking": "{}"},
                                                     {"type": "text", "text": text}],
-                   "usage": {"input": 1500, "output": 500, "cacheRead": 4000,
+                   "usage": {"input": 500, "output": 500, "cacheRead": 700, "cacheWrite": 300,
                              "cost": {"total": 1.25}}}
         out = jsonl({"type": "session"}, {"type": "message_end", "message": {"role": "user", "content": "x"}},
                     {"type": "message_end", "message": message}, {"type": "turn_end", "message": message},
@@ -666,6 +669,49 @@ def test_non_finite_and_negative_usage_is_ignored():
     text = '{"type":"result","structured_output":' + json.dumps(worker_json()) + \
         ',"usage":{"input_tokens":-5,"output_tokens":true},"total_cost_usd":NaN}'
     assert extract_host_result_and_usage("claude", text) == (None, 0, 0.0)  # NaN: the object is rejected
+
+
+def test_token_accounting_counts_cached_input_once_across_all_harnesses(tmp_path):
+    text = json.dumps(worker_json())
+    # pi reports cacheRead and cacheWrite separately from input; both are added across messages.
+    m1 = {"role": "assistant", "content": "step",
+          "usage": {"input": 100, "output": 50, "cacheRead": 4000, "cacheWrite": 600, "cost": {"total": 0.1}}}
+    m2 = {"role": "assistant", "content": text,
+          "usage": {"input": 200, "output": 80, "cacheRead": 5000, "cacheWrite": 300, "cost": {"total": 0.2}}}
+    pi_raw = jsonl({"type": "message_end", "message": m1}, {"type": "turn_end", "message": m1},
+                   {"type": "message_end", "message": m2}, {"type": "turn_end", "message": m2})
+    _, pi_tokens, pi_cost = extract_host_result_and_usage("pi", pi_raw)
+    assert pi_tokens == 100 + 50 + 4000 + 600 + 200 + 80 + 5000 + 300
+    assert pi_cost == pytest.approx(0.3)
+    pi_log = tmp_path / "pi.log"
+    pi_log.write_text(pi_raw, encoding="utf-8")
+    assert spawn._read_host_output("pi", pi_log)[1] == pi_tokens
+
+    # agy reports cache_read_tokens separately from input_tokens; thinking_tokens is inside output_tokens.
+    agy_raw = json.dumps({"event": "result", "result": {
+        "status": "SUCCESS", "structured_output": worker_json(),
+        "usage": {"input_tokens": 2315, "output_tokens": 48, "thinking_tokens": 31,
+                  "cache_read_tokens": 15185, "total_tokens": 2363},
+    }})
+    _, agy_tokens, _ = extract_host_result_and_usage("agy", agy_raw)
+    assert agy_tokens == 2315 + 48 + 15185
+
+    # codex input_tokens already includes cached_input_tokens: never count cached_input_tokens twice.
+    codex_raw = jsonl(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+        {"type": "turn.completed", "usage": {"input_tokens": 1500, "cached_input_tokens": 1200, "output_tokens": 500}},
+    )
+    _, codex_tokens, _ = extract_host_result_and_usage("codex", codex_raw)
+    assert codex_tokens == 2000
+
+    # claude counts input + output + cache_creation_input_tokens + cache_read_input_tokens.
+    claude_raw = json.dumps({
+        "type": "result", "structured_output": worker_json(),
+        "usage": {"input_tokens": 10, "output_tokens": 20,
+                  "cache_creation_input_tokens": 300, "cache_read_input_tokens": 4000},
+    })
+    _, claude_tokens, _ = extract_host_result_and_usage("claude", claude_raw)
+    assert claude_tokens == 4330
 
 
 def print_script(text):
@@ -1648,19 +1694,88 @@ def test_invalid_effort_is_refused(tmp_path, effort):
         build_headless_command(worker, compile_harness_guard(worker, tmp_path), tmp_path / "b.md")
 
 
-def test_pi_read_only_workers_get_pi_tool_names_and_no_mcp(tmp_path):
+FORBIDDEN_STARTUP_FLAGS = (
+    "--setting-sources", "--bare", "--safe-mode", "--no-context-files", "--no-extensions",
+)
+
+
+def test_pi_read_only_and_write_workers_get_mapped_tools_and_lean_flags(tmp_path):
+    brief = tmp_path / "b.md"
     worker = worker_policy("pi")
-    command = build_headless_command(worker, compile_harness_guard(worker, tmp_path), tmp_path / "b.md")
-    assert command[command.index("--tools") + 1] == "read,find,grep" and "--no-mcp" in command
-    assert "Bash" not in " ".join(command)
+    command = build_headless_command(worker, compile_harness_guard(worker, tmp_path), brief)
+    assert command[command.index("--tools") + 1] == "read,find,grep"
+    for flag in ("--no-mcp", "--no-skills", "--no-prompt-templates", "-e"):
+        assert flag in command
+    assert not any(flag in command for flag in FORBIDDEN_STARTUP_FLAGS)
+    assert "bash" not in command[command.index("--tools") + 1].split(",")
+
     writer = worker_policy("pi", "codebase_write")
-    command = build_headless_command(writer, compile_harness_guard(writer, tmp_path), tmp_path / "b.md")
-    assert "--tools" not in command and "--no-mcp" not in command
-    assert "--tools" not in build_headless_command(
-        worker_policy("anthropic"), compile_harness_guard(worker_policy("anthropic"), tmp_path), tmp_path / "b.md")
-    empty = build_worker_policy("scout", "codebase_readonly", "pi", "m", config=CONFIG, allowed_tools=[])
-    command = build_headless_command(empty, compile_harness_guard(empty, tmp_path), tmp_path / "b.md")
-    assert "--no-tools" in command and "--tools" not in command
+    write_cmd = build_headless_command(writer, compile_harness_guard(writer, tmp_path), brief)
+    assert write_cmd[write_cmd.index("--tools") + 1] == "read,find,grep,edit,write,bash"
+    for flag in ("--no-mcp", "--no-skills", "--no-prompt-templates", "-e"):
+        assert flag in write_cmd
+    assert not any(flag in write_cmd for flag in FORBIDDEN_STARTUP_FLAGS)
+
+    docs = worker_policy("pi", "docs")
+    docs_cmd = build_headless_command(docs, compile_harness_guard(docs, tmp_path), brief)
+    assert docs_cmd[docs_cmd.index("--tools") + 1] == "read,find,grep,edit,write"
+
+    all_names = build_worker_policy(
+        "coder", "codebase_write", "pi", "m", config=CONFIG,
+        allowed_tools=["Read", "view_file", "Glob", "find", "Grep", "ls", "list_dir", "Edit", "Write", "Bash"],
+    )
+    all_cmd = build_headless_command(all_names, compile_harness_guard(all_names, tmp_path), brief)
+    assert all_cmd[all_cmd.index("--tools") + 1] == "read,find,grep,ls,edit,write,bash"
+
+    for domain in ("codebase_readonly", "codebase_write"):
+        empty = build_worker_policy("scout", domain, "pi", "m", config=CONFIG, allowed_tools=[])
+        empty_cmd = build_headless_command(empty, compile_harness_guard(empty, tmp_path), brief)
+        assert "--no-tools" in empty_cmd and "--tools" not in empty_cmd
+        for flag in ("--no-mcp", "--no-skills", "--no-prompt-templates"):
+            assert flag in empty_cmd
+
+    # Even if a read-only policy is constructed bypassing build_worker_policy, write tools are refused.
+    for bad in ("Write", "Edit", "Bash"):
+        forged = dataclasses.replace(worker, allowed_tools=("Read", bad))
+        with pytest.raises(ValueError, match="read-only pi tool"):
+            spawn._pi_tool_flags(forged)
+    unknown = build_worker_policy("coder", "codebase_write", "pi", "m", config=CONFIG, allowed_tools=["WebFetch"])
+    with pytest.raises(ValueError, match="No pi tool"):
+        spawn._pi_tool_flags(unknown)
+
+
+def test_claude_workers_get_lean_startup_flags_and_tools(tmp_path):
+    brief = tmp_path / "b.md"
+    for domain, expected_tools in (
+        ("codebase_readonly", "Read,Glob,Grep"),
+        ("codebase_write", "Read,Glob,Grep,Edit,Write,Bash"),
+    ):
+        worker = worker_policy("anthropic", domain, model="default")
+        guard = compile_harness_guard(worker, tmp_path)
+        command = build_headless_command(worker, guard, brief)
+        assert "--strict-mcp-config" in command and "--disable-slash-commands" in command
+        assert not any(flag in command for flag in FORBIDDEN_STARTUP_FLAGS)
+        idx = command.index("--tools")
+        assert command[idx + 1] == expected_tools
+        assert "StructuredOutput" not in command[idx + 1].split(",")
+        assert "StructuredOutput" in command[command.index("--allowedTools") + 1].split(",")
+        # --tools is variadic: it must always be followed by another flag, never by the prompt.
+        assert command[idx + 2].startswith("-") and command[idx + 2] != command[-1]
+
+    empty = build_worker_policy("scout", "codebase_readonly", "anthropic", "default", config=CONFIG, allowed_tools=[])
+    empty_cmd = build_headless_command(empty, compile_harness_guard(empty, tmp_path), brief)
+    idx = empty_cmd.index("--tools")
+    assert empty_cmd[idx + 1] == ""
+    assert empty_cmd[idx + 2].startswith("-") and empty_cmd[idx + 2] != empty_cmd[-1]
+    assert empty_cmd[empty_cmd.index("--allowedTools") + 1] == "StructuredOutput"
+
+    explicit = build_worker_policy(
+        "coder", "codebase_write", "anthropic", "sonnet", config=CONFIG,
+        allowed_tools=["Read", "StructuredOutput", "Edit"],
+    )
+    explicit_cmd = build_headless_command(explicit, compile_harness_guard(explicit, tmp_path), brief)
+    assert explicit_cmd[explicit_cmd.index("--tools") + 1] == "Read,Edit"
+    assert "StructuredOutput" in explicit_cmd[explicit_cmd.index("--allowedTools") + 1].split(",")
 
 
 def test_cli_spawn_passes_the_configured_effort_through(mission, tmp_path, capsys, monkeypatch):
