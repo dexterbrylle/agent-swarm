@@ -266,6 +266,30 @@ def test_pi_emits_tool_call_extension(tmp_path):
     assert artifact.enforcement_grade is EnforcementGrade.HOOK
     assert stat.S_IMODE(artifact.hook_path.stat().st_mode) == 0o400
     assert 'pi.on("tool_call", ' in artifact.hook_path.read_text()
+    data = json.loads(artifact.policy_path.read_text())
+    assert data["allowed_tools"] == ["read", "find", "grep"]
+    assert data["denied_tools"] == ["bash", "edit", "write"]
+
+
+def test_pi_guard_rejects_unknown_and_denied_mapped_tools(tmp_path):
+    unknown = build_worker_policy("coder", "codebase_write", "pi", "deepseek-v4", allowed_tools=["WebFetch"])
+    with pytest.raises(ValueError, match="No pi tool for 'WebFetch'"):
+        compile_harness_guard(unknown, tmp_path)
+    assert not (tmp_path / "coder").exists()
+
+    denied = replace(
+        build_worker_policy("coder", "codebase_write", "pi", "deepseek-v4", allowed_tools=["Read", "Glob"]),
+        denied_tools=("Glob",),
+    )
+    artifact = compile_harness_guard(denied, tmp_path)
+    assert json.loads(artifact.policy_path.read_text())["denied_tools"] == ["find"]
+    check = subprocess.run(
+        [str(artifact.hook_path.with_name("pre_tool_use.py"))],
+        input=json.dumps({"tool_name": "find", "tool_input": {}}),
+        text=True, capture_output=True, timeout=5,
+    )
+    assert check.returncode == 2
+    assert "Tool blocked by worker policy" in check.stderr
 
 
 def test_role_harness_and_override_route_the_cli():

@@ -9,6 +9,7 @@ import dataclasses
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1742,6 +1743,52 @@ def test_pi_read_only_and_write_workers_get_mapped_tools_and_lean_flags(tmp_path
     unknown = build_worker_policy("coder", "codebase_write", "pi", "m", config=CONFIG, allowed_tools=["WebFetch"])
     with pytest.raises(ValueError, match="No pi tool"):
         spawn._pi_tool_flags(unknown)
+
+
+@pytest.mark.parametrize("domain", ["codebase_readonly", "docs", "codebase_write"])
+def test_pi_guard_hook_matches_launched_tools_across_domains(tmp_path, domain):
+    worker = worker_policy("pi", domain)
+    guard = compile_harness_guard(worker, tmp_path / domain)
+    command = build_headless_command(worker, guard, tmp_path / "b.md")
+    launched = command[command.index("--tools") + 1].split(",")
+    known_pi_tools = sorted(set(spawn.PI_TOOLS.values()))
+    assert set(launched) <= set(known_pi_tools)
+    assert "find" in launched
+
+    cases = [
+        (tool, {"command": "echo ok"} if tool == "bash" else {"path": "app.py"})
+        for tool in known_pi_tools
+    ]
+    hook = guard.hook_path.with_name("pre_tool_use.py")
+    for tool, tool_input in cases:
+        check = subprocess.run(
+            [sys.executable, "-I", str(hook)],
+            input=json.dumps({"tool_name": tool, "tool_input": tool_input}),
+            text=True, capture_output=True, timeout=5,
+        )
+        if tool in launched:
+            assert check.returncode == 0, (domain, tool, check.stderr)
+        else:
+            assert check.returncode == 2, (domain, tool, check.stderr)
+            assert "Tool blocked by worker policy" in check.stderr
+
+    node = shutil.which("node")
+    if node is not None:
+        script = """
+import fs from "node:fs";
+let check;
+const { default: guard } = await import(process.argv[1]);
+guard({ on: (name, handler) => { if (name === "tool_call") check = handler; } });
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+const results = cases.map(([toolName, input]) => Boolean(check({ toolName, input })?.block));
+console.log(JSON.stringify(results));
+"""
+        run = subprocess.run(
+            [node, "--input-type=module", "-e", script, str(guard.hook_path)],
+            input=json.dumps(cases),
+            text=True, capture_output=True, check=True, timeout=15,
+        )
+        assert json.loads(run.stdout) == [tool not in launched for tool, _ in cases]
 
 
 def test_claude_workers_get_lean_startup_flags_and_tools(tmp_path):

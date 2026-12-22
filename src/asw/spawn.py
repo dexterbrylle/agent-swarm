@@ -31,9 +31,12 @@ from asw.logfilter import filter_command, start_filtered
 from asw.policy import (
     EnvPolicy,
     HarnessGuardArtifact,
+    PI_READ_ONLY_TOOLS,
+    PI_TOOLS,
     WorkerPolicy,
     build_isolated_env,
     compile_harness_guard,
+    pi_tool_names,
     streams_output,
     system_helper_env,
     terminal_command,
@@ -506,14 +509,6 @@ def check_budgets_before_spawn(
 # --- spawn ------------------------------------------------------------------
 
 
-PI_READ_ONLY_TOOLS = {  # policy tool name (casefolded) -> pi's own tool name
-    "read": "read", "view_file": "read", "glob": "find", "find": "find",
-    "grep": "grep", "ls": "ls", "list_dir": "ls",
-}
-PI_TOOLS = {
-    **PI_READ_ONLY_TOOLS,
-    "edit": "edit", "write": "write", "bash": "bash",
-}
 _EFFORT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 STDIN_PROMPT_HARNESSES = ("codex", "pi")  # read the brief from stdin: zero .agent-swarm access for the worker
 SCHEMA_FILE = "result_schema.json"
@@ -645,15 +640,7 @@ def _pi_tool_flags(policy: WorkerPolicy) -> list[str]:
     """Pi's own tool allowlist, mapped from the policy's tool names, with MCP/skills/templates disabled."""
     if policy.harness != "pi":
         return []
-    mapping = PI_READ_ONLY_TOOLS if policy.read_only else PI_TOOLS
-    tools = []
-    for name in policy.allowed_tools:
-        mapped = mapping.get(name.casefold())
-        if mapped is None:
-            kind = "read-only pi" if policy.read_only else "pi"
-            raise ValueError(f"No {kind} tool for {name!r}")
-        if mapped not in tools:
-            tools.append(mapped)
+    tools = pi_tool_names(policy.allowed_tools, read_only=policy.read_only)
     return [
         *(["--tools", ",".join(tools)] if tools else ["--no-tools"]),
         "--no-mcp", "--no-skills", "--no-prompt-templates",
