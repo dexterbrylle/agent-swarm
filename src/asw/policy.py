@@ -224,6 +224,30 @@ def _check_read_only_tools(tools: tuple[str, ...]) -> None:
             raise ValueError(f"Read-only domains cannot allow tool {tool!r}")
 
 
+PI_READ_ONLY_TOOLS = {  # policy tool name (casefolded) -> pi's own tool name
+    "read": "read", "view_file": "read", "glob": "find", "find": "find",
+    "grep": "grep", "ls": "ls", "list_dir": "ls",
+}
+PI_TOOLS = {
+    **PI_READ_ONLY_TOOLS,
+    "edit": "edit", "write": "write", "bash": "bash",
+}
+
+
+def pi_tool_names(tools: Iterable[str], *, read_only: bool = False) -> tuple[str, ...]:
+    """Map policy tool names to pi's own tool names, preserving order without duplicates."""
+    mapping = PI_READ_ONLY_TOOLS if read_only else PI_TOOLS
+    mapped_tools: list[str] = []
+    for name in tools:
+        mapped = mapping.get(name.casefold())
+        if mapped is None:
+            kind = "read-only pi" if read_only else "pi"
+            raise ValueError(f"No {kind} tool for {name!r}")
+        if mapped not in mapped_tools:
+            mapped_tools.append(mapped)
+    return tuple(mapped_tools)
+
+
 def build_worker_policy(
     role: str,
     domain: str,
@@ -399,11 +423,11 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
         raise ValueError(f"Unknown harness: {harness}")
     if policy.read_only:
         _check_read_only_tools(policy.allowed_tools)
+    tools = pi_tool_names(policy.allowed_tools, read_only=policy.read_only) if harness == "pi" else policy.allowed_tools
     directory = out_dir.resolve() / _role_component(policy.role)
     if directory.is_symlink():
         raise ValueError(f"Guard directory is a symlink: {directory}")
     private_mkdir(directory)
-    tools = policy.allowed_tools
     if harness == "claude":
         # Claude's --json-schema returns through a synthetic tool; it only formats the final JSON.
         tools = tuple(dict.fromkeys((*tools, "StructuredOutput")))
@@ -422,15 +446,16 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
         flags = ("--mode", mode_flag, "--sandbox", "--settings", str(config_path))
         return HarnessGuardArtifact(harness, grade, flags, config_path)
 
+    denied_tools = (
+        tuple(dict.fromkeys(PI_TOOLS.get(name.casefold(), name.casefold()) for name in policy.denied_tools))
+        if harness == "pi" else policy.denied_tools
+    )
     metadata = {
         "allowed_tools": tools,
-        "denied_tools": policy.denied_tools,
+        "denied_tools": denied_tools,
         "read_only": policy.read_only,
         "destructive_patterns": DESTRUCTIVE_COMMAND_PATTERNS,
     }
-    if harness == "pi":
-        for key in ("allowed_tools", "denied_tools"):
-            metadata[key] = tuple(name.casefold() for name in metadata[key])
     policy_path = write_private_text(directory / "policy.json", to_canonical_json(metadata), mode=0o400)
     hook_path = write_private_text(directory / "pre_tool_use.py", _TOOL_HOOK, mode=0o500)
     python = stable_path(sys.executable)

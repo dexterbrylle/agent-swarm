@@ -114,7 +114,7 @@ class BudgetConfig:
     max_spawns: int = 20
     max_retries_per_role: int = 2
     max_usd: float = 25.0
-    max_tokens: int = 2_000_000
+    max_tokens: int = 40_000_000
     wall_timeout_s: int = 1800
     no_output_stall_s: int = 600
 

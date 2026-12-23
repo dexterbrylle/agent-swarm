@@ -31,9 +31,12 @@ from asw.logfilter import filter_command, start_filtered
 from asw.policy import (
     EnvPolicy,
     HarnessGuardArtifact,
+    PI_READ_ONLY_TOOLS,
+    PI_TOOLS,
     WorkerPolicy,
     build_isolated_env,
     compile_harness_guard,
+    pi_tool_names,
     streams_output,
     system_helper_env,
     terminal_command,
@@ -506,10 +509,6 @@ def check_budgets_before_spawn(
 # --- spawn ------------------------------------------------------------------
 
 
-PI_READ_ONLY_TOOLS = {  # policy tool name (casefolded) -> pi's own tool name
-    "read": "read", "view_file": "read", "glob": "find", "find": "find",
-    "grep": "grep", "ls": "ls", "list_dir": "ls",
-}
 _EFFORT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 STDIN_PROMPT_HARNESSES = ("codex", "pi")  # read the brief from stdin: zero .agent-swarm access for the worker
 SCHEMA_FILE = "result_schema.json"
@@ -638,17 +637,14 @@ def model_effort_flags(harness: str, model: str | None, effort: str | None) -> l
 
 
 def _pi_tool_flags(policy: WorkerPolicy) -> list[str]:
-    """Pi's own allowlist for a read-only worker, mapped from the policy's tool names, and no MCP."""
-    if policy.harness != "pi" or not policy.read_only:
+    """Pi's own tool allowlist, mapped from the policy's tool names, with MCP/skills/templates disabled."""
+    if policy.harness != "pi":
         return []
-    tools = []
-    for name in policy.allowed_tools:
-        mapped = PI_READ_ONLY_TOOLS.get(name.casefold())
-        if mapped is None:
-            raise ValueError(f"No read-only pi tool for {name!r}")
-        if mapped not in tools:
-            tools.append(mapped)
-    return [*(["--tools", ",".join(tools)] if tools else ["--no-tools"]), "--no-mcp"]
+    tools = pi_tool_names(policy.allowed_tools, read_only=policy.read_only)
+    return [
+        *(["--tools", ",".join(tools)] if tools else ["--no-tools"]),
+        "--no-mcp", "--no-skills", "--no-prompt-templates",
+    ]
 
 
 def build_headless_command(
@@ -666,9 +662,9 @@ def build_headless_command(
     The worker prints its ``WorkerResult`` as structured output and the host collects it:
     nothing is written under ``.agent-swarm``. ``codex`` and ``pi`` read the brief from stdin, so
     ``spawn_worker`` pipes ``prompt_path`` into them. ``claude`` reads it from ``briefs_dir``,
-    given with ``--add-dir`` before ``--model`` so the variadic flag cannot swallow the prompt.
-    ``agy`` has no stdin prompt and ``-p`` takes the prompt as its value (so ``-p`` goes last,
-    never before another flag); with ``prompt_text`` the brief is inlined and nothing under
+    given with ``--add-dir`` and ``--tools`` before non-variadic flags so neither can swallow the
+    prompt. ``agy`` has no stdin prompt and ``-p`` takes the prompt as its value (so ``-p`` goes
+    last, never before another flag); with ``prompt_text`` the brief is inlined and nothing under
     ``.agent-swarm`` is added to its workspace.
     """
     harness = policy.harness
@@ -679,8 +675,11 @@ def build_headless_command(
     add_dir = ["--add-dir", str(briefs_dir)] if briefs_dir is not None else []
     # claude and agy stream NDJSON while they work, so a long healthy run is never silent.
     if harness == "claude":
+        tools = ",".join(dict.fromkeys(t for t in policy.allowed_tools if t != "StructuredOutput"))
         return ["claude", "-p", "--output-format", "stream-json", "--verbose", "--json-schema", inline_schema,
-                *effort, *guard.cli_flags, *add_dir, *model_flag, instruction]
+                *effort, *guard.cli_flags, *add_dir,
+                "--tools", tools, "--strict-mcp-config", "--disable-slash-commands",
+                *model_flag, instruction]
     if harness == "agy":
         return ["agy", "--output-format", "stream-json",
                 "--json-schema", str(schema_path) if schema_path else inline_schema,
@@ -837,7 +836,7 @@ def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | 
             usage.get("input_tokens", usage.get("inputTokens")),
             usage.get("output_tokens", usage.get("outputTokens")),
             usage.get("cache_creation_input_tokens"),
-            usage.get("cache_read_input_tokens"),
+            usage.get("cache_read_input_tokens", usage.get("cache_read_tokens")),
         ) or tokens
         cost = _number(envelope.get("total_cost_usd", envelope.get("cost_usd"))) or cost
     return result, tokens, cost
@@ -880,7 +879,9 @@ def _pi_result(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int
     tokens, cost, result = 0, 0.0, None
     for message in messages:
         usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
-        tokens += _tokens(usage.get("input"), usage.get("output"))
+        tokens += _tokens(
+            usage.get("input"), usage.get("output"), usage.get("cacheRead"), usage.get("cacheWrite")
+        )
         cost += _number(usage["cost"].get("total")) if isinstance(usage.get("cost"), dict) else 0.0
         content = message.get("content")
         text = content if isinstance(content, str) else "".join(

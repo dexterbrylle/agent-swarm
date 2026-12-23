@@ -16,16 +16,21 @@ from asw.resources import (
 from asw.schema import (
     DECISIONS_TSV_HEADER,
     WORKER_RESULT_JSON_SCHEMA,
+    BudgetConfig,
     ClaimVerdict,
     DecisionRow,
     EnforcementGrade,
+    EventType,
     EvidenceMode,
+    LedgerEvent,
     WorkerResult,
     WorkerStatus,
     decision_row_to_tsv,
     to_canonical_json,
     worker_result_from_dict,
 )
+from asw.spawn import mission_state
+from asw.store import fold_events
 
 ROOT = Path(__file__).resolve().parents[1]
 MINIMAL_RESULT = {"role": "scout", "status": "PASS", "summary": "Mapped paths"}
@@ -292,6 +297,33 @@ def test_pyproject_uses_only_setuptools_to_build():
         "build-backend": "setuptools.build_meta",
     }
     assert "hatch" not in pyproject["tool"]
+
+
+def test_budget_config_defaults_and_preserves_recorded_mission_budgets():
+    assert BudgetConfig().max_tokens == 40_000_000
+    assert BudgetConfig(max_tokens=2_000_000).max_tokens == 2_000_000
+
+    init_default = [
+        LedgerEvent(1, "m-new", EventType.MISSION_INIT, "2026-12-22T00:00:00Z",
+                    {"objective": "o", "done_predicate": "d", "playbook": "investigate"}),
+    ]
+    assert fold_events(init_default).budget.max_tokens == 40_000_000
+    assert mission_state(init_default).budget.max_tokens == 40_000_000
+
+    recorded_init = [
+        LedgerEvent(1, "m-old", EventType.MISSION_INIT, "2026-12-20T00:00:00Z",
+                    {"objective": "o", "done_predicate": "d", "playbook": "investigate",
+                     "budget": {"max_tokens": 2_000_000}}),
+    ]
+    assert fold_events(recorded_init).budget.max_tokens == 2_000_000
+    assert mission_state(recorded_init).budget.max_tokens == 2_000_000
+
+    recorded_plan = [
+        *init_default,
+        LedgerEvent(2, "m-new", EventType.MISSION_PLAN, "2026-12-22T00:01:00Z",
+                    {"budget": {"max_tokens": 5_000_000}}),
+    ]
+    assert mission_state(recorded_plan).budget.max_tokens == 5_000_000
 
 
 def test_pyproject_has_zero_runtime_dependencies():
