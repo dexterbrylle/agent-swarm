@@ -72,6 +72,11 @@ _CYAN = ((41, 184, 250), 39, "96")
 _GREEN = ((52, 211, 153), 78, "92")
 _ROSE = ((244, 75, 105), 204, "91")
 _AMBER = ((232, 141, 79), 209, "93")
+# One color per meaning, shared by the header tallies, the worker table and the event tags.
+_STATE_SPECS = {"running": _CYAN, "done": _GREEN, "failed": _ROSE, "needs collect": _ROSE, "spawning": _AMBER}
+_TAG_SPECS = {"RUN": _CYAN, "DONE": _GREEN, "FAIL": _ROSE, "SPAWN": _AMBER, "VERIFY": _GREEN, "FINISH": _GREEN}
+_GATE_NAMES = {"G1": "liveness", "G2": "coverage", "G3": "integrity", "G4": "evidence"}
+_LOG_LABEL_RE = re.compile(r"^\w+(?=  \S)")
 
 
 @dataclass(frozen=True)
@@ -168,6 +173,11 @@ def _style(text: str, spec: tuple[tuple[int, int, int], int, str], mode: str, *,
     return f"{code}{text}\x1b[0m" if code else text
 
 
+def _bold(text: str, mode: str) -> str:
+    """Emphasis in the terminal's own text color, so it reads on light and dark backgrounds."""
+    return text if mode == "none" else f"\x1b[1m{text}\x1b[0m"
+
+
 def _gradient(text: str, mode: str, *, bold: bool = False) -> str:
     if mode == "none" or not text:
         return text
@@ -195,10 +205,22 @@ def _gradient(text: str, mode: str, *, bold: bool = False) -> str:
     return "".join(out) + "\x1b[0m"
 
 
-def _pad(text: str, width: int, *, right: bool = False) -> str:
-    clipped = _watch_clip(text, max(0, width))
-    gap = max(0, width - sum(_watch_char_width(c) for c in clipped))
-    return (" " * gap + clipped) if right else (clipped + " " * gap)
+def _cols(text: str) -> int:
+    return sum(map(_watch_char_width, text))
+
+
+def _fit(text: str, width: int, ascii_only: bool) -> str:
+    """Clip to ``width`` columns and mark the cut with an ellipsis."""
+    dots = "..." if ascii_only else "…"
+    if _cols(text) <= width or width <= len(dots):
+        return _watch_clip(text, max(0, width))
+    return _watch_clip(text, width - len(dots)).rstrip() + dots
+
+
+def _pad(text: str, width: int, ascii_only: bool, *, right: bool = False) -> str:
+    fitted = _fit(text, width, ascii_only)
+    gap = " " * max(0, width - _cols(fitted))
+    return gap + fitted if right else fitted + gap
 
 
 def _clip_ansi(line: str, width: int) -> str:
@@ -369,21 +391,35 @@ def build_snapshot(
     )
 
 
-def _footer(width: int, opts: TuiOptions) -> str:
-    anim_l, gly_l = ("resume" if opts.paused else "pause"), ("unicode" if opts.ascii_only else "ascii")
-    if opts.expanded:
-        txt = "[Enter] back  [j/k] scroll  [g] live  [Tab] next worker  [q] quit"
-        if width < 65:
-            txt = "Enter back  j/k scroll  g live  q quit"
-    elif width >= 80:
-        txt = f"[q]uit  [j/k] worker  [Enter] logs  [Space] {anim_l}  [a] {gly_l}  [e]vents  [m] pin"
-    elif width >= 60:
-        txt = f"[q]uit  j/k worker  Enter logs  [Spc]{anim_l}  [a] {gly_l}  [e] [m]"
+def _footer(width: int, opts: TuiOptions, *, waiting: bool = False) -> str:
+    move = "j/k" if opts.ascii_only else "↑↓"
+    pause = ("Spc", "resume" if opts.paused else "pause")
+    if waiting:
+        keys = [("q", "quit")]
+    elif opts.expanded:
+        keys = [("q", "quit"), ("Enter", "back"), (move, "scroll"), ("g", "live"), ("Tab", "next worker"), pause]
     else:
-        txt = "q quit  j/k worker  Enter logs"
-    if not opts.ascii_only:
-        txt = txt.replace("j/k", "↑↓")
-    return _watch_clip(txt, width)
+        keys = [("q", "quit"), (move, "worker"), ("Enter", "log"), pause, ("e", "events"),
+                ("m", "unpin" if opts.pinned_mission else "pin"), ("a", "unicode" if opts.ascii_only else "ascii")]
+    parts: list[str] = []
+    room = width
+    for key, label in keys:  # most useful first; the rest drop off whole on narrow screens
+        room -= len(key) + len(label) + 3 + 2 * bool(parts)
+        if room < 0:
+            break
+        parts.append(f"{_bold(f'[{key}]', opts.color_mode)} {_style(label, _MUTED, opts.color_mode)}")
+    return "  ".join(parts)
+
+
+def _rule(title: str, width: int, opts: TuiOptions, *, spec: tuple[tuple[int, int, int], int, str] | None = None,
+          note: str = "") -> str:
+    """Section heading: a bold title on a quiet rule, with an optional note at the right end."""
+    m, dash = opts.color_mode, "-" if opts.ascii_only else "─"
+    tail = f" {note} {dash * 2}" if note else ""
+    title = _fit(title, width - 4 - len(tail), opts.ascii_only)
+    fill = dash * max(0, width - 4 - _cols(title) - len(tail))
+    head = _style(title, spec, m, bold=True) if spec else _bold(title, m)
+    return f"{_style(dash * 2, _MUTED, m)} {head} {_style(fill + tail, _MUTED, m)}"
 
 
 def _render_waiting(snap: TuiSnapshot, width: int, height: int, opts: TuiOptions) -> list[str]:
@@ -403,7 +439,7 @@ def _render_waiting(snap: TuiSnapshot, width: int, height: int, opts: TuiOptions
     if height >= len(lines) + 2:
         lines.append("")
     if height >= len(lines) + 1 and height >= 4:
-        lines.append(_footer(width, opts))
+        lines.append(_footer(width, opts, waiting=True))
     return lines[:height]
 
 
@@ -414,20 +450,22 @@ def _placeholder(value: str, ascii_only: bool) -> str:
 def _render_workers(workers: Sequence[WorkerRow], w: int, budget: int, frame: int, anim: bool, opts: TuiOptions) -> list[str]:
     if budget <= 0:
         return []
-    m, wide, med = opts.color_mode, w >= 80, 60 <= w < 80
-    if (wide or med) and budget == 1 and workers:
+    m, asc = opts.color_mode, opts.ascii_only
+    # The role column repeats the icon and usually the name, so it is the first to go.
+    table, show_model, show_role = w >= 60, w >= 80, w >= 100
+    if table and budget == 1 and workers:
         return [_style(f"+{len(workers)} more", _MUTED, m)]
     lines: list[str] = []
-    if wide or med:
-        name_w = min(30, max(14, w - (63 if wide else 39)))
-        model_w = w - name_w - 47
-        hdr = f"     {'Worker':<{name_w}} {'State':<13} {'Elapsed':>7}"
-        if wide:
-            hdr += f" {'Tokens':>7}"
-        hdr += f" {'Role':<10}"
-        if wide:
-            hdr += " Model"
-        lines.append(_style(_watch_clip(hdr, w), _MUTED, m, bold=True))
+    if table:
+        longest = max((_cols(one_line(row.name)) for row in workers), default=0)
+        name_w = max(14, min(longest, 30, w - (57 if show_model else 36)))
+        hdr = f"     {'Worker':<{name_w}}  {'State':<13} {'Elapsed':>7} {'Tokens':>7}"
+        if show_role:
+            hdr += f"  {'Role':<10}"
+        if show_model:
+            hdr += "  Model"
+        model_w = w - len(hdr) + len("Model")
+        lines.append(_style(hdr, _MUTED, m, bold=True))
         rb = budget - 1
     else:
         rb, state_w = budget, min(13, max(4, w // 3))
@@ -435,7 +473,7 @@ def _render_workers(workers: Sequence[WorkerRow], w: int, budget: int, frame: in
     if rb <= 0:
         return lines[:budget]
     if not workers:
-        lines.append(_style("(no workers yet)", _MUTED, m))
+        lines.append(_style("     (no workers yet)", _MUTED, m))
         return lines[:budget]
     over = max(0, len(workers) - rb)
     count = max(1, rb - int(bool(over)))
@@ -446,29 +484,26 @@ def _render_workers(workers: Sequence[WorkerRow], w: int, budget: int, frame: in
         rgb, c256, c16, iu, ia, fu, fa = _ROLES[kind]
         spec = (rgb, c256, c16)
         w_anim = row.animating and anim
-        glyph = (fa if opts.ascii_only else fu)[frame % 4] if w_anim else (ia if opts.ascii_only else iu)
+        glyph = (fa if asc else fu)[frame % 4] if w_anim else (ia if asc else iu)
         icon = _style(glyph, spec, m, bold=w_anim)
         selected = index == opts.selected
         marker = _style("> " if selected else "  ", _CYAN, m, bold=True)
-        name = _pad(one_line(row.name), name_w)
+        name = _pad(one_line(row.name), name_w, asc)
         prefix = icon + marker + (_style(name, _CYAN, m, bold=True) if selected else name)
         st = one_line(row.state)
-        st_spec = _CYAN if st == "running" else (_GREEN if st == "done" else (_ROSE if st in ("failed", "needs collect") else (_AMBER if st == "spawning" else _MUTED)))
-        model = _placeholder(one_line(row.model), opts.ascii_only)
-        elapsed = _placeholder(one_line(row.elapsed), opts.ascii_only)
-        tokens = _placeholder(one_line(row.tokens), opts.ascii_only)
-        state = _pad(st, 13 if wide or med else state_w)
-        line = f"{prefix} {_style(state, st_spec, m, bold=st in ('running', 'failed', 'needs collect'))}"
-        if wide or med:
-            line += " " + _pad(elapsed, 7, right=True)
-            if wide:
-                line += " " + _pad(tokens, 7, right=True)
-            line += " " + _style(_pad(kind, 10), spec, m)
-            if wide:
-                line += " " + _watch_clip(model, model_w)
+        state = _pad(st, 13 if table else state_w, asc)
+        line = f"{prefix}{'  ' if table else ' '}{_style(state, _STATE_SPECS.get(st, _MUTED), m, bold=st in ('running', 'failed', 'needs collect'))}"
+        if table:
+            for value in (one_line(row.elapsed), one_line(row.tokens)):
+                cell = _pad(_placeholder(value, asc), 7, asc, right=True)
+                line += " " + (_style(cell, _MUTED, m) if value == "—" else cell)
+        if show_role:
+            line += "  " + _style(_pad(kind, 10, asc), spec, m)
+        if show_model:
+            line += "  " + _fit(_placeholder(one_line(row.model), asc), model_w, asc)
         lines.append(line)
     if over:
-        lines.append(_style(f"+{len(workers) - len(show)} more   selected {opts.selected + 1}/{len(workers)}", _MUTED, m))
+        lines.append(_style(f"     +{len(workers) - len(show)} more   selected {opts.selected + 1}/{len(workers)}", _MUTED, m))
     return lines[:budget]
 
 
@@ -476,41 +511,38 @@ def _render_events(events: Sequence[EventLine], w: int, budget: int, opts: TuiOp
                    total: int | None = None) -> list[str]:
     if budget <= 0:
         return []
-    m, rule = opts.color_mode, "-" if opts.ascii_only else "─"
-    title = f"{rule * 2} events "
-    lines = [_style(_watch_clip(title + rule * max(0, w - len(title)), w), _MUTED, m)]
-    rb = budget - 1
-    if rb <= 0:
-        return lines[:budget]
-    total = max(len(events), len(events) if total is None else total)
-    if not events and not total:
+    m, asc = opts.color_mode, opts.ascii_only
+    total = max(len(events), total or 0)
+    show = events[-(budget - 1):] if budget > 1 else ()
+    older = total - len(show)
+    lines = [_rule("Events", w, opts, note=f"+{older} more" if older else "")]
+    if not total:
         lines.append(_style("(no events)", _MUTED, m))
-        return lines[:budget]
-    if total > rb:
-        show = events[-(rb - 1):] if rb > 1 else ()
-    else:
-        show = events[-rb:]
-    not_shown = total - len(show)
-    if not_shown > 0:
-        lines.append(_style(f"+{not_shown} more", _MUTED, m))
-    role_w = min(24, max(10, w // 5))
+    role_w = min(24, max(10, w // 5), max((_cols(one_line(ev.role_name)) for ev in show), default=0))
     for ev in show:
-        kind = classify_role(ev.role_kind)
-        spec = _ROLES[kind][:3]
-        lines.append(f"{_style(_pad(one_line(ev.timestamp), 8), _MUTED, m)} {_style(_pad(one_line(ev.kind), 6), _AMBER, m)} {_style(_pad(one_line(ev.role_name), role_w), spec, m)} {_watch_clip(one_line(ev.summary), max(0, w - 17 - role_w))}")
+        tag = one_line(ev.kind)
+        lines.append(" ".join((
+            _style(_pad(one_line(ev.timestamp), 8, asc), _MUTED, m),
+            _style(_pad(tag, 6, asc), _TAG_SPECS.get(tag, _MUTED), m, bold=tag == "FAIL"),
+            _style(_pad(one_line(ev.role_name), role_w, asc), _ROLES[classify_role(ev.role_kind)][:3], m) + " ",
+            _fit(one_line(ev.summary), max(0, w - 18 - role_w), asc),
+        )))
     return lines[:budget]
 
 
 def _render_log(worker: WorkerRow, width: int, height: int, opts: TuiOptions) -> list[str]:
     mode = "Paused" if opts.paused else ("History" if opts.scroll else "Live")
     title = f"{mode} log  /  {one_line(worker.name)}  /  {one_line(worker.state)}  /  {one_line(worker.model)}"
-    rule = "-" if opts.ascii_only else "─"
-    lines = [_style(title + " " + rule * max(0, width - len(title) - 1), _CYAN, opts.color_mode, bold=True)]
+    lines = [_rule(title, width, opts, spec=_AMBER if opts.paused or opts.scroll else _CYAN)]
     records = opts.log if opts.expanded else opts.preview or opts.log
+    if not opts.expanded:  # one raw JSON record must not fill the preview; the expanded log wraps it in full
+        records = tuple(_fit(line, width, opts.ascii_only) if line.startswith("{") else line for line in records)
     rows = _wrapped_tail(records, width, height - 1 + opts.scroll)
     offset = min(opts.scroll, max(0, len(rows) - height + 1))
-    lines.extend(reversed(rows[offset:offset + height - 1]))
-    return lines
+    shown = rows[offset:offset + height - 1][::-1]
+    if not opts.expanded:  # quiet the repeated "assistant" / "command" labels so the message stands out
+        shown = [_LOG_LABEL_RE.sub(lambda label: _style(label[0], _MUTED, opts.color_mode), row) for row in shown]
+    return lines + shown
 
 
 def _wrapped_tail(records: tuple[str, ...], width: int, limit: int) -> list[str]:
@@ -543,29 +575,33 @@ def render_tui_frame(
     m = opts.color_mode
     anim = snapshot.has_running and not opts.paused and opts.anim_fps > 0
     status, mission, objective = one_line(snapshot.status) or "ACTIVE", one_line(snapshot.mission_id), one_line(snapshot.objective)
+    asc = opts.ascii_only
     badge = f"[{status}]"
     badge_spec = _GREEN if snapshot.mode == "finished" else _CYAN
+    flags = "".join(f"{flag} " for flag, on in (("[PAUSED]", opts.paused), ("[PIN]", opts.pinned_mission)) if on)
+    flag_text = _style(flags, _AMBER, m, bold=True) if flags else ""
     if w < 60:
         header = [f"{_gradient(_watch_clip(r'\<>/ agent-swarm', max(1, w - len(badge) - 1)), m, bold=True)} {_style(badge, badge_spec, m, bold=True)}"]
+        if h >= 10:
+            header.extend([flag_text + _bold(_fit(mission, w - len(flags), asc), m),
+                           _fit(objective, w, asc)])
     else:
-        emb = (_EMBLEM_A if opts.ascii_only else _EMBLEM_U)[frame_idx % 4] if anim else _EMBLEM_IDLE
+        emb = (_EMBLEM_A if asc else _EMBLEM_U)[frame_idx % 4] if anim else _EMBLEM_IDLE
         bw = max(1, w - 7)
-        flags = (" [PAUSED]" if opts.paused else "") + (" [PIN]" if opts.pinned_mission else "")
-        elapsed = _placeholder(snapshot.elapsed or "—", opts.ascii_only)
-        running = sum(row.animating for row in snapshot.workers)
-        done = sum(row.state == "done" for row in snapshot.workers)
-        failed = sum(row.state == "failed" for row in snapshot.workers)
-        meta = f"wave {snapshot.wave} elapsed: {elapsed}{flags}  {running} running  {done} done  {failed} failed"
-        if len(meta) > bw:
-            meta = meta.replace("  ", " ")
+        states = [row.state for row in snapshot.workers]
+        tallies = [("running", sum(row.animating for row in snapshot.workers)),
+                   ("done", states.count("done")), ("failed", states.count("failed"))]
+        meta = f"wave {snapshot.wave} elapsed: {_placeholder(snapshot.elapsed or '—', asc)}"
+        used = len(meta) + sum(len(f"  {n} {label}") for label, n in tallies)
+        if (waiting := states.count("needs collect")) and used + len(f"  {waiting} needs collect") <= bw:
+            tallies.append(("needs collect", waiting))
+        sep = "  " if used <= bw else " "
+        meta = sep.join([meta, *(_style(f"{n} {label}", _STATE_SPECS[label] if n else _MUTED, m) for label, n in tallies)])
         header = [
-            f"{_gradient(emb[0], m, bold=True)}  {_gradient('agent-swarm', m, bold=True)}  {_watch_clip(mission, max(0, bw - 15 - len(badge)))}  {_style(badge, badge_spec, m, bold=True)}",
-            f"{_gradient(emb[1], m, bold=True)}  {_watch_clip(meta, bw)}",
-            f"{_gradient(emb[2], m, bold=True)}  {_watch_clip(f'Objective: {objective}', bw)}",
+            f"{_gradient(emb[0], m, bold=True)}  {_gradient('agent-swarm', m, bold=True)}  {_bold(_fit(mission, max(0, bw - 16 - len(badge) - len(flags)), asc), m)}  {_style(badge, badge_spec, m, bold=True)}{' ' + flag_text if flags else ''}",
+            f"{_gradient(emb[1], m, bold=True)}  {meta}",
+            f"{_gradient(emb[2], m, bold=True)}  {_style('Objective:', _MUTED, m)} {_fit(objective, bw - 11, asc)}",
         ]
-    if w < 60 and h >= 10:
-        flags = ("[PAUSED] " if opts.paused else "") + ("[PIN] " if opts.pinned_mission else "")
-        header.extend([_watch_clip(flags + mission, w), _watch_clip(objective, w)])
     if opts.expanded and opts.log and snapshot.workers and h >= 3:
         lines = _render_log(snapshot.workers[opts.selected], w, h - 1, opts)
         lines.extend([""] * (h - 1 - len(lines)))
@@ -574,46 +610,73 @@ def render_tui_frame(
     if h < len(header) + 3 and len(header) > 1:
         header = header[:1]
 
-    act = one_line(snapshot.next_action)
+    done, total = snapshot.checks_done, snapshot.checks_total
+    named = w >= 80  # room for gate names; the checklist tally then sits beside the next action
+    tally = f"checks {done}/{total}" if named and total else ""
+    act, act_w = one_line(snapshot.next_action), w - (len(tally) + 2 if tally else 0)
     if snapshot.mode == "finished" and snapshot.result_ready and snapshot.result_path:
         pre, rp = f"Next: {status} ", one_line(snapshot.result_path)
-        avail = max(1, w - sum(_watch_char_width(c) for c in pre))
-        if _watch_clip(rp, avail) != rp:
-            ell = "..." if opts.ascii_only else "…"
+        avail = max(1, act_w - _cols(pre))
+        if _cols(rp) > avail:
+            ell = "..." if asc else "…"
             rp = ell + _watch_clip(rp[::-1], max(0, avail - len(ell)))[::-1]
         act = pre + rp
-    action = _style(_watch_clip(act, w), ((244, 244, 248), 255, "97"), m, bold=True)
+    head, colon, rest = _fit(act, act_w, asc).partition(":")
+    action = _style(head + colon, _CYAN, m, bold=True) + (_bold(rest, m) if rest else "")
+    if tally:
+        action += " " * (w - _cols(head + colon + rest) - len(tally)) + _style(tally, _GREEN if done == total else _AMBER, m)
 
-    g_parts = [_style(f"{one_line(n)}:{one_line(v)}", _GREEN if v == "ok" else (_ROSE if v == "BLOCK" else (_AMBER if v == "pending" else _MUTED)), m, bold=v == "BLOCK") for n, v in snapshot.gates]
-    gates = f"{' '.join(g_parts)}  checks: {snapshot.checks_done}/{snapshot.checks_total}" if w >= 60 else f"{' '.join(g_parts)} {snapshot.checks_done}/{snapshot.checks_total}"
+    g_parts = []
+    for name, value in snapshot.gates:
+        name, value = one_line(name), one_line(value)
+        # An unmet gate is normal while workers run; only a failed G3 is already a problem then.
+        alarm = value == "BLOCK" and (name == "G3" or not snapshot.has_running)
+        spec = _ROSE if alarm else {"ok": _GREEN, "BLOCK": _AMBER, "pending": _AMBER}.get(value, _MUTED)
+        if named:
+            g_parts.append(f"{name} {_GATE_NAMES.get(name, '')} {_style(value, spec, m, bold=value == 'BLOCK')}")
+        else:
+            g_parts.append(_style(f"{name}:{value}", spec, m, bold=value == "BLOCK"))
+    gates = ("  " if named else " ").join(g_parts)
+    if total and not named:
+        gates += f"  checks: {done}/{total}" if w >= 60 else f" {done}/{total}"
 
     below = 3 if h >= len(header) + 3 else max(0, h - len(header))
-    body = max(0, h - len(header) - below)
+    gap = int(h >= 18)
+    body = max(0, h - len(header) - below - gap)
     log_budget = 0
     if opts.log and snapshot.workers and body >= 5:
-        log_budget = max(3, body // 3) + int(h >= 18)
+        log_budget = max(3, body // 3)
         body -= log_budget
+    w_need, e_need = 1 + max(1, len(snapshot.workers)), 1 + min(7, max(1, len(snapshot.events)))
     if opts.show_events and w >= 60 and body >= 5:
-        w_need, e_need = 1 + max(1, len(snapshot.workers)), 1 + min(8, max(1, len(snapshot.events)))
         w_budget = min(w_need, max(3, body - min(e_need, max(2, body // 3))))
         e_budget = body - w_budget
+        spare = e_budget - e_need
     else:
         w_budget, e_budget = body, 0
+        spare = w_budget - w_need
+    # Tall screens separate the sections, but never at the cost of a worker row.
+    roomy = h >= 28 and spare >= 2
+    if roomy:
+        w_budget, e_budget = (w_budget, e_budget - 2) if e_budget else (w_budget - 2, 0)
 
     lines = list(header)
+    if roomy:
+        lines.append("")
     if below >= 1:
         lines.append(action)
     if below >= 2:
         lines.append(gates)
-    if log_budget and h >= 18:
-        lines.append("")
+    lines.extend([""] * gap)
     lines.extend(_render_workers(snapshot.workers, w, w_budget, frame_idx, anim, opts))
     if e_budget > 0:
+        lines.extend([""] * roomy)
         lines.extend(_render_events(snapshot.events, w, e_budget, opts, snapshot.event_count))
     if log_budget:
+        lines.extend([""] * roomy)
         lines.extend(_render_log(snapshot.workers[opts.selected], w, h - len(lines) - 1, opts))
-        lines.extend([""] * (h - len(lines) - 1))
     if below >= 3:
+        lines.extend([""] * (h - len(lines) - 1))
         lines.append(_footer(w, opts))
     return "\n".join(_clip_ansi(line, w) for line in lines[:h])
 

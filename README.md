@@ -62,7 +62,7 @@ asw finish
 
 ## Watch a mission
 
-Run `asw watch` in a terminal. The dashboard shows the objective, next action, gates, worker states and recent events. The **>** marks the worker whose output appears below the table.
+Run `asw watch` in a terminal. The dashboard shows the objective, next action, gates, worker states and recent events. The **>** marks the worker whose output appears below the table. A gate shown as `BLOCK` in amber is still open while workers run; in red it needs your attention.
 
 | Key | Action |
 | --- | --- |

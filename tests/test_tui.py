@@ -806,7 +806,7 @@ def test_itui5_interactive_entry_paint_restore_and_sigwinch(monkeypatch, fake_te
     second_rows = _painted_rows(frames[1])
     assert len(second_rows) <= 20
     assert all(_display_width(row) <= 60 for row in second_rows)
-    assert "[Spc]pause" in _painted_text(frames[1])
+    assert "[Spc] pause" in _painted_text(frames[1])
 
 
 def test_itui5_render_never_exceeds_bounds():
@@ -3112,3 +3112,58 @@ def test_key_with_secret_is_never_rendered_or_repr(monkeypatch):
                  tui.TuiOptions(color_mode="none", expanded=True, log=("hello",))):
         frame = tui.render_tui_frame(snap, width=100, height=24, options=opts)
         assert secret not in frame, frame
+
+
+# --- Watch screen design -----------------------------------------------------
+
+
+@pytest.mark.parametrize("ascii_only", [False, True])
+@pytest.mark.parametrize(("width", "height"), [(44, 20), (60, 18), (80, 24), (120, 34)])
+def test_design_cut_text_is_marked_and_footer_stays_on_the_last_row(width, height, ascii_only):
+    name = "adversarial-reviewer-for-the-ledger-parser"
+    snap = _snapshot(workers=(_worker(name, "reviewer"),), objective="Ship " + "every part " * 30)
+    rows = tui.render_tui_frame(snap, width=width, height=height, options=tui.TuiOptions(
+        color_mode="none", ascii_only=ascii_only, log=("tail",))).split("\n")
+    dots = "..." if ascii_only else "…"
+    assert next(row for row in rows if "Ship every" in row).endswith(dots)
+    assert dots in next(row for row in rows if "adversarial" in row)
+    assert len(rows) == height and rows[-1].startswith("[q] quit")
+    assert all(_display_width(row) <= width for row in rows)
+
+
+def test_design_small_screen_shows_the_newest_event_and_counts_the_rest():
+    workers = tuple(_worker(f"w{n}", "worker") for n in range(6))
+    events = _events(*[("worker", "w0", f"event {n}") for n in range(12)])
+    snap = dataclasses.replace(_snapshot(workers=workers, events=events), event_count=47)
+    rows = tui.render_tui_frame(snap, width=64, height=18, options=tui.TuiOptions(
+        color_mode="none", log=("tail",))).split("\n")
+    assert any("event 11" in row for row in rows), rows
+    title = next(row for row in rows if "Events" in row)
+    shown = sum("event " in row for row in rows)
+    assert f"+{47 - shown} more" in title
+
+
+def test_design_block_is_red_only_when_someone_must_act():
+    amber, red = tui._fg(tui._AMBER, "256", bold=True), tui._fg(tui._ROSE, "256", bold=True)
+
+    def gate_row(gate, animating):
+        snap = dataclasses.replace(
+            _snapshot(workers=(_worker("coder", "worker", animating=animating),)), gates=((gate, "BLOCK"),))
+        frame = tui.render_tui_frame(snap, width=100, height=24, options=tui.TuiOptions(color_mode="256"))
+        return next(row for row in frame.split("\n") if "BLOCK" in row)
+
+    assert f"{amber}BLOCK" in gate_row("G1", True)
+    assert f"{red}BLOCK" in gate_row("G1", False)
+    assert f"{red}BLOCK" in gate_row("G3", True)
+
+
+def test_design_raw_json_record_takes_one_preview_row_and_wraps_when_expanded():
+    log = ("assistant  Checking the parser", '{"type":"result","blob":"' + "x" * 900 + 'TAIL"}')
+    snap = _snapshot(workers=(_worker("coder", "worker"),))
+
+    def frame(expanded):
+        return tui.render_tui_frame(snap, width=80, height=24, options=tui.TuiOptions(
+            color_mode="none", log=log, preview=log, expanded=expanded))
+
+    assert "Checking the parser" in frame(False) and "TAIL" not in frame(False)
+    assert "TAIL" in frame(True)
