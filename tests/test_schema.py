@@ -177,10 +177,10 @@ def test_agentswarm_config_has_models_for_every_role_and_provider():
         assert google["model"].startswith(("gemini-4-neon-", "gemini-helium-"))
         assert google["model"].rsplit("-", 1)[-1] == google.get("effort", effort)
         if role == "scout":
-            assert models["anthropic"]["model"] == "claude-sonnet-5-5"
+            assert models["anthropic"]["model"] == "claude-sonnet-5-6"
             assert models["openai"]["model"] == "gpt-6.1-terra"
         else:
-            assert models["anthropic"]["model"] == "claude-opus-5-5"
+            assert models["anthropic"]["model"] == "claude-opus-5-6"
             assert models["openai"]["model"] == "gpt-6.2-sol"
     assert config["roles"]["worker"]["models"]["openai"]["effort"] == "low"
 

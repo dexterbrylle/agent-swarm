@@ -146,7 +146,7 @@ effort = "low"                  # overrides the role's effort
 
 | Provider | CLI | Main / fast model | Runtime guard |
 | --- | --- | --- | --- |
-| `anthropic` | `claude` | `claude-opus-5-5` / `claude-sonnet-5-5` | `--allowedTools`, `dontAsk`, fail-closed `PreToolUse` hook |
+| `anthropic` | `claude` | `claude-opus-5-6` / `claude-sonnet-5-6` | `--allowedTools`, `dontAsk`, fail-closed `PreToolUse` hook |
 | `openai` | `codex` | `gpt-6.2-sol` / `gpt-6.1-terra` | Seatbelt `--sandbox read-only` or `workspace-write` |
 | `google` | `agy` | `gemini-4-neon-medium` or `-high` / `gemini-helium-medium` | `--mode plan` or `auto`, `--sandbox`, ephemeral `--settings` |
 | `pi` | `pi` | `default` | Generated `tool_call` extension |
