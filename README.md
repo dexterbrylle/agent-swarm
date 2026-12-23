@@ -14,7 +14,7 @@ Run parallel coding, investigation, arena, and review missions across Claude Cod
 - **Zero runtime dependencies.** Python standard library and an append-only SQLite WAL ledger at `.agent-swarm/ledger.db`. No daemons.
 - **Herdr is optional.** Headless runs need Python and at least one agent CLI.
 
-Website: [agent-swarm.dexterbrylle.com](https://agent-swarm.dexterbrylle.com/)
+Website: [agent-swarm.dexterbrylle.com](https://agent-swarm.dexterbrylle.com/). Release notes: [GitHub releases](https://github.com/dexterbrylle/agent-swarm/releases).
 
 ## Install
 
@@ -94,7 +94,7 @@ Use `NO_COLOR=1 ASW_NO_ANIM=1 asw watch` for a static, color-free layout or `asw
 
 ## Commands
 
-`asw` has twelve commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `finish`, `status`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
+`asw` has thirteen commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `finish`, `status`, `watch`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
 
 ```bash
 asw start --amend --check write-docs --max-usd 5   # add checklist rows (same id: update), tighten budgets
@@ -228,6 +228,8 @@ Created at the repository root, git-ignored, directories `0700` and files `0600`
 - `<mission_id>/result.json`, `resume.md`, `decisions.tsv`: final summary, handoff, decision log.
 
 ## Development
+
+These commands need a source checkout. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and releasing.
 
 ```bash
 uv run pytest -q                                              # full suite
