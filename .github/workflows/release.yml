@@ -95,6 +95,10 @@ jobs:
           # Re-running an older tag must not downgrade the tap.
           if [[ -f "$formula" ]]; then
             current="$(sed -n 's|^ *url ".*/v\([0-9][0-9.]*\)\.tar\.gz".*|\1|p' "$formula")"
+            if [[ ! "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Cannot read exactly one X.Y.Z version from $formula; fix it, then re-run" >&2
+              exit 1
+            fi
             newest="$(printf '%s\n' "$current" "$version" | sort -V | tail -n 1)"
             if [[ "$newest" != "$version" ]]; then
               echo "Tap already has $current, newer than $version"
@@ -105,6 +109,12 @@ jobs:
           archive="$RUNNER_TEMP/agent-swarm.tar.gz"
           curl --fail --location --retry 5 --silent --show-error --output "$archive" \
             "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
+          # The tag can move after the tests passed. A pipe would fail under pipefail: git stops reading early.
+          commit="$(git get-tar-commit-id < <(gzip -dc "$archive") || true)"
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo "Archive of $GITHUB_REF_NAME is commit '$commit', but this run tested $GITHUB_SHA" >&2
+            exit 1
+          fi
           sha256="$(sha256sum "$archive" | cut -d ' ' -f 1)"
 
           mkdir -p tap/Formula

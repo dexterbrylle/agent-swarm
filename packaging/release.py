@@ -10,15 +10,20 @@ ROOT = Path(__file__).resolve().parents[1]
 FORMULA = ROOT / "packaging" / "homebrew" / "agent-swarm.rb"
 
 
+def check_version(version: str) -> None:
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        sys.exit(f"Invalid version {version!r}; expected X.Y.Z")
+
+
 def check_tag(tag: str) -> None:
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    check_version(version)
     if tag != f"v{version}":
         sys.exit(f"Tag {tag!r} does not match pyproject.toml version {version!r}; expected 'v{version}'")
 
 
 def render_formula(version: str, sha256: str) -> str:
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        sys.exit(f"Invalid version {version!r}; expected X.Y.Z")
+    check_version(version)
     if not re.fullmatch(r"[0-9a-f]{64}", sha256):
         sys.exit(f"Invalid sha256 {sha256!r}; expected 64 lowercase hex characters")
     text = FORMULA.read_text(encoding="utf-8")
