@@ -4,7 +4,7 @@ class AgentSwarm < Formula
   desc "Coordinate multi-agent coding missions with replayable evidence"
   homepage "https://agent-swarm.dexterbrylle.com/"
   url "https://github.com/dexterbrylle/agent-swarm/archive/refs/tags/v0.5.0.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "83411106ef261f9947378b50cf985b5e18f0eeb59e3a547873e9337345e6be92"
   license "MIT"
 
   depends_on "python@3.13"

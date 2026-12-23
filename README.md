@@ -24,7 +24,7 @@ Install with Homebrew:
 brew install dexterbrylle/tap/agent-swarm
 ```
 
-Or install with uv. uv installs Python 3.13 for you if it is missing. This command installs the current main branch, not a release:
+Or install with [uv](https://docs.astral.sh/uv/getting-started/installation/). uv installs Python 3.13 for you if it is missing. This command installs the current main branch, not a release:
 
 ```bash
 uv tool install git+https://github.com/dexterbrylle/agent-swarm
@@ -37,7 +37,7 @@ asw install-skills
 asw doctor
 ```
 
-Upgrade Homebrew with `brew upgrade agent-swarm`. Upgrade the uv install with `uv tool upgrade agent-swarm`. For a source checkout, see [CONTRIBUTING.md](CONTRIBUTING.md).
+Upgrade the Homebrew install with `brew upgrade agent-swarm`. Upgrade the uv install with `uv tool upgrade agent-swarm`. For a source checkout, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 `asw doctor` reports which CLIs (`claude`, `codex`, `agy`, `pi`, `herdr`, `herdr-core`) are on `PATH`, whether `.agent-swarm/` supports SQLite WAL, whether `agentswarm.toml` and its roles are valid, whether skills are linked, whether two CLIs are available for cross-vendor review, and whether the ledger directory is readable by others. It exits `0` when the filesystem, config, and at least one CLI check pass.
 
