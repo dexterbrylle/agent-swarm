@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Check tag and run tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UV_PYTHON: "3.13"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check tag matches the project version
+        run: python3 packaging/release.py check-tag "$GITHUB_REF_NAME"
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: false
+
+      - name: Sync dependencies
+        run: make sync
+
+      - name: Run pytest suite
+        run: make test
+
+      - name: Run smoke checks
+        run: make smoke
+
+      - name: Check built wheel
+        run: make check-wheel
+
+  release:
+    name: Create GitHub release
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Create release unless it exists
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          fi
+
+  tap:
+    name: Update Homebrew tap
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # checkout pins github.com's SSH host key and keeps the deploy key for the push below.
+      - name: Check out tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dexterbrylle/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+
+      - name: Update formula
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          formula=tap/Formula/agent-swarm.rb
+
+          # Re-running an older tag must not downgrade the tap.
+          if [[ -f "$formula" ]]; then
+            current="$(sed -n 's|^ *url ".*/v\([0-9][0-9.]*\)\.tar\.gz".*|\1|p' "$formula")"
+            newest="$(printf '%s\n' "$current" "$version" | sort -V | tail -n 1)"
+            if [[ "$newest" != "$version" ]]; then
+              echo "Tap already has $current, newer than $version"
+              exit 0
+            fi
+          fi
+
+          archive="$RUNNER_TEMP/agent-swarm.tar.gz"
+          curl --fail --location --retry 5 --silent --show-error --output "$archive" \
+            "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
+          sha256="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+
+          mkdir -p tap/Formula
+          python3 packaging/release.py formula "$version" "$sha256" > "$formula"
+
+          cd tap
+          git add Formula/agent-swarm.rb
+          if git diff --cached --quiet; then
+            echo "Formula is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "agent-swarm $version"
+          git push
