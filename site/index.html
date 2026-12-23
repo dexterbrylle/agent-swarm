@@ -231,31 +231,35 @@ asw finish</code></pre>
   <section class="wrap block" id="install">
     <div class="heading">
       <h2>Get started</h2>
-      <p>You’ll need Python 3.10 or newer, Git, and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>. Try the offline demo with scripted workers before connecting an agent CLI.</p>
+      <p>You’ll need Git and Python 3.13 or newer. Homebrew or uv installs Python for you. Try the offline demo with scripted workers before connecting an agent CLI.</p>
     </div>
     <div class="install-row">
-      <div><h3>Install from source</h3><p>Run these commands in your terminal. Keep the checkout in place for the editable install.</p></div>
+      <div><h3>Install with Homebrew</h3><p>Install the release with Homebrew. Upgrade later with <code>brew upgrade agent-swarm</code>.</p></div>
       <div class="terminal">
-        <div class="topline"><span>Shell</span><button type="button" hidden data-copy="setup">Copy</button></div>
-        <pre tabindex="0" id="setup"><code>git clone https://github.com/dexterbrylle/agent-swarm.git
-cd agent-swarm
-uv sync
-uv tool install --editable .</code></pre>
+        <div class="topline"><span>Shell</span><button type="button" hidden data-copy="brew">Copy</button></div>
+        <pre tabindex="0" id="brew"><code>brew install dexterbrylle/tap/agent-swarm</code></pre>
       </div>
     </div>
     <div class="install-row">
-      <div><h3>Run the offline demo</h3><p>From the same directory, watch a sample mission run through all four gates without spending tokens.</p></div>
+      <div><h3>Install with uv</h3><p>uv installs Python 3.13 if it is missing. This command installs the current main branch, not a release. Upgrade later with <code>uv tool upgrade agent-swarm</code>.</p></div>
       <div class="terminal">
-        <div class="topline"><span>Shell</span><button type="button" hidden data-copy="offline">Copy</button></div>
-        <pre tabindex="0" id="offline"><code>uv run bash examples/two-minute-demo/run_demo.sh --fast</code></pre>
+        <div class="topline"><span>Shell</span><button type="button" hidden data-copy="uvinstall">Copy</button></div>
+        <pre tabindex="0" id="uvinstall"><code>uv tool install git+https://github.com/dexterbrylle/agent-swarm</code></pre>
       </div>
     </div>
     <div class="install-row">
-      <div><h3>Connect your agents</h3><p>For live missions, install at least one supported CLI. Link the skill and check your setup, then <a href="https://github.com/dexterbrylle/agent-swarm#use-in-other-projects">open your own repository</a>. Herdr is optional.</p></div>
+      <div><h3>Connect your agents</h3><p>For live missions, install at least one supported CLI. Link the skill and check your setup, then <a href="https://github.com/dexterbrylle/agent-swarm#start-a-mission">start a mission</a>. Herdr is optional.</p></div>
       <div class="terminal">
         <div class="topline"><span>Shell</span><button type="button" hidden data-copy="live">Copy</button></div>
         <pre tabindex="0" id="live"><code>asw install-skills
 asw doctor</code></pre>
+      </div>
+    </div>
+    <div class="install-row">
+      <div><h3>Run the offline demo</h3><p>The offline demo needs a source checkout. See <a href="https://github.com/dexterbrylle/agent-swarm/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a> for setup. Then watch a sample mission run through all four gates without spending tokens.</p></div>
+      <div class="terminal">
+        <div class="topline"><span>Shell</span><button type="button" hidden data-copy="offline">Copy</button></div>
+        <pre tabindex="0" id="offline"><code>examples/two-minute-demo/run_demo.sh --fast</code></pre>
       </div>
     </div>
   </section>
