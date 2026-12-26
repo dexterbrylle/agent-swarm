@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Swarm</title>
+<link rel="icon" href="/scout.svg">
+<link rel="stylesheet" href="/web.css">
+<script src="/web.js" defer></script>
+</head>
+<body>
+<aside>
+  <div class="brand"><img src="/scout.svg" alt="" width="26" height="26">Agent Swarm</div>
+  <button class="nav" id="follow"><svg viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>Current mission</button>
+  <h3>Recent missions</h3>
+  <nav id="history" aria-label="Recent missions"></nav>
+  <footer><span class="dot"></span> Local workspace</footer>
+</aside>
+<main>
+  <header><svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+    <span id="project"></span><span class="muted">/</span>
+    <span class="crumb">Missions</span><select aria-label="Mission" id="picker"></select>
+    <span id="connection" role="status">Connecting</span>
+  </header>
+  <div id="page">
+    <div id="warning" role="alert" hidden></div>
+    <div id="notice" role="status" hidden></div>
+    <section id="empty" hidden>
+      <div class="symbol"><img width="46" src="/scout.svg" alt=""></div>
+      <h1>Start your first swarm</h1>
+      <p>Give each worker a task, then follow their progress side by side.</p>
+      <button class="primary new">＋ New swarm</button>
+      <p class="hint">Missions started from the CLI will appear here automatically.</p>
+    </section>
+    <section id="dashboard" hidden>
+      <div class="heading"><div><h1 id="objective"></h1><div class="meta" id="meta"></div></div>
+        <button class="primary new">＋ New swarm</button>
+      </div>
+      <div class="panel metrics" id="metrics"></div>
+      <div class="layout">
+        <div class="column">
+          <section class="panel">
+            <div class="bar"><h2>Worker timeline</h2>
+              <select aria-label="Filter workers" id="filter"><option value="all">All workers</option><option value="active">Active</option><option value="attention">Needs attention</option><option value="done">Completed</option></select>
+            </div>
+            <div id="timeline"></div>
+            <div class="legend"><span><i></i> Active</span><span><i class="done"></i> Completed</span><span><i class="attention"></i> Needs attention</span></div>
+          </section>
+          <section class="panel" id="detail" hidden>
+            <div class="bar"><h2 id="worker"></h2><button id="pause">Pause output</button></div>
+            <div id="info"></div>
+            <p id="summary" hidden></p>
+            <pre id="output" tabindex="0" aria-label="Worker output"></pre>
+          </section>
+          <section class="panel">
+            <div class="bar"><h2>Checklist</h2><span id="checkCount"></span></div>
+            <div id="checks"></div>
+          </section>
+        </div>
+        <div class="column">
+          <section class="panel">
+            <div class="bar"><h2>Finish gates</h2><span id="gateCount"></span></div>
+            <div id="gates"></div><div id="next"></div>
+          </section>
+          <section class="panel">
+            <div class="bar"><h2>Activity</h2><span id="count"></span></div>
+            <div id="events" tabindex="0"></div>
+          </section>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+<dialog aria-labelledby="title">
+  <form id="plan">
+    <div class="bar"><h2 id="title">New swarm</h2><button type="button" id="close" aria-label="Close">×</button></div>
+    <div class="fields">
+      <label>Objective<textarea id="goal" maxlength="3000" required placeholder="What should the swarm accomplish?" rows="2"></textarea></label>
+      <label>Done when<input id="done" required maxlength="2000" placeholder="How will you know it worked?"></label>
+      <div class="bar"><h2>Workers</h2><button type="button" id="add">＋ Add worker</button></div>
+      <div id="team"></div>
+      <p class="hint" id="cost"></p>
+      <p role="alert" id="error" hidden></p>
+    </div>
+    <div class="actions"><button type="button" id="cancel">Cancel</button><button id="submit" class="primary">Start swarm</button></div>
+  </form>
+</dialog>
+<template id="assignment">
+  <fieldset>
+    <label>Role<input name="role" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]*"></label>
+    <label>Profile<select name="profile" required></select></label>
+    <button type="button" aria-label="Remove worker">×</button>
+    <label class="task">Assignment<input name="task" required maxlength="3000" placeholder="Describe this worker’s part of the objective"></label>
+    <label class="access"><input name="write" type="checkbox"> Allow edits in a separate Git worktree</label>
+  </fieldset>
+</template>
+</body>
+</html>

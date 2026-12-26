@@ -74,6 +74,18 @@ asw finish
 
 > **Safety.** Replay commands and G3 tests run on the host as you, with no sandbox. Review them first and treat worker-suggested commands as untrusted. Commands containing credentials are refused; use environment variables.
 
+## Start and watch swarms in your browser
+
+Run `asw watch --web` in the project you want to work on. From this checkout, use `uv run asw watch --web`. Open the private URL printed in the terminal. Anyone with the URL and access to this loopback server can read mission output and launch workers using your accounts. Keep it private and only run the server in trusted projects.
+
+![Worker timeline and activity during an offline test run](site/web-dashboard.png)
+
+Choose **New swarm**, enter an objective and a completion condition, then give each worker a role, profile and assignment. Profiles use the project's configured models. Workers start read-only. Enable edits individually to give each writer a separate Git worktree and branch. **Start swarm** dispatches the workers directly in one headless wave and collects their results automatically. Normal provider charges apply.
+
+The timeline shows the latest launch for each role. Select a row to follow its sanitized output, or pause the output to read it. The dashboard also follows missions started in the terminal. Use the history picker to inspect another mission, or pass `--mission-id ID` to open one initially.
+
+Each assignment creates a checklist item named for the role. Review results, verify claims, merge any changes and use `asw resolve ROLE --why "..." --mission-id ID` and `asw finish --mission-id ID` in the terminal. For held-out tests or a custom test command, start the mission with `asw start` and watch it from the browser. Closing the tab or stopping the server with Ctrl+C leaves launched workers and collectors running.
+
 ## Watch a mission
 
 Run `asw watch` in a terminal. The dashboard shows the objective, next action, gates, worker states and recent events. The **>** marks the worker whose output appears below the table. A gate shown as `BLOCK` in amber is still open while workers run; in red it needs your attention.

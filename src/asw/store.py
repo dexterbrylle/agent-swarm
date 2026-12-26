@@ -404,6 +404,17 @@ class LedgerStore:
         finally:
             conn.close()
 
+    def recent_missions(self, limit: int = 50) -> list[str]:
+        """Newest initialized missions for the dashboard's history picker."""
+        conn = _open_database(self.db_path, "ro")
+        try:
+            return [row[0] for row in conn.execute(
+                "SELECT mission_id FROM events WHERE event_type = 'mission_init' ORDER BY seq DESC LIMIT ?",
+                (limit,),
+            )]
+        finally:
+            conn.close()
+
     def status_events(
         self, mission_id: str | None, previous: tuple[str, int] | None = None,
     ) -> list[LedgerEvent]:

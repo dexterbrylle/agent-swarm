@@ -1891,6 +1891,12 @@ def _watch_tui(args: argparse.Namespace) -> int:
 def cmd_watch(args: argparse.Namespace) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise ValueError("--interval must be positive and finite")
+    if getattr(args, "web", False):
+        from asw.web import serve
+
+        if args.once or args.render_tui is not None:
+            raise ValueError("--web cannot be combined with --once or --[no-]render-tui")
+        return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval)
     tui = args.render_tui
     if tui is None:  # pipes and --once keep the plain text that scripts read
         tui = not args.once and sys.stdin.isatty() and sys.stdout.isatty()
@@ -3277,6 +3283,7 @@ def _build_parser() -> argparse.ArgumentParser:
     watch = add("watch", cmd_watch, "show a live dashboard", mission="given", squad="lenient")
     watch.add_argument("--interval", type=float, default=1.0)
     watch.add_argument("--once", action="store_true")
+    watch.add_argument("--web", action="store_true", help="serve a local dashboard with swarm launch controls")
     watch.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
                        help="interactive dashboard (default in a terminal). Use Up/Down to select a worker and Enter for logs")
 
