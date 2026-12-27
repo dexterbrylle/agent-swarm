@@ -76,21 +76,29 @@ def test_supersede_preconditions_and_rejections(tmp_path, monkeypatch, capsys):
                      "worker", "--by", "worker-r2", "--why", "   ")
     assert rc != 0
 
-    # Revision completed, but no approved decision yet
+    # Approve worker-r2 (must carry a replayed claim), then supersede succeeds
     _decide(store, "m1", "worker", "changes_requested", evidence="worker-r2", why="fix c1")
-    _complete(store, "m1", "worker-r2", [])
+    _complete(store, "m1", "worker-r2", [
+        {"claim_id": "rc1", "summary": "verified fix", "verdict": "VERIFIED", "evidence": None},
+    ])
     rc, body = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
                         "worker", "--by", "worker-r2", "--why", "replaced")
     assert rc != 0 and "approved" in body["message"].lower()
 
     # Wrong revision name (no changes_requested pointing to worker-other)
-    _complete(store, "m1", "worker-other", [])
+    _complete(store, "m1", "worker-other", [
+        {"claim_id": "oc1", "summary": "other", "verdict": "INCONCLUSIVE", "evidence": None},
+    ])
     _decide(store, "m1", "worker-other", "approved")
     rc, body = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
                         "worker", "--by", "worker-other", "--why", "wrong")
     assert rc != 0 and "changes_requested" in body["message"]
 
-    # Approve worker-r2, then supersede succeeds
+    # Approve worker-r2 with replayed evidence, then supersede succeeds
+    store.append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "rc1", "verdict": "VERIFIED",
+        "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+    }, "worker-r2")
     _decide(store, "m1", "worker-r2", "approved")
     rc, body = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
                         "worker", "--by", "worker-r2", "--why", "r2 fixed c1")
@@ -98,7 +106,9 @@ def test_supersede_preconditions_and_rejections(tmp_path, monkeypatch, capsys):
     assert body["superseded_claims"] == [claim_key("worker", "c1")]
 
     # If worker-r2 completes again after approved, further supersede is refused
-    _complete(store, "m1", "worker-r2", [])
+    _complete(store, "m1", "worker-r2", [
+        {"claim_id": "rc1", "summary": "again", "verdict": "INCONCLUSIVE", "evidence": None},
+    ])
     rc, body = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
                         "worker", "--by", "worker-r2", "--why", "again")
     assert rc != 0 and "approved" in body["message"].lower()
@@ -114,7 +124,13 @@ def test_supersede_multi_round_chain_and_finished_rejection(tmp_path, monkeypatc
         {"claim_id": "c2", "summary": "v2", "verdict": "INCONCLUSIVE", "evidence": None},
     ])
     _decide(store, "m1", "worker-r2", "changes_requested", evidence="worker-r3", why="fb2")
-    _complete(store, "m1", "worker-r3", [])
+    _complete(store, "m1", "worker-r3", [
+        {"claim_id": "c3", "summary": "v3", "verdict": "VERIFIED", "evidence": None},
+    ])
+    store.append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "c3", "verdict": "VERIFIED",
+        "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+    }, "worker-r3")
     _decide(store, "m1", "worker-r3", "approved")
 
     rc, body = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
@@ -150,7 +166,13 @@ def test_supersede_gates_checklist_recompletion_audit_and_result_json(tmp_path, 
     assert gates["G4"]["passed"] is False and claim_key("worker", "c_ver") in gates["G4"]["unverified_claims"]
 
     _decide(store, "m1", "worker", "changes_requested", evidence="worker-r2", why="fix both")
-    _complete(store, "m1", "worker-r2", [])
+    _complete(store, "m1", "worker-r2", [
+        {"claim_id": "rc1", "summary": "r2 ok", "verdict": "VERIFIED", "evidence": None},
+    ])
+    store.append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "rc1", "verdict": "VERIFIED",
+        "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+    }, "worker-r2")
     _decide(store, "m1", "worker-r2", "approved")
 
     rc, _ = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
@@ -210,7 +232,13 @@ def test_supersede_result_json_lists_superseded_claims_on_finish(tmp_path, monke
         {"claim_id": "c_ver", "summary": "self verified", "verdict": "VERIFIED", "evidence": None},
     ])
     _decide(store, "m1", "worker", "changes_requested", evidence="worker-r2", why="fix")
-    _complete(store, "m1", "worker-r2", [])
+    _complete(store, "m1", "worker-r2", [
+        {"claim_id": "rc1", "summary": "r2 ok", "verdict": "VERIFIED", "evidence": None},
+    ])
+    store.append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "rc1", "verdict": "VERIFIED",
+        "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+    }, "worker-r2")
     _decide(store, "m1", "worker-r2", "approved")
     assert _run_cli(monkeypatch, capsys, "resolve", "--squad-dir", str(squad), "--mission-id", "m1",
                     "--why", "covered by r2", "worker")[0] == 0
@@ -232,7 +260,13 @@ def test_supersede_refuses_role_recompleted_after_changes_requested(tmp_path, mo
         {"claim_id": "c1", "summary": "v1", "verdict": "VERIFIED", "evidence": None},
     ])
     _decide(store, "m1", "worker", "changes_requested", evidence="worker-r2", why="fix")
-    _complete(store, "m1", "worker-r2", [])
+    _complete(store, "m1", "worker-r2", [
+        {"claim_id": "rc1", "summary": "r2 ok", "verdict": "VERIFIED", "evidence": None},
+    ])
+    store.append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "rc1", "verdict": "VERIFIED",
+        "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+    }, "worker-r2")
     _decide(store, "m1", "worker-r2", "approved")
     _complete(store, "m1", "worker", [
         {"claim_id": "c2", "summary": "new", "verdict": "VERIFIED", "evidence": None},
@@ -240,3 +274,37 @@ def test_supersede_refuses_role_recompleted_after_changes_requested(tmp_path, mo
     rc, body = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
                         "worker", "--by", "worker-r2", "--why", "stale")
     assert rc != 0 and "changes_requested" in body["message"]
+
+
+def test_supersede_requires_latest_approved_and_replayed_claims(tmp_path, monkeypatch, capsys):
+    squad, store = _init_mission(tmp_path, monkeypatch)
+    _complete(store, "m1", "worker", [
+        {"claim_id": "c1", "summary": "v1", "verdict": "VERIFIED", "evidence": None},
+    ])
+    _decide(store, "m1", "worker", "changes_requested", evidence="worker-r2", why="fix")
+
+    # No claims on revision -> refused.
+    _complete(store, "m1", "worker-r2", [])
+    _decide(store, "m1", "worker-r2", "approved")
+    rc, body = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
+                        "worker", "--by", "worker-r2", "--why", "empty revision")
+    assert rc != 0 and "no claims" in body["message"].lower()
+
+    # Unreplayed VERIFIED claim on revision -> refused.
+    _complete(store, "m1", "worker-r2", [
+        {"claim_id": "rc1", "summary": "unreplayed", "verdict": "VERIFIED", "evidence": None},
+    ])
+    _decide(store, "m1", "worker-r2", "approved")
+    rc, body = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
+                        "worker", "--by", "worker-r2", "--why", "unreplayed revision")
+    assert rc != 0 and "unreplayed" in body["message"].lower()
+
+    # Replay the claim, then add a later changes_requested -> refused.
+    store.append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "rc1", "verdict": "VERIFIED",
+        "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+    }, "worker-r2")
+    _decide(store, "m1", "worker-r2", "changes_requested", evidence="worker-r3", why="more fixes")
+    rc, body = _run_cli(monkeypatch, capsys, "supersede", "--squad-dir", str(squad), "--mission-id", "m1",
+                        "worker", "--by", "worker-r2", "--why", "stale approval")
+    assert rc != 0 and "latest decision" in body["message"].lower()

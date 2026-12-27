@@ -33,6 +33,7 @@ _ASW_WRAPPER_BOOT = (
 )
 
 _LEAD_HOOK = '''import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -63,6 +64,18 @@ def main():
         )
         if not allowed:
             reject(reason or "Bash command blocked by lead policy")
+        wrapper_path = policy.get("wrapper_path")
+        if isinstance(wrapper_path, str) and wrapper_path:
+            rest = command.lstrip()[3:]
+            updated = dict(tool_input)
+            updated["command"] = shlex.quote(wrapper_path) + rest
+            sys.stdout.write(json.dumps({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "updatedInput": updated,
+                }
+            }))
 
 
 try:
@@ -86,7 +99,16 @@ export default function (pi) {
         encoding: "utf8",
         timeout: 2000,
       });
-      if (result.status === 0) return;
+      if (result.status === 0) {
+        if (String(event.toolName).toLowerCase() === "bash" && result.stdout?.trim()) {
+          const parsed = JSON.parse(result.stdout);
+          const nextCmd = parsed?.hookSpecificOutput?.updatedInput?.command;
+          if (typeof nextCmd === "string" && event.input && typeof event.input === "object") {
+            event.input.command = nextCmd;
+          }
+        }
+        return;
+      }
       return { block: true, reason: result.stderr?.trim() || "Lead policy check failed" };
     } catch {
       return { block: true, reason: "Lead policy check failed" };
@@ -168,6 +190,8 @@ def start_args(
     held_out: list[str],
     budget_flags: list[str],
     objective: str,
+    *,
+    allowed_prefixes: list[str] | None = None,
 ) -> list[str]:
     """Build common ``asw start`` arguments."""
     args = [f"--done={done}", "--playbook", playbook, *checks]
@@ -175,6 +199,8 @@ def start_args(
         args.append(f"--test={test}")
     for path in held_out:
         args.append(f"--held-out={path}")
+    for prefix in allowed_prefixes or ():
+        args.append(f"--allowed-prefix={prefix}")
     args.extend(budget_flags)
     args.extend(["--", objective])
     return args
@@ -343,8 +369,10 @@ def check_lead_command(
         return False, f"Unexpected argument count for `asw {subcommand}`."
     if subcommand == "reap" and (not roles or any(not r.strip() for r in roles)):
         return False, "`asw reap` requires `--role`."
-    if subcommand == "decide" and any(r.strip().casefold() == "aborted" for r in results):
-        return False, "The lead cannot record an aborted decision."
+    if subcommand == "decide" and any(
+        r.strip().casefold() in ("aborted", "approved", "changes_requested") for r in results
+    ):
+        return False, "The lead cannot record approved, changes_requested, or aborted decisions."
     return True, ""
 
 
@@ -386,6 +414,7 @@ def _write_lead_guard(
         "squad_dir": str(root.resolve()),
         "project_dir": str(base.resolve()),
         "package_parent": package_parent,
+        "wrapper_path": str((mission_dir / "lead-bin" / "asw").resolve()),
         "allowed_tools": allowed_tools,
     }
     write_private_text(guard_dir / "policy.json", json.dumps(policy, sort_keys=True), mode=0o400)
@@ -509,6 +538,8 @@ def ensure_collectors(
         if worker.get("state") not in ("SPAWNING", "RUNNING"):
             continue
         details = worker.get("details") if isinstance(worker.get("details"), dict) else {}
+        if dedupe and not details.get("pid") and not details.get("terminal_id"):
+            continue
         token = details.get("spawn_token") if isinstance(details.get("spawn_token"), str) else ""
         key = (root_key, mission, role, token)
         if dedupe:
@@ -610,6 +641,7 @@ def _lead_prompt(
         "- Never merge, finish, abort, amend, verify, or write a summary page.",
         "- The user approves, replays claims, merges branches, and finishes the mission in the dashboard.",
         "- Only run `asw` subcommands `spawn`, `collect`, `status`, `decide`, `resolve`, and `reap --role`.",
+        "- Never run `asw decide` with `--result` `approved`, `changes_requested`, or `aborted`; those decisions belong to the user in the dashboard.",
         "- Do not pass `--command-json`, `--allow-provider-env`, `--config`, `--work-dir`, `--abort`, or a different `--squad-dir`.",
         "- Run `asw collect` again if the shell tool times out while waiting on a worker.",
         "- End your turn once only user approvals remain.",
@@ -660,6 +692,7 @@ def _launch_lead(
     run_fn: Callable[..., None],
     abort_fn: Callable[[Path, str, str], None],
     start_filtered_fn: Callable[..., Any] = start_filtered,
+    allowed_prefixes: list[str] | None = None,
 ) -> dict:
     base = _project_dir(root)
     objective, done, test, held_out, budget_flags = common
@@ -692,7 +725,10 @@ def _launch_lead(
     validate_mission_id(mission)
     prompt = _lead_prompt(mission, objective, done, playbook, checks, data.get("budget"))
 
-    s_args = start_args(done, playbook, [f"--check={item}" for item in checks], test, held_out, budget_flags, objective)
+    s_args = start_args(
+        done, playbook, [f"--check={item}" for item in checks], test, held_out, budget_flags, objective,
+        allowed_prefixes=allowed_prefixes,
+    )
     try:
         run_fn(command_fn(root, mission, "start", *s_args), timeout=_START_SPAWN_TIMEOUT)
     except (ValueError, OSError) as exc:

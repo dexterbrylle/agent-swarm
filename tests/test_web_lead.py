@@ -200,7 +200,7 @@ def test_lead_guard_allowlist_and_injections(tmp_path):
         f"asw collect --mission-id {mission} worker",
         f"asw reap --mission-id {mission} --role worker --reason 'stuck'",
         f"asw resolve --mission-id {mission} item-1 --why 'done; all good' --evidence 'commit abc'",
-        f"asw decide --mission-id {mission} --role w --what ok --why 'a && b' --evidence c --result approved",
+        f"asw decide --mission-id {mission} --role w --what ok --why 'a && b' --evidence c --result noted",
         f"asw spawn --mission-id {mission} --write --provider anthropic -- w 'fix a; b && c | d\n$(id) `uname`'",
         f'asw spawn --mission-id={mission} -- w "fix a; b && c | d\n> out"',
     ):
@@ -236,6 +236,8 @@ def test_lead_guard_allowlist_and_injections(tmp_path):
         f"asw reap --mission-id {mission} --abort",
         f"asw reap --mission-id {mission}",
         f"asw decide --mission-id {mission} --role lead --what x --why y --evidence z --result aborted",
+        f"asw decide --mission-id {mission} --role w --what x --why y --evidence z --result approved",
+        f"asw decide --mission-id {mission} --role w --what x --why y --evidence z --result changes_requested",
         f"asw resolve --mission-id {mission} --amend item-1 --why y",
     ):
         allowed, _ = check(cmd)
@@ -351,7 +353,7 @@ def test_workers_without_collector_recovered_on_stop_exit_and_finish(tmp_path, m
     monkeypatch.setenv("HOME", str(home))
     store = LedgerStore.init(root)
     store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
-    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "f" * 32}, "slow")
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "f" * 32, "pid": 123456}, "slow")
     lead_json = root / "m1" / "lead.json"
     lead_json.parent.mkdir(parents=True, exist_ok=True)
     lead_json.write_text(json.dumps({
@@ -445,3 +447,84 @@ def test_lead_launch_start_failure_uses_long_timeout_and_aborts(tmp_path, monkey
     events = LedgerStore(root).events(mission)
     assert web_actions._is_aborted(events)[0] is True
     assert cli.read_current(root) is None
+
+
+def test_lead_hook_and_pi_extension_rewrite_asw_to_wrapper(tmp_path):
+    import shlex
+
+    project = tmp_path / "repo"
+    squad = project / ".agent-swarm"
+    mission_dir = squad / "m1"
+    mission_dir.mkdir(parents=True)
+    wrapper_dir = web_lead._write_asw_wrapper(mission_dir)
+    wrapper_path = str((wrapper_dir / "asw").resolve())
+    settings = web_lead._write_lead_guard(mission_dir, "claude", "m1", squad, project)
+    hook_cmd = json.loads(settings.read_text())["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    argv = shlex.split(hook_cmd)
+
+    cmd = "asw status --mission-id m1"
+    ok = subprocess.run(
+        argv, input=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert ok.returncode == 0, ok.stderr
+    out = json.loads(ok.stdout)
+    expected = f"{shlex.quote(wrapper_path)} status --mission-id m1"
+    assert out["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert out["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert out["hookSpecificOutput"]["updatedInput"]["command"] == expected
+
+    # Verify pi extension mutates event.input.command in place (skip only if node absent).
+    guard_mjs = web_lead._write_lead_guard(mission_dir, "pi", "m1", squad, project)
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    runner = (
+        f"import ext from {json.dumps(guard_mjs.as_uri())};"
+        "let handler;"
+        "ext({ on(name, fn) { if (name === 'tool_call') handler = fn; } });"
+        f"const ev = {{ toolName: 'bash', input: {{ command: {json.dumps(cmd)} }} }};"
+        "const res = handler(ev);"
+        "console.log(JSON.stringify({ res: res ?? null, cmd: ev.input.command }));"
+    )
+    node_res = subprocess.run([node_bin, "--input-type=module", "-e", runner],
+                              capture_output=True, text=True, timeout=10)
+    assert node_res.returncode == 0, node_res.stderr
+    parsed = json.loads(node_res.stdout)
+    assert parsed["res"] is None
+    assert parsed["cmd"] == expected
+
+
+def test_lead_cannot_decide_approved_or_changes_requested(tmp_path):
+    project = tmp_path / "repo"
+    squad = project / ".agent-swarm"
+    squad.mkdir(parents=True)
+    for result in ("approved", "changes_requested", "aborted", "APPROVED"):
+        allowed, reason = web_lead.check_lead_command(
+            f"asw decide --mission-id m1 --role w --what x --why y --evidence z --result {result}",
+            "m1", str(squad), str(project),
+        )
+        assert not allowed, result
+        assert "approved" in reason and "changes_requested" in reason
+    prompt = web_lead._lead_prompt("m1", "obj", "done", "implement", [], None)
+    assert "approved" in prompt and "changes_requested" in prompt and "aborted" in prompt
+
+
+def test_ensure_collectors_skips_workers_without_pid_or_terminal_when_dedupe(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / "repo")
+    root = repo / ".agent-swarm"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "a" * 32}, "orphan")
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "b" * 32, "terminal_id": "t1"}, "term")
+    started = []
+
+    class DummyProc:
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(web_lead, "_start_collector", lambda r, m, role, command_fn=None: (started.append(role), DummyProc())[1])
+    web_lead._COLLECTORS.clear()
+    res = web_lead.ensure_collectors(root, "m1", dedupe=True)
+    assert res == ["term"]
+    assert started == ["term"]
+

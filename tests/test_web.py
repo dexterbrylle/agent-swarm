@@ -458,8 +458,9 @@ def test_setup_options_assets_and_leads(workspace):
             setup = json.loads(raw)
             assert set(setup) == {
                 "project", "mission", "interval", "default_budget",
-                "is_git_repo", "branch", "dirty", "leads",
+                "default_allowed_prefixes", "is_git_repo", "branch", "dirty", "leads",
             }
+            assert setup["default_allowed_prefixes"] == ["src/"]
             assert setup["default_budget"] == {
                 "max_spawns": 20, "max_usd": 25.0, "max_tokens": 40_000_000,
                 "max_waves": 4, "wall_timeout_s": 1800,
@@ -1257,3 +1258,68 @@ def test_watch_superseded_claim_replay_status(tmp_path, monkeypatch):
     view = web.snapshot(root, "m1", None)
     task = next(t for t in view["tasks"] if t["id"] == "w")
     assert task["claims"][0]["replay"] == "superseded"
+
+
+def test_diff_redacts_bidi_and_format_controls(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_cli(repo, "init", "-q")
+    _git_cli(repo, "config", "user.name", "T")
+    _git_cli(repo, "config", "user.email", "t@example.org")
+    (repo / "a.py").write_text("x = 1\n")
+    _git_cli(repo, "add", "a.py")
+    _git_cli(repo, "commit", "-q", "-m", "base")
+    base_sha = _git_cli(repo, "rev-parse", "HEAD")
+    _git_cli(repo, "checkout", "-q", "-b", "m1/w")
+    (repo / "a.py").write_text("x = 1  # \u202e\u200b\u2066hidden\u2069\n")
+    _git_cli(repo, "add", "a.py")
+    _git_cli(repo, "commit", "-q", "-m", "bidi")
+
+    root = repo / ".agent-swarm"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {"base_sha": base_sha}})
+    store.append("m1", EventType.WORKER_SPAWNING, {"branch": "m1/w", "spawn_token": "a" * 32}, "w")
+    result = web.diff(root, "m1", "w")
+    added = [line["text"] for h in result["files"][0]["hunks"] for line in h["lines"] if line["kind"] == "add"]
+    assert len(added) == 1
+    assert "\u202e" not in added[0] and "\\u202e" in added[0]
+    assert "\u200b" not in added[0] and "\\u200b" in added[0]
+    assert "\u2066" not in added[0] and "\\u2066" in added[0]
+    assert "\u2069" not in added[0] and "\\u2069" in added[0]
+
+
+def test_diff_strips_pem_base64_hunk_header(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_cli(repo, "init", "-q")
+    _git_cli(repo, "config", "user.name", "T")
+    _git_cli(repo, "config", "user.email", "t@example.org")
+    body_lines = [f"{chr(65 + (i % 26)) * 44}" for i in range(12)]
+    pem_header = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_footer = "-----END " + "PRIVATE KEY-----"
+    (repo / "key.pem").write_text("\n".join([pem_header, *body_lines, pem_footer]) + "\n")
+    _git_cli(repo, "add", "key.pem")
+    _git_cli(repo, "commit", "-q", "-m", "base")
+    base_sha = _git_cli(repo, "rev-parse", "HEAD")
+    _git_cli(repo, "checkout", "-q", "-b", "m1/w")
+    edited = list(body_lines)
+    edited[10] = "Z" * 44
+    (repo / "key.pem").write_text("\n".join([pem_header, *edited, pem_footer]) + "\n")
+    _git_cli(repo, "add", "key.pem")
+    _git_cli(repo, "commit", "-q", "-m", "edit deep in pem")
+
+    root = repo / ".agent-swarm"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {"base_sha": base_sha}})
+    store.append("m1", EventType.WORKER_SPAWNING, {"branch": "m1/w", "spawn_token": "a" * 32}, "w")
+    result = web.diff(root, "m1", "w")
+    hunk = result["files"][0]["hunks"][0]
+    for secret_line in body_lines:
+        assert secret_line not in hunk["header"]
+    assert hunk["header"].startswith("@@ ") and hunk["header"].endswith(" @@")
+    assert all(line["text"] == "[REDACTED_SECRET]" for line in hunk["lines"])
+

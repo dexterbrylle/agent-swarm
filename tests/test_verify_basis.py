@@ -155,3 +155,105 @@ def test_evidence_that_could_not_count_is_not_reported_as_verified(mission, tmp_
     # Older argparse drops every "--", so a bare "--" COMMAND is refused as missing (usage error, 2).
     assert code in ((1, 2) if command == "--" and not batch else (1,)) and out["ok"] is False, out
     assert claim_coverage(store.events("m1"))["independently_verified"] == 0
+
+
+def test_base_worktree_drift_restores_managed_and_refuses_unmanaged(tmp_path, capsys, monkeypatch):
+    def git_run(cwd: Path, *args: str) -> str:
+        done = cli._git(cwd, *args)
+        return done.stdout.strip()
+
+    wt_root = tmp_path / "wt"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_run(repo, "init", "-q")
+    git_run(repo, "config", "user.name", "T")
+    git_run(repo, "config", "user.email", "t@example.org")
+    (repo / "app.txt").write_text("base\n")
+    (repo / ".gitignore").write_text("keep.ignored\n")
+    git_run(repo, "add", "app.txt", ".gitignore")
+    git_run(repo, "commit", "-q", "-m", "base")
+    base_sha = git_run(repo, "rev-parse", "HEAD")
+
+    (repo / "other.txt").write_text("other\n")
+    git_run(repo, "add", "other.txt")
+    git_run(repo, "commit", "-q", "-m", "other")
+    other_sha = git_run(repo, "rev-parse", "HEAD")
+    git_run(repo, "checkout", "-q", base_sha)
+
+    managed_base = wt_root / "m1" / "base"
+    managed_base.parent.mkdir(parents=True)
+    git_run(repo, "worktree", "add", "-q", "--detach", str(managed_base), base_sha)
+    (managed_base / "keep.ignored").write_text("ignore me\n")
+
+    head_wt = wt_root / "m1" / "worker"
+    git_run(repo, "worktree", "add", "-q", "-b", "m1/worker", str(head_wt), base_sha)
+    (head_wt / "app.txt").write_text("fixed\n")
+    git_run(head_wt, "add", "app.txt")
+    git_run(head_wt, "commit", "-q", "-m", "fix")
+
+    squad = repo / ".agent-swarm"
+    store = LedgerStore.init(squad)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {
+        "base_repo": str(repo),
+        "base_dir": str(managed_base),
+        "base_sha": base_sha,
+        "worktree_root": str(wt_root),
+        "g3_cmd": ["true"],
+        "allowed_prefixes": ["app.txt/"],
+    }})
+    store.append("m1", EventType.WORKER_SPAWNING, {"work_dir": str(head_wt), "branch": "m1/worker"}, "worker")
+    store.append("m1", EventType.WORKER_COMPLETE, {"result": {
+        "role": "worker", "status": "PASS", "summary": "ok",
+        "claims": [{"claim_id": "c1", "summary": "s", "verdict": "VERIFIED", "evidence": None}],
+    }}, "worker")
+
+    # 1. Pre-existing file drift without HEAD move on managed base is restored before replay.
+    (managed_base / "app.txt").write_text("corrupted\n")
+    (managed_base / "stray.txt").write_text("stray\n")
+    code, out = run(capsys, ["--squad-dir", str(squad), "--mission-id", "m1"],
+                    ["worker", "c1", "grep -q fixed app.txt"])
+    assert code == 0 and out["ok"] is True, out
+    assert (managed_base / "app.txt").read_text() == "base\n"
+    assert not (managed_base / "stray.txt").exists()
+    assert (managed_base / "keep.ignored").read_text() == "ignore me\n"
+
+    # 2. Replay command that mutates base files without moving HEAD AND fails: refused & restored!
+    tamper_cmd = f"[ \"$(basename \"$PWD\")\" != base ] || git checkout {other_sha} -- . && false"
+    code, out = run(capsys, ["--squad-dir", str(squad), "--mission-id", "m1"],
+                    ["worker", "c1", tamper_cmd])
+    assert code == 2, out
+    assert "changed during replay" in out["message"].lower()
+    assert (managed_base / "app.txt").read_text() == "base\n"
+    assert not (managed_base / "other.txt").exists()
+    assert (managed_base / "keep.ignored").read_text() == "ignore me\n"
+
+    # 3. G3 restores drifted managed base before running.
+    (managed_base / "app.txt").write_text("drifted before g3\n")
+    rc = cli.main(["finish", "--squad-dir", str(squad), "--mission-id", "m1", "--head", str(head_wt)])
+    assert rc == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert (managed_base / "app.txt").read_text() == "base\n"
+
+    # 4. Unmanaged checkout (outside worktree_root) is NEVER restored, only refused with restore command.
+    unmanaged_base = tmp_path / "unmanaged"
+    git_run(repo, "worktree", "add", "-q", "--detach", str(unmanaged_base), base_sha)
+    (unmanaged_base / "app.txt").write_text("user edit\n")
+    ok, restored, msg = cli.verify_base_worktree(unmanaged_base, base_sha, managed=False)
+    assert ok is False and restored is False
+    assert "reset --hard" in msg and base_sha in msg
+    assert (unmanaged_base / "app.txt").read_text() == "user edit\n"
+
+    # 5. Read-only worker replay mutating user checkout without HEAD move is refused & NOT restored.
+    store.append("m2", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m2", EventType.MISSION_PLAN, {"defaults": {"base_dir": str(unmanaged_base), "base_sha": base_sha}})
+    store.append("m2", EventType.WORKER_SPAWNING, {"work_dir": str(repo)}, "ro")
+    store.append("m2", EventType.WORKER_COMPLETE, {"result": {
+        "role": "ro", "status": "PASS", "summary": "ok",
+        "claims": [{"claim_id": "c1", "summary": "s", "verdict": "VERIFIED", "evidence": None}],
+    }}, "ro")
+    code, out = run(capsys, ["--squad-dir", str(squad), "--mission-id", "m2"],
+                    ["ro", "c1", "echo dirty > app.txt && false"])
+    assert code == 2 and "restore it with" in out["message"].lower()
+    assert (unmanaged_base / "app.txt").read_text() == "user edit\n"
+
