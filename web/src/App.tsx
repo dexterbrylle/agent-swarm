@@ -121,6 +121,28 @@ function focusSectionHeading(section: SidebarSection): void {
   document.getElementById(idMap[section])?.focus();
 }
 
+function findWorkerListButton(role: string): HTMLButtonElement | null {
+  const buttons = document.querySelectorAll<HTMLButtonElement>(
+    ".row-author-btn, .board-worker-btn, .worker-identity-btn",
+  );
+  const ariaLabel = `Open worker ${role}`;
+  let leadFallback: HTMLButtonElement | null = null;
+  for (const btn of buttons) {
+    if (btn.classList.contains("worker-identity-btn")) {
+      const label = btn.querySelector("strong")?.textContent?.trim();
+      if (label === role) {
+        return btn;
+      }
+      if (role === "lead" && label === "Autonomous lead") {
+        leadFallback = btn;
+      }
+    } else if (btn.getAttribute("aria-label") === ariaLabel) {
+      return btn;
+    }
+  }
+  return leadFallback;
+}
+
 interface PageScrollLockState {
   count: number;
   htmlOverflow: string;
@@ -326,6 +348,7 @@ export function App({
     ((missionId: string, role: string, force?: boolean) => Promise<void>) | null
   >(null);
   const workerOpenerRef = useRef<HTMLButtonElement | null>(null);
+  const workerOpenerRoleRef = useRef<string | null>(null);
   const workerPushedHistoryRef = useRef(false);
 
   const diffTargetRef = useRef(diffTarget);
@@ -780,6 +803,7 @@ export function App({
         selectedRoleRef.current,
         liveMission,
       );
+      const closingRole = workerViewRoleRef.current;
       workerViewRoleRef.current = null;
       setWorkerViewRole(null);
       if (!nextDetailRole) {
@@ -794,16 +818,24 @@ export function App({
       }
       if (restoreFocus) {
         const opener = workerOpenerRef.current;
+        const openerRole = workerOpenerRoleRef.current;
         workerOpenerRef.current = null;
+        workerOpenerRoleRef.current = null;
         window.setTimeout(() => {
-          if (opener && opener.isConnected) {
+          if (opener && opener.isConnected && openerRole === closingRole) {
             opener.focus();
-          } else {
-            focusSectionHeading(sectionRef.current);
+            return;
           }
+          const listButton = closingRole ? findWorkerListButton(closingRole) : null;
+          if (listButton) {
+            listButton.focus();
+            return;
+          }
+          focusSectionHeading(sectionRef.current);
         }, 0);
       } else {
         workerOpenerRef.current = null;
+        workerOpenerRoleRef.current = null;
       }
     },
     [stopWorkerPolling],
@@ -869,10 +901,11 @@ export function App({
         return;
       }
       const wasOpen = workerViewRoleRef.current !== null;
-      if (!wasOpen && opener) {
+      const fromInsideWorkerView =
+        opener !== null && opener.closest('[data-testid="worker-view"]') !== null;
+      if (opener && !fromInsideWorkerView) {
         workerOpenerRef.current = opener;
-      } else if (opener && !workerOpenerRef.current) {
-        workerOpenerRef.current = opener;
+        workerOpenerRoleRef.current = role;
       }
 
       if (isPhoneRef.current && !wasOpen) {
