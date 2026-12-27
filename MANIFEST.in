@@ -6,6 +6,7 @@ recursive-include tests *
 recursive-include examples *
 prune .venv
 prune .agent-swarm
+prune web
 prune dist
 prune build
 global-exclude *.pyc

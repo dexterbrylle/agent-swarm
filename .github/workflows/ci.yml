@@ -44,3 +44,33 @@ jobs:
 
       - name: Check built wheel
         run: make check-wheel
+
+  web:
+    name: Web dashboard (typecheck, Vitest & build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Typecheck web app
+        run: npm --prefix web run typecheck
+
+      - name: Run web tests
+        run: npm --prefix web run test
+
+      - name: Build web assets
+        run: npm --prefix web run build
+
+      - name: Verify committed web build is up to date
+        run: |
+          if [ -n "$(git status --porcelain src/asw/data/web)" ]; then
+            echo "Built files in src/asw/data/web are out of date. Run 'make web-build' and commit the result."
+            git status --short src/asw/data/web
+            exit 1
+          fi

@@ -74,6 +74,22 @@ asw finish
 
 > **Safety.** Replay commands and G3 tests run on the host as you, with no sandbox. Review them first and treat worker-suggested commands as untrusted. Commands containing credentials are refused; use environment variables.
 
+## Start and watch swarms in your browser
+
+Run `asw watch --web` in the project you want to work on. From this checkout, use `uv run asw watch --web`. Open the private URL printed in the terminal (the token is read from the URL hash, kept in `sessionStorage`, and stripped from the address bar). Anyone with the URL and access to this loopback server can read mission output, launch workers, and run replay commands using your accounts. Keep it private and only run the server in trusted projects.
+
+![Worker timeline and activity during an offline test run](site/web-dashboard.png)
+
+Choose **New swarm** to start either an **Autonomous lead** or a **Custom wave**. Both modes accept a done predicate, optional test command, held-out paths, and spend/spawn/token/wave/wall-clock budgets. Autonomous lead launches a headless lead CLI with an explicit tool allowlist (currently `claude` and `pi`; unavailable CLIs are disabled with a reason). The lead handles one round of work: it may run `spawn`, `collect`, `status`, `decide`, `resolve`, and `reap --role` for that mission only, and may not start, amend, merge, verify, finish, abort, or write a summary page, nor pass `--command-json`, `--allow-provider-env`, `--config`, `--work-dir`, or another `--squad-dir`. It ends its turn once only user approvals remain. A hook (Claude) or extension (Pi) enforces that command filter to limit mistakes; it is not a sandbox. Custom wave lets you assign 1 to 20 workers with per-worker edit access in separate Git worktrees (disabled with a reason when write access is not configured). Normal provider charges apply.
+
+The cockpit tracks waiting reviews, average work time, average review wait, and spend against budget on the **Tasks** view. **Where each task waits** plots agent work and human review wait on a shared timeline across collapsible **Review**, **In progress**, **To do**, and **Done** lanes, with a **Board** switch and sidebar views for **Tasks**, **Agents**, **Codebase** (branch status and diffs), **Gates**, and mission history. Each worker row shows its 8-bit character, current step, last activity, tokens, and cost ("not reported" when null). Search filters **Tasks**, **Agents**, and **Codebase** and hides on **Gates**.
+
+Click any worker name or character anywhere in the dashboard (Timeline, Board, Agents, Codebase, right rail, or Activity feed) to open the **worker view**: a non-modal inspector on desktop and a full-height page with a sticky **Back** bar on phones (closed by the browser Back button). It shows the worker's 64 px character and state line, role/CLI/model/effort, current step (or how and when it ended), work/wait/tokens/cost metrics, recent steps with expandable details, full task text, changed files linked to the diff drawer, claims, result summary and artifacts, raw log with pause/resume behind a disclosure, and the stop control. It polls `/api/worker` while open and stops after one final read once the worker finishes. Watch requests enforce a deadline and mark the view **Stale** (disabling mission-changing controls) if updates stall or fail.
+
+Expand any review row to inspect what the worker did, review its claims and replay status, inspect the committed diff in the diff drawer, edit the replay commands **Approve** will run (which run unsandboxed on this computer), and either **Approve** (replay, merge, resolve, and record approval) or **Request changes** to spawn a follow-up revision. You can also resolve checklist items, reap workers, stop the lead, abort the mission, or run **Finish mission** directly from the cockpit. Closing the tab or stopping the server with Ctrl+C leaves launched workers and collectors running.
+
+For source checkouts, the browser app lives in `web/` and compiles into `src/asw/data/web/`. Run `make web-test` to typecheck and run Vitest, and `make web-build` to rebuild the committed assets.
+
 ## Watch a mission
 
 Run `asw watch` in a terminal. The dashboard shows the objective, next action, gates, worker states and recent events. The **>** marks the worker whose output appears below the table. A gate shown as `BLOCK` in amber is still open while workers run; in red it needs your attention.
@@ -94,12 +110,13 @@ Use `NO_COLOR=1 ASW_NO_ANIM=1 asw watch` for a static, color-free layout or `asw
 
 ## Commands
 
-`asw` has thirteen commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `finish`, `status`, `watch`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
+`asw` has fourteen commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `supersede`, `finish`, `status`, `watch`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
 
 ```bash
 asw start --amend --check write-docs --max-usd 5   # add checklist rows (same id: update), tighten budgets
 asw start --amend --replace-checklist --check docs  # replace the whole checklist
 asw resolve write-docs --why "README updated" --evidence "commit abc123"   # a manual row needs a reason
+asw supersede coder --by coder-r2 --why "revision approved"   # retire replaced worker claims from G2/G4
 asw collect coder --no-block
 asw status [--events | --watch | --write-resume]
 asw reap --role coder

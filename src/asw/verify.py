@@ -12,11 +12,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -73,6 +75,28 @@ def _clean_env(env_policy: EnvPolicy | None = None) -> dict[str, str]:
     return env
 
 
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PGIDS: frozenset[int] = frozenset()
+_SHUTTING_DOWN = False
+
+
+def reset_replay_cancel() -> None:
+    """Clear cancellation state before starting a replay batch."""
+    global _SHUTTING_DOWN
+    _SHUTTING_DOWN = False
+
+
+def kill_active_replays() -> None:
+    """Kill every running replay process group (lock-free, safe in a SIGTERM handler)."""
+    global _SHUTTING_DOWN
+    _SHUTTING_DOWN = True
+    for pgid in _ACTIVE_PGIDS:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
 def _run(
     command: list[str] | str,
     cwd: Path,
@@ -81,6 +105,9 @@ def _run(
     env_policy: EnvPolicy | None = None,
 ) -> tuple[int | None, str, str]:
     """``(exit code or None on timeout, stdout tail, stderr tail)``; no process survives."""
+    global _ACTIVE_PGIDS
+    if _SHUTTING_DOWN:
+        return None, "", ""
 
     # Files, not pipes: a leftover grandchild holding a pipe would block the read.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -88,17 +115,31 @@ def _run(
             command, shell=isinstance(command, str), cwd=cwd, env=_clean_env(env_policy),
             stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
         )
+        with _ACTIVE_LOCK:
+            _ACTIVE_PGIDS = _ACTIVE_PGIDS | {proc.pid}
         try:
-            code: int | None = proc.wait(timeout=timeout_s)
+            if _SHUTTING_DOWN:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                proc.wait()
+                code: int | None = None
+            else:
+                code = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             code = None
         finally:
-            if proc.returncode is None or is_group_alive(proc.pid):
-                try:  # our own new session, so this reaches the shell and everything under it
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                proc.wait()
+            try:
+                if proc.returncode is None or is_group_alive(proc.pid):
+                    try:  # our own new session, so this reaches the shell and everything under it
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    proc.wait()
+            finally:
+                with _ACTIVE_LOCK:
+                    _ACTIVE_PGIDS = _ACTIVE_PGIDS - {proc.pid}
         return code, sanitized_tail(out, TAIL_CHARS), sanitized_tail(err, TAIL_CHARS)
 
 
@@ -428,6 +469,135 @@ def git_head(directory: Path) -> str | None:
     return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
 
 
+def _status_porcelain(directory: Path, *, include_untracked: bool = True) -> str | None:
+    """Git status ignoring ignored files, or None if git fails."""
+    path = Path(directory)
+    if not path.is_dir():
+        return None
+    untracked_mode = "--untracked-files=all" if include_untracked else "--untracked-files=no"
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(path), "-c", "core.fsmonitor=false",
+             "status", "--porcelain=v1", "-z", untracked_mode],
+            capture_output=True, text=True, timeout=30, env=_git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def worktree_fingerprint(directory: Path) -> tuple[str | None, str | None, str | None] | None:
+    """``(head_sha, tracked_status_porcelain, diff_head_sha256)`` for detecting drift even without a HEAD move."""
+    path = Path(directory)
+    if not path.is_dir():
+        return None
+    head = git_head(path)
+    status = _status_porcelain(path, include_untracked=False)
+    diff_hash: str | None = None
+    if head is not None and status is not None:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(path), "-c", "core.fsmonitor=false",
+                 "diff", "--binary", "HEAD"],
+                capture_output=True, timeout=60, env=_git_env(),
+            )
+            if done.returncode == 0:
+                diff_hash = hashlib.sha256(done.stdout).hexdigest()
+        except (OSError, subprocess.SubprocessError):
+            diff_hash = None
+    return (head, status, diff_hash)
+
+
+def restore_command(directory: Path, sha: str) -> str:
+    quoted = shlex.quote(str(directory))
+    return (
+        f"git -C {quoted} checkout --force --detach {shlex.quote(sha)} "
+        f"&& git -C {quoted} reset --hard {shlex.quote(sha)} "
+        f"&& git -C {quoted} clean -ffd"
+    )
+
+
+def verify_base_worktree(base_dir: Path, base_sha: str, *, managed: bool) -> tuple[bool, bool, str]:
+    """Ensure ``base_dir`` has HEAD at ``base_sha`` and no tracked/index changes (leaving ignored files alone).
+
+    Restores only when ``managed`` is True. Leftover untracked files in a managed base are cleaned
+    quietly without reporting ``restored=True``. Returns ``(ok, restored, message)``.
+    """
+    path = Path(base_dir)
+    if not path.is_dir():
+        return False, False, f"Base worktree does not exist: {path}"
+    head = git_head(path)
+    tracked_status = _status_porcelain(path, include_untracked=False)
+    cmd = restore_command(path, base_sha)
+    if head == base_sha and tracked_status == "":
+        if not managed:
+            return True, False, ""
+        full_status = _status_porcelain(path, include_untracked=True)
+        if full_status == "":
+            return True, False, ""
+        if full_status is None:
+            return (
+                False,
+                False,
+                f"Failed to check managed base worktree {path}; restore it with: {cmd}",
+            )
+        # Only untracked non-ignored files: clean quietly so they cannot affect a later replay.
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(path), "clean", "-ffd"],
+                capture_output=True, text=True, timeout=60, env=_git_env(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return (
+                False,
+                False,
+                f"Failed to clean managed base worktree {path}; restore it with: {cmd}",
+            )
+        if done.returncode != 0 or _status_porcelain(path, include_untracked=True) != "":
+            return (
+                False,
+                False,
+                f"Failed to clean managed base worktree {path}; restore it with: {cmd}",
+            )
+        return True, False, ""
+    if not managed:
+        return (
+            False,
+            False,
+            f"Base worktree {path} drifted from {base_sha[:12]}; restore it with: {cmd}",
+        )
+    env = _git_env()
+    try:
+        for git_args in (
+            ("checkout", "--force", "--detach", base_sha),
+            ("reset", "--hard", base_sha),
+            ("clean", "-ffd"),
+        ):
+            done = subprocess.run(
+                ["git", "-C", str(path), *git_args],
+                capture_output=True, text=True, timeout=60, env=env,
+            )
+            if done.returncode != 0:
+                return (
+                    False,
+                    False,
+                    f"Failed to restore managed base worktree {path} to {base_sha[:12]}; restore it with: {cmd}",
+                )
+    except (OSError, subprocess.SubprocessError):
+        return (
+            False,
+            False,
+            f"Failed to restore managed base worktree {path} to {base_sha[:12]}; restore it with: {cmd}",
+        )
+    if git_head(path) != base_sha or _status_porcelain(path, include_untracked=True) != "":
+        return (
+            False,
+            False,
+            f"Managed base worktree {path} is still dirty after restore; restore it with: {cmd}",
+        )
+    return True, True, f"Restored managed base worktree {path} to {base_sha[:12]}"
+
+
 def _list_tree(root: Path) -> dict[str, tuple[str, str]]:
     """``{path: (kind, fingerprint)}``; one listing rule for both base and head."""
     root = Path(root)
@@ -521,6 +691,21 @@ def _allowed_paths(
     return admitted
 
 
+def is_protected_path(
+    name: str,
+    before: tuple[str, str] | None = None,
+    after: tuple[str, str] | None = None,
+) -> bool:
+    """True for runner configs, ``.pth`` files, and symlinks that allowed prefixes cannot clear."""
+    return (
+        # casefold: the default macOS filesystem ignores case, and so does the import of these
+        PurePosixPath(name).name.casefold() in RUNNER_FILES
+        or name.casefold().endswith(".pth")
+        or (before is not None and before[0] == "link")
+        or (after is not None and after[0] == "link")
+    )
+
+
 def run_clean_base_g3(
     base_repo: Path,
     head_repo: Path,
@@ -590,20 +775,16 @@ def run_clean_base_g3(
             return refused(f"cannot copy listed base files: {exc}", manifest_ok=True)
 
         admitted = _allowed_paths(prefixes, base_files, head_files)
-        tampered, apply, delete = [], [], []
+        tampered, protected, apply, delete = [], [], [], []
         for name in sorted(set(base_files) | set(head_files)):
             before, after = base_files.get(name), head_files.get(name)
             if before == after:
                 continue
-            if (
-                not admitted(name)
-                # casefold: the default macOS filesystem ignores case, and so does the import of these
-                or PurePosixPath(name).name.casefold() in RUNNER_FILES
-                or name.casefold().endswith(".pth")
-                or (before is not None and before[0] == "link")
-                or (after is not None and after[0] == "link")
-            ):
+            is_protected = is_protected_path(name, before, after)
+            if not admitted(name) or is_protected:
                 tampered.append(name)
+                if is_protected:
+                    protected.append(name)
             elif after is None:
                 delete.append(name)
             else:
@@ -626,7 +807,7 @@ def run_clean_base_g3(
             code, stdout, stderr = _run(test_command, clean, timeout_s, env_policy=env_policy)
         except OSError as exc:
             return {**refused(f"test command could not start: {exc}", manifest_ok=True),
-                    "tamper_detected": tampered}
+                    "tamper_detected": tampered, "protected_paths": protected}
 
     if code is None:
         reason = f"{tests} timed out"
@@ -640,6 +821,7 @@ def run_clean_base_g3(
         "exit_code": code,
         "reason": reason,
         "tamper_detected": tampered,
+        "protected_paths": protected,
         "stdout_tail": stdout,
         "stderr_tail": stderr,
         **manifest,

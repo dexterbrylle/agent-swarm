@@ -11,10 +11,12 @@ import copy
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -217,6 +219,23 @@ def _open_database(db_path: Path, mode: str, *, immutable: bool = False) -> sqli
     return sqlite3.connect(uri, uri=True, isolation_level=None)
 
 
+def _copy_regular_file(src: Path, dst: Path) -> None:
+    """Copy a validated regular file without following a link at the source or destination."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(src, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Refusing {src}: it must be a regular file")
+        with os.fdopen(fd, "rb") as inp:
+            fd = -1
+            out_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(out_fd, "wb") as out:
+                shutil.copyfileobj(inp, out, 256 * 1024)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _check_schema(conn: sqlite3.Connection, db_path: Path) -> bool:
     """Whether the schema is initialized. Refuse unrecognized schemas before enabling WAL."""
     objects = conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
@@ -404,11 +423,14 @@ class LedgerStore:
         finally:
             conn.close()
 
-    def status_events(
-        self, mission_id: str | None, previous: tuple[str, int] | None = None,
-    ) -> list[LedgerEvent]:
-        """Read one initialized mission, or return [] if its append-only tail is unchanged."""
-        # A disappearing ledger must never be recreated by a dashboard refresh.
+    def _read_ledger(self, read: Callable[[sqlite3.Connection, bool], Any]) -> Any:
+        """Run a read against a stable snapshot of the ledger without writing beside it.
+
+        With no sidecars the database is opened immutable. A log without its shared-memory file,
+        a read-only directory, or a lost race is read from a private temporary copy, so it works
+        without changing or creating sidecars; a live WAL in a writable directory takes SQLite's
+        normal locked read.
+        """
         def fingerprint() -> tuple[Any, ...]:
             parts: list[Any] = []
             for suffix in ("", "-wal", "-shm", "-journal"):
@@ -420,58 +442,103 @@ class LedgerStore:
                     parts.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
             return tuple(parts)
 
-        def read(immutable: bool) -> list[LedgerEvent]:
-            conn = _open_database(self.db_path, "ro", immutable=immutable)
+        def run(conn: sqlite3.Connection) -> Any:
             try:
                 conn.execute("BEGIN")
-                if mission_id is None:
-                    row = conn.execute(
-                        "SELECT mission_id FROM events WHERE event_type = 'mission_init' ORDER BY seq DESC LIMIT 1"
-                    ).fetchone()
-                    if row is None:
-                        raise ValueError("No mission in this ledger")
-                    requested = row[0]
-                else:
-                    requested = mission_id
-                result = None
-                if previous is not None and previous[0] == requested:
-                    latest = conn.execute(
-                        "SELECT MAX(seq) FROM events WHERE mission_id = ?", (requested,)
-                    ).fetchone()[0]
-                    if latest == previous[1]:
-                        result = []
-                if result is None:
-                    events = _select_events(conn, requested)
-                    if not any(e.event_type is EventType.MISSION_INIT for e in events):
-                        raise ValueError(f"Unknown mission: {requested}")
-                    result = events
+                initialized = _check_schema(conn, self.db_path)
+                result = read(conn, initialized)
                 conn.execute("COMMIT")
                 return result
             finally:
                 conn.close()
 
+        def run_copy() -> Any:
+            with tempfile.TemporaryDirectory(prefix="asw-ledger-") as scratch:
+                copy = Path(scratch) / DB_NAME
+                _copy_regular_file(self.db_path, copy)
+                for suffix in ("-wal", "-journal"):
+                    source = Path(f"{self.db_path}{suffix}")
+                    if os.path.lexists(source):
+                        _copy_regular_file(source, Path(scratch) / (DB_NAME + suffix))
+                return run(sqlite3.connect(copy.resolve().as_uri() + "?mode=ro", uri=True))
+
+        if not _check_files(self.db_path):
+            # Preserve SQLite's own missing-file error.
+            return run(_open_database(self.db_path, "ro"))
         for attempt in range(5):
             before = fingerprint()
-            # Choose the read mode once per attempt. A ledger with sidecars takes a normal
-            # locked read, which SQLite makes consistent inside one transaction, so never retry it.
             if any(part is not None for part in before[1:]):
-                # Accepted limit: if the last writer closes before this normal open, SQLite may
-                # create empty sidecars for one read.
-                return read(False)
+                # A live writer's WAL and shared-memory files can be read under SQLite's own
+                # locks without copying. A log without its shared-memory file (or a read-only
+                # directory) is read from a private copy so no sidecar is created or changed.
+                if (before[1] is not None and before[2] is not None
+                        and os.access(self.db_path.parent, os.W_OK)):
+                    return run(_open_database(self.db_path, "ro"))
+                try:
+                    result = run_copy()
+                except Exception:
+                    if fingerprint() != before:
+                        continue
+                    raise
+                if fingerprint() != before:
+                    continue
+                return result
             if attempt == 4:
-                return read(False)
+                return run_copy()
             try:
-                result = read(True)
+                result = run(_open_database(self.db_path, "ro", immutable=True))
             except Exception:
                 if fingerprint() != before:
-                    previous = None
                     continue
                 raise
             if fingerprint() != before:
-                previous = None
                 continue
             return result
-        raise AssertionError("unreachable")
+        raise ValueError("Ledger is busy; try again.")
+
+    def recent_missions(self, limit: int = 50) -> list[str]:
+        """Newest initialized missions for the dashboard's history picker."""
+        def read(conn: sqlite3.Connection, initialized: bool) -> list[str]:
+            if not initialized:
+                return []
+            return [row[0] for row in conn.execute(
+                "SELECT mission_id FROM events WHERE event_type = 'mission_init' ORDER BY seq DESC LIMIT ?",
+                (limit,),
+            )]
+
+        return self._read_ledger(read)
+
+    def status_events(
+        self, mission_id: str | None, previous: tuple[str, int] | None = None,
+    ) -> list[LedgerEvent]:
+        """Read one initialized mission, or return [] if its append-only tail is unchanged."""
+        # A disappearing ledger must never be recreated by a dashboard refresh.
+        def read(conn: sqlite3.Connection, initialized: bool) -> list[LedgerEvent]:
+            if not initialized:
+                if mission_id is None:
+                    raise ValueError("No mission in this ledger")
+                raise ValueError(f"Unknown mission: {mission_id}")
+            if mission_id is None:
+                row = conn.execute(
+                    "SELECT mission_id FROM events WHERE event_type = 'mission_init' ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    raise ValueError("No mission in this ledger")
+                requested = row[0]
+            else:
+                requested = mission_id
+            if previous is not None and previous[0] == requested:
+                latest = conn.execute(
+                    "SELECT MAX(seq) FROM events WHERE mission_id = ?", (requested,)
+                ).fetchone()[0]
+                if latest == previous[1]:
+                    return []
+            events = _select_events(conn, requested)
+            if not any(e.event_type is EventType.MISSION_INIT for e in events):
+                raise ValueError(f"Unknown mission: {requested}")
+            return events
+
+        return self._read_ledger(read)
 
 
 # --- deterministic fold -----------------------------------------------------
@@ -666,7 +733,7 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                     result=payload.get("result", ""),
                 )
             )
-        elif kind in (EventType.CLAIM_VERIFIED, EventType.CHECKLIST_RESOLVED):
+        elif kind in (EventType.CLAIM_VERIFIED, EventType.CLAIM_SUPERSEDED, EventType.CHECKLIST_RESOLVED):
             pass  # applied above
         elif kind is EventType.MISSION_FINISH:
             if event_time(event) is not None:
@@ -708,6 +775,7 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 if worker["state"] != WorkerRunState.COMPLETED.value:  # cleaning up does not undo a completion
                     worker["state"] = WorkerRunState.REAPED.value
     state.claims = claims.records()
+    state.superseded_claims = claims.superseded_records()
     state.checklist = copy.deepcopy(checklist.rows(claims))
     for role, (cost, tokens) in effective_spend_by_role(ordered).items():
         state.workers[role]["cost_usd"], state.workers[role]["tokens_used"] = cost, tokens
@@ -837,8 +905,15 @@ def unfilled_checklist(state: MissionState) -> list[dict[str, Any]]:
 
 
 def inconclusive_claims(state: MissionState) -> list[str]:
+    retired = {
+        claim_key(entry["role"], entry["claim_id"])
+        for entry in getattr(state, "superseded_claims", ())
+        if isinstance(entry, dict) and isinstance(entry.get("role"), str)
+        and isinstance(entry.get("claim_id"), str)
+    }
     return sorted(
-        key for key, claim in state.claims.items() if claim.verdict is ClaimVerdict.INCONCLUSIVE
+        key for key, claim in state.claims.items()
+        if key not in retired and claim.verdict is ClaimVerdict.INCONCLUSIVE
     )
 
 

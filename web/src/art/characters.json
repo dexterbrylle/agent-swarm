@@ -1,0 +1,342 @@
+{
+  "claude": [
+    {
+      "id": "sienna",
+      "name": "Sienna",
+      "personality": "She collects shades of sunset in tiny jars.",
+      "lines": {
+        "idle": "Brushes soaking.",
+        "working": "Mixing a little more rust.",
+        "done": "That deserves a frame!",
+        "failed": "I smudged it."
+      }
+    },
+    {
+      "id": "crumb",
+      "name": "Crumb",
+      "personality": "He weighs flour to the last speck.",
+      "lines": {
+        "idle": "Letting the dough rest.",
+        "working": "Elbows deep in dough.",
+        "done": "Look at that crust!",
+        "failed": "It sank in the middle."
+      }
+    },
+    {
+      "id": "fenn",
+      "name": "Fenn",
+      "personality": "This fox carves intricate wooden puzzles.",
+      "lines": {
+        "idle": "Counting rings.",
+        "working": "Whittling away.",
+        "done": "A perfect fit!",
+        "failed": "Hit a knot."
+      }
+    },
+    {
+      "id": "purl",
+      "name": "Purl",
+      "personality": "She can knit a scarf during a tea break.",
+      "lines": {
+        "idle": "Needles parked.",
+        "working": "One more stitch...",
+        "done": "Ends tucked in!",
+        "failed": "Dropped a stitch."
+      }
+    },
+    {
+      "id": "reed",
+      "name": "Reed",
+      "personality": "He weaves baskets just big enough for cats.",
+      "lines": {
+        "idle": "Listening to the reeds.",
+        "working": "Over, under, over...",
+        "done": "Basket complete. Cat optional.",
+        "failed": "My weave came loose."
+      }
+    },
+    {
+      "id": "kiln",
+      "name": "Kiln",
+      "personality": "He names every mug before firing it.",
+      "lines": {
+        "idle": "Watching the clay dry.",
+        "working": "Steady on the wheel.",
+        "done": "Fresh out of the kiln!",
+        "failed": "A crack in the glaze."
+      }
+    }
+  ],
+  "codex": [
+    {
+      "id": "relay",
+      "name": "Relay",
+      "personality": "This radio bot loves a short message.",
+      "lines": {
+        "idle": "Ears on.",
+        "working": "Tap tap, beep beep.",
+        "done": "Over and out!",
+        "failed": "Lost the beat."
+      }
+    },
+    {
+      "id": "caliper",
+      "name": "Caliper",
+      "personality": "She measures even the gaps between words.",
+      "lines": {
+        "idle": "Jaws at rest.",
+        "working": "Measuring twice.",
+        "done": "Right on the mark!",
+        "failed": "Off the scale. Oops."
+      }
+    },
+    {
+      "id": "iris",
+      "name": "Iris",
+      "personality": "One lens is enough to spot a crooked pixel.",
+      "lines": {
+        "idle": "Lens cap handy.",
+        "working": "Zooming in.",
+        "done": "Picture perfect!",
+        "failed": "Lost focus."
+      }
+    },
+    {
+      "id": "fin",
+      "name": "Fin",
+      "personality": "He builds turbines for the breeze from a fan.",
+      "lines": {
+        "idle": "Waiting for wind.",
+        "working": "Spinning up.",
+        "done": "Smooth landing!",
+        "failed": "Took a tumble."
+      }
+    },
+    {
+      "id": "socket",
+      "name": "Socket",
+      "personality": "This sturdy bot arranges bolts by thread count.",
+      "lines": {
+        "idle": "Bolts at ease.",
+        "working": "Righty tighty...",
+        "done": "Snug as a bug!",
+        "failed": "Stripped a thread."
+      }
+    },
+    {
+      "id": "rotor",
+      "name": "Rotor",
+      "personality": "She loves a tidy circuit and a dizzy ride.",
+      "lines": {
+        "idle": "Blades still.",
+        "working": "Round we go.",
+        "done": "Landed it!",
+        "failed": "Rough landing."
+      }
+    }
+  ],
+  "agy": [
+    {
+      "id": "orbit",
+      "name": "Orbit",
+      "personality": "She takes the scenic route around every moon.",
+      "lines": {
+        "idle": "Just drifting.",
+        "working": "Banking left at the moon.",
+        "done": "One lap complete!",
+        "failed": "Missed the turn."
+      }
+    },
+    {
+      "id": "echo",
+      "name": "Echo",
+      "personality": "He listens for echoes in empty space.",
+      "lines": {
+        "idle": "All ears.",
+        "working": "Following a faint hum.",
+        "done": "Hear that cheer?",
+        "failed": "That went quiet."
+      }
+    },
+    {
+      "id": "veil",
+      "name": "Veil",
+      "personality": "This quiet scout maps the shadows of stars.",
+      "lines": {
+        "idle": "Hood up. Feet up.",
+        "working": "Tracing a dim path.",
+        "done": "Chart complete!",
+        "failed": "Lost the trail."
+      }
+    },
+    {
+      "id": "gale",
+      "name": "Gale",
+      "personality": "She races the solar wind for fun.",
+      "lines": {
+        "idle": "Wings folded.",
+        "working": "Riding the updraft.",
+        "done": "Stuck the landing!",
+        "failed": "Clipped a wing."
+      }
+    },
+    {
+      "id": "spore",
+      "name": "Spore",
+      "personality": "He studies mushrooms on spinning rocks.",
+      "lines": {
+        "idle": "Cap on standby.",
+        "working": "Collecting tiny clues.",
+        "done": "A whole new patch!",
+        "failed": "Slipped on some moss."
+      }
+    },
+    {
+      "id": "streak",
+      "name": "Streak",
+      "personality": "She surfs comet tails with headphones on.",
+      "lines": {
+        "idle": "Coasting between songs.",
+        "working": "Chasing the chorus.",
+        "done": "What a finale!",
+        "failed": "The record skipped."
+      }
+    }
+  ],
+  "pi": [
+    {
+      "id": "pip",
+      "name": "Pip",
+      "personality": "This gardener builds clocks from seed pods.",
+      "lines": {
+        "idle": "Saving my sunshine.",
+        "working": "Turning tiny gears.",
+        "done": "Look what sprouted!",
+        "failed": "A bent stem."
+      }
+    },
+    {
+      "id": "rivet",
+      "name": "Rivet",
+      "personality": "He builds bridges between flowerpots.",
+      "lines": {
+        "idle": "Hard hat, soft chair.",
+        "working": "Tapping in rivets.",
+        "done": "Last rivet in!",
+        "failed": "Bent a rivet."
+      }
+    },
+    {
+      "id": "nib",
+      "name": "Nib",
+      "personality": "She can hear a spring unwind across the shop.",
+      "lines": {
+        "idle": "Whiskers still.",
+        "working": "Tuning by ear.",
+        "done": "Hear that click?",
+        "failed": "Spring got away."
+      }
+    },
+    {
+      "id": "thimble",
+      "name": "Thimble",
+      "personality": "He repairs toys with thread from his hat.",
+      "lines": {
+        "idle": "Taking a bobble break.",
+        "working": "Mending tiny seams.",
+        "done": "Good as gold!",
+        "failed": "Thread tangled."
+      }
+    },
+    {
+      "id": "lumen",
+      "name": "Lumen",
+      "personality": "She builds pocket telescopes for beetles.",
+      "lines": {
+        "idle": "Goggles up.",
+        "working": "Adjusting the lens.",
+        "done": "Crystal clear!",
+        "failed": "Fogged up."
+      }
+    },
+    {
+      "id": "zip",
+      "name": "Zip",
+      "personality": "This sprinter invents faster shoelaces.",
+      "lines": {
+        "idle": "Laces tied.",
+        "working": "Quick little steps...",
+        "done": "Across the line!",
+        "failed": "Tripped on a lace."
+      }
+    }
+  ],
+  "lead": [
+    {
+      "id": "keel",
+      "name": "Keel",
+      "personality": "She steers by the stars and packs extra biscuits.",
+      "lines": {
+        "idle": "At anchor.",
+        "working": "Holding the course.",
+        "done": "In port!",
+        "failed": "Ran aground."
+      }
+    },
+    {
+      "id": "cadence",
+      "name": "Cadence",
+      "personality": "He conducts with a flick of his headset.",
+      "lines": {
+        "idle": "Resting for a bar.",
+        "working": "Keeping time.",
+        "done": "Take a bow!",
+        "failed": "Missed my cue."
+      }
+    },
+    {
+      "id": "regent",
+      "name": "Regent",
+      "personality": "She crowns a different idea every morning.",
+      "lines": {
+        "idle": "Crown on the hook.",
+        "working": "Weighing the options.",
+        "done": "A royal cheer!",
+        "failed": "Crown slipped."
+      }
+    },
+    {
+      "id": "tempo",
+      "name": "Tempo",
+      "personality": "He runs rehearsals with a pocket watch.",
+      "lines": {
+        "idle": "Watch in pocket.",
+        "working": "One, two, three...",
+        "done": "Right on the beat!",
+        "failed": "Lost count."
+      }
+    },
+    {
+      "id": "plume",
+      "name": "Plume",
+      "personality": "She leads the parade with a spring in her step.",
+      "lines": {
+        "idle": "Feather at rest.",
+        "working": "Marching along.",
+        "done": "Cue the confetti!",
+        "failed": "Out of step."
+      }
+    },
+    {
+      "id": "skipper",
+      "name": "Skipper",
+      "personality": "He keeps the crew calm in choppy water.",
+      "lines": {
+        "idle": "Feet on the rail.",
+        "working": "At the helm.",
+        "done": "Docked and done!",
+        "failed": "Caught a wave wrong."
+      }
+    }
+  ]
+}

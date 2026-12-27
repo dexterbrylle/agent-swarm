@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -23,10 +25,10 @@ from pathlib import Path
 from typing import Any, ContextManager, Iterable, Mapping
 
 from asw import herdr, resources, schema
-from asw.evidence import ClaimLedger, claim_coverage, claim_generations, event_time, replayed_claims
+from asw.evidence import ClaimLedger, claim_coverage, claim_generations, evaluate_claims, event_time, replayed_claims, superseded_claims
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.audit import DEFAULT_ABANDONED_HOURS, DEFAULT_STALE_HOURS, LIST_CAP, audit_ledger
-from asw.fsutil import fix_permissions, ledger_path, private_mkdir, scan_permissions, write_private_text
+from asw.fsutil import fix_permissions, ledger_path, open_lock, private_mkdir, scan_permissions, write_private_text
 from asw.ownership import OwnedDirectory, claimed_directory, exclusive
 from asw.policy import (
     EnvPolicy,
@@ -107,11 +109,15 @@ from asw.verify import (
     bundle_digest,
     evaluate_all_gates,
     git_head,
+    kill_active_replays,
     publish_held_out_bundle,
     replay_claims_parallel,
     replay_code_evidence,
+    reset_replay_cancel,
     run_clean_base_g3,
+    verify_base_worktree,
     verify_query_evidence,
+    worktree_fingerprint,
 )
 
 PLAYBOOKS = ("investigate", "implement", "arena", "interrogate")
@@ -138,8 +144,8 @@ DEFAULT_SESSION = "agent-swarm"
 EXIT_OK, EXIT_GATE_BLOCKED, EXIT_ERROR = 0, 1, 2
 BUNDLE_PIN = "held_out_bundle_sha256"
 G3_PERSISTED = (
-    "passed", "exit_code", "reason", "tamper_detected", "manifest_ok", "manifest_sha256", "held_out_bundle",
-    "base_sha", "head_sha",
+    "passed", "exit_code", "reason", "tamper_detected", "protected_paths", "manifest_ok", "manifest_sha256",
+    "held_out_bundle", "base_sha", "head_sha",
 )
 
 
@@ -478,6 +484,23 @@ def _resolve_mission_config(
     return config_path, config, env_policy_from_config(config)
 
 
+@contextmanager
+def _sigterm_as_exit(on_signal: Any = None):
+    """Turn SIGTERM into SystemExit so finally/rollback blocks clean up child worktrees and replays."""
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _handler(signum: int, _frame: Any) -> None:
+        if on_signal is not None:
+            on_signal()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _roll_back(store: LedgerStore | None, mission_id: str, bundle: OwnedDirectory | None,
                base: OwnedDirectory | None, base_repo: Path | None) -> None:
     """Take back what a failed ``start`` made. Nothing recorded in the ledger is touched, whatever was raised:
@@ -583,60 +606,61 @@ def cmd_start(args: argparse.Namespace) -> int:
     bundle: OwnedDirectory | None = None
     base: OwnedDirectory | None = None
     try:
-        if args.held_out:
-            if args.bundle_dir is None and root is None:
-                raise ValueError("Give --bundle-dir, or set [runtime].worktree_root")
-            given_bundle = args.bundle_dir or str(root / f"{mission_id}-held-out")
-            if Path(given_bundle).is_symlink():
-                raise ValueError(f"Bundle directory must not be a symlink: {given_bundle}")
-            bundle, pin = _lock_bundle(args.held_out, held_root, Path(given_bundle))
-        if base_dir is not None:
-            resolved_root, base_dir = _checked_base_dir(root, mission_id)  # again: the bundle lock took time
-            with claimed_directory(base_dir) as base:  # the claim keeps another start from filling it too
-                if not _base_is_below(resolved_root, base.path):
-                    raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
-                _git(base_repo, "worktree", "add", "-f", "--detach", str(base_dir), base_sha)
-                if not _base_is_below(resolved_root, base.path):
-                    raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
-                base_identity = _path_identity(base_dir)
+        with _sigterm_as_exit():
+            if args.held_out:
+                if args.bundle_dir is None and root is None:
+                    raise ValueError("Give --bundle-dir, or set [runtime].worktree_root")
+                given_bundle = args.bundle_dir or str(root / f"{mission_id}-held-out")
+                if Path(given_bundle).is_symlink():
+                    raise ValueError(f"Bundle directory must not be a symlink: {given_bundle}")
+                bundle, pin = _lock_bundle(args.held_out, held_root, Path(given_bundle))
+            if base_dir is not None:
+                resolved_root, base_dir = _checked_base_dir(root, mission_id)  # again: the bundle lock took time
+                with claimed_directory(base_dir) as base:  # the claim keeps another start from filling it too
+                    if not _base_is_below(resolved_root, base.path):
+                        raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
+                    _git(base_repo, "worktree", "add", "-f", "--detach", str(base_dir), base_sha)
+                    if not _base_is_below(resolved_root, base.path):
+                        raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
+                    base_identity = _path_identity(base_dir)
 
-        defaults = {
-            "config": config_path,
-            "base_repo": str(base_repo) if base_repo else None,
-            "base_sha": base_sha,
-            "base_dir": str(base_dir) if base_dir else None,
-            "held_out_bundle": str(bundle.path) if bundle else None,
-            "g3_cmd": g3_cmd,
-            "g3_timeout": args.test_timeout,
-            "allowed_prefixes": prefixes,
-            "worktree_root": str(root) if root else None,
-        }
-        plan: dict[str, Any] = {"defaults": defaults}
-        if checklist is not None:
-            plan["checklist"] = checklist
-        if pairs:
-            plan["cross_vendor_pairs"] = pairs
-        if budget:
-            plan["budget"] = budget
-        if pin:
-            plan[BUNDLE_PIN] = pin
-            plan["held_out_bundle_given"] = given_bundle
-        if base_identity is not None:
-            plan["worktree_identities"] = {str(base_dir): base_identity}
-        store = _ensure_squad(squad)
-        with store.transaction() as tx:
-            if tx.events(mission_id):
-                raise ValueError(f"Mission already exists: {mission_id}")
-            tx.append(
-                mission_id,
-                EventType.MISSION_INIT,
-                {
-                    "objective": redact_text(objective),
-                    "done_predicate": redact_text(done),
-                    "playbook": args.playbook,
-                },
-            )
-            tx.append(mission_id, EventType.MISSION_PLAN, plan)
+            defaults = {
+                "config": config_path,
+                "base_repo": str(base_repo) if base_repo else None,
+                "base_sha": base_sha,
+                "base_dir": str(base_dir) if base_dir else None,
+                "held_out_bundle": str(bundle.path) if bundle else None,
+                "g3_cmd": g3_cmd,
+                "g3_timeout": args.test_timeout,
+                "allowed_prefixes": prefixes,
+                "worktree_root": str(root) if root else None,
+            }
+            plan: dict[str, Any] = {"defaults": defaults}
+            if checklist is not None:
+                plan["checklist"] = checklist
+            if pairs:
+                plan["cross_vendor_pairs"] = pairs
+            if budget:
+                plan["budget"] = budget
+            if pin:
+                plan[BUNDLE_PIN] = pin
+                plan["held_out_bundle_given"] = given_bundle
+            if base_identity is not None:
+                plan["worktree_identities"] = {str(base_dir): base_identity}
+            store = _ensure_squad(squad)
+            with store.transaction() as tx:
+                if tx.events(mission_id):
+                    raise ValueError(f"Mission already exists: {mission_id}")
+                tx.append(
+                    mission_id,
+                    EventType.MISSION_INIT,
+                    {
+                        "objective": redact_text(objective),
+                        "done_predicate": redact_text(done),
+                        "playbook": args.playbook,
+                    },
+                )
+                tx.append(mission_id, EventType.MISSION_PLAN, plan)
     except BaseException:
         _roll_back(store, mission_id, bundle, base, base_repo)
         raise
@@ -918,6 +942,125 @@ def _fail_payload(store: LedgerStore, mission_id: str, role: str, reason: str) -
     """The failure reason plus any spend the worker's CLI output shows, so failed runs count too."""
     tokens, cost = host_usage(store, mission_id, role)
     return {"reason": redact_text(reason), **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost else {})}
+
+
+def _is_managed_base(defaults: Mapping[str, Any], mission_id: str, path: Path) -> bool:
+    base_dir = defaults.get("base_dir")
+    worktree_root = defaults.get("worktree_root")
+    if not isinstance(base_dir, str) or not base_dir or not isinstance(worktree_root, str) or not worktree_root:
+        return False
+    base_path = Path(base_dir)
+    wt_root = Path(worktree_root)
+    mission_root = wt_root / mission_id
+    if base_path.is_symlink() or mission_root.is_symlink() or path.is_symlink():
+        return False
+    try:
+        resolved = path.resolve()
+        expected = base_path.resolve()
+        m_resolved = mission_root.resolve()
+        return (
+            resolved == expected
+            and expected.is_relative_to(m_resolved)
+            and expected != m_resolved
+            and expected.is_relative_to(wt_root.resolve())
+        )
+    except OSError:
+        return False
+
+
+def _revision_chain_ok(events: list[LedgerEvent], role: str, revision: str) -> tuple[bool, str]:
+    """Check ROLE completed -> changes_requested -> ... -> REVISION completed -> approved with evidence."""
+    ordered = sorted(events, key=lambda e: e.seq)
+
+    def latest_complete(target: str) -> LedgerEvent | None:
+        return next((e for e in reversed(ordered) if e.event_type is EventType.WORKER_COMPLETE and e.role == target), None)
+
+    def latest_complete_seq(target: str) -> int | None:
+        ev = latest_complete(target)
+        return ev.seq if ev is not None else None
+
+    if latest_complete_seq(role) is None:
+        return False, f"Role {role!r} has not completed."
+    rev_complete_ev = latest_complete(revision)
+    if rev_complete_ev is None:
+        return False, f"Revision {revision!r} has not completed."
+    rev_complete = rev_complete_ev.seq
+    rev_decisions = [
+        e for e in ordered
+        if e.event_type is EventType.DECISION and e.role == revision and e.seq > rev_complete
+        and isinstance(e.payload, dict)
+        and e.payload.get("result") in ("approved", "changes_requested")
+    ]
+    if not rev_decisions or rev_decisions[-1].payload.get("result") != "approved":
+        return False, f"Revision {revision!r}'s latest decision after completion is not approved."
+    rev_result = rev_complete_ev.payload.get("result") if isinstance(rev_complete_ev.payload, dict) else None
+    rev_claims_raw = rev_result.get("claims", []) if isinstance(rev_result, dict) else []
+    rev_claims = [c for c in rev_claims_raw if isinstance(c, dict) and isinstance(c.get("claim_id"), str)]
+    if not rev_claims:
+        return False, f"Revision {revision!r} has no claims in its latest completion."
+    evaluated = evaluate_claims(ordered)
+    replayed = evaluated["replayed_keys"]
+    superseded = evaluated["superseded_keys"]
+    unreplayed = sorted(
+        c["claim_id"] for c in rev_claims
+        if c.get("verdict") == ClaimVerdict.VERIFIED.value
+        and claim_key(revision, c["claim_id"]) not in replayed
+        and claim_key(revision, c["claim_id"]) not in superseded
+    )
+    if unreplayed:
+        return False, f"Revision {revision!r} has unreplayed VERIFIED claims: {', '.join(unreplayed)}."
+    seen = {role}
+    queue = [role]
+    while queue:
+        current = queue.pop(0)
+        comp_seq = latest_complete_seq(current)
+        if comp_seq is None:
+            continue
+        for e in ordered:
+            if (e.event_type is EventType.DECISION and e.role == current and e.seq > comp_seq
+                    and isinstance(e.payload, dict) and e.payload.get("result") == "changes_requested"):
+                nxt = e.payload.get("evidence")
+                if nxt == revision:
+                    return True, ""
+                if isinstance(nxt, str) and nxt and nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+    return False, f"No changes_requested decision after {role!r}'s completion leads to {revision!r}."
+
+
+def cmd_supersede(args: argparse.Namespace) -> int:
+    refuse_secret("The role or --by", args.role, args.by)
+    validate_role(args.role)
+    validate_role(args.by)
+    if args.role == args.by:
+        raise ValueError("A role cannot supersede itself")
+    if not isinstance(args.why, str) or not args.why.strip():
+        raise ValueError("asw supersede needs a non-empty --why")
+    refuse_secret("why", args.why)
+    store = LedgerStore(args.squad_dir)
+    with store.transaction() as tx:
+        events = tx.events(args.mission_id)
+        state = _state_in(tx, args.mission_id)
+        if state.status != "ACTIVE":
+            raise ValueError(f"Mission already finished: {args.mission_id}")
+        ok, reason = _revision_chain_ok(events, args.role, args.by)
+        if not ok:
+            raise ValueError(reason)
+        spellings = held_out_redactions(state, events)
+        payload = {"by": args.by, "why": redact_held_out(redact_text(args.why.strip()), spellings)}
+        event = tx.append(args.mission_id, EventType.CLAIM_SUPERSEDED, payload, args.role)
+        updated = [*events, event]
+    retired = sorted(
+        key for key in superseded_claims(updated)
+        if json.loads(key)[0] == args.role
+    )
+    report: dict[str, Any] = {"ok": True, "event": event, "superseded_claims": retired}
+    try:
+        publish(store, args.mission_id, resume=False)
+    except (OSError, ValueError) as exc:
+        report["projection_error"] = redact_text(str(exc))
+    _emit(report)
+    return EXIT_OK
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
@@ -1284,17 +1427,50 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
             herdr_working_roles_fn=None if working is None else lambda: working,
         )
         # Clean-base G3 itself refuses to run anything unless G1 passed.
-        full = run_clean_base_g3(
-            Path(settings["base"]), Path(settings["head"]),
-            Path(settings["bundle"]) if settings["bundle"] else None, settings["command"],
-            g1_result=g1, timeout_s=settings["timeout"], expected_manifest_sha256=pin,
-            allowed_diff_prefixes=settings["prefixes"], env_policy=env_policy,
+        recorded_base_dir = defaults.get("base_dir")
+        recorded_base_sha = defaults.get("base_sha")
+        base_path = Path(settings["base"])
+        base_drift_reason = None
+        use_recorded_base = (
+            isinstance(recorded_base_dir, str) and recorded_base_dir
+            and isinstance(recorded_base_sha, str) and recorded_base_sha
+            and base_path.resolve() == Path(recorded_base_dir).resolve()
         )
-        g3, _ = redact_data({key: full[key] for key in G3_PERSISTED if key in full})
-        g3_output = {"g3_output": {  # test output comes from worker code: untrusted
-            name: wrap_untrusted_output(redact_text(full[name]))
-            for name in ("stdout_tail", "stderr_tail") if full.get(name)
-        }}
+        managed_base = _is_managed_base(defaults, args.mission_id, base_path) if use_recorded_base else False
+        # Share the base replay lock so G3 never cleans or copies a managed base out from under `asw verify`.
+        base_lock = (
+            exclusive(
+                _mission_dir(store, args.mission_id) / ".worktree-base-replay.lock",
+                "A replay is running on the base worktree; try Finish again when it finishes.",
+                wait=False,
+            )
+            if managed_base
+            else nullcontext()
+        )
+        try:
+            with base_lock:
+                if use_recorded_base:
+                    ok, _restored, msg = verify_base_worktree(base_path, recorded_base_sha, managed=managed_base)
+                    if not ok:
+                        base_drift_reason = msg
+                if base_drift_reason is not None:
+                    g3 = {"passed": False, "status": "FAIL", "reason": redact_text(base_drift_reason),
+                          "tamper_detected": [], "exit_code": None}
+                else:
+                    full = run_clean_base_g3(
+                        base_path, Path(settings["head"]),
+                        Path(settings["bundle"]) if settings["bundle"] else None, settings["command"],
+                        g1_result=g1, timeout_s=settings["timeout"], expected_manifest_sha256=pin,
+                        allowed_diff_prefixes=settings["prefixes"], env_policy=env_policy,
+                    )
+                    g3, _ = redact_data({key: full[key] for key in G3_PERSISTED if key in full})
+                    g3_output = {"g3_output": {  # test output comes from worker code: untrusted
+                        name: wrap_untrusted_output(redact_text(full[name]))
+                        for name in ("stdout_tail", "stderr_tail") if full.get(name)
+                    }}
+        except RuntimeError as exc:
+            g3 = {"passed": False, "status": "FAIL", "reason": redact_text(str(exc)),
+                  "tamper_detected": [], "exit_code": None}
     gates = evaluate_gates(  # G1 again: G3 may have taken minutes
         state, recorded_processes(events), replayed=replayed_claims(events), g3_result=g3,
         herdr_roles=herdr_roles(),
@@ -1568,6 +1744,71 @@ def _replay_task(spec: dict[str, Any], claim: Any) -> dict[str, Any]:
             "base_dir": Path(spec["base_dir"]), "head_dir": Path(spec["head_dir"]), "timeout_s": spec["timeout"]}
 
 
+@contextmanager
+def _base_replay_session(
+    store: LedgerStore,
+    mission_id: str,
+    base_dir: Path,
+    base_sha: str,
+    *,
+    managed: bool,
+) -> Any:
+    """Coordinate managed-base cleanup across concurrent replays without deleting an active replay's files."""
+    state: dict[str, str | None] = {"drifted_after": None}
+    if not managed:
+        ok_before, _restored, msg_before = verify_base_worktree(base_dir, base_sha, managed=False)
+        if not ok_before:
+            raise ValueError(msg_before)
+        try:
+            yield state
+        finally:
+            ok_after, restored_after, msg_after = verify_base_worktree(base_dir, base_sha, managed=False)
+            if not ok_after or restored_after:
+                state["drifted_after"] = msg_after or f"Base worktree {base_dir} changed during replay."
+        return
+
+    # Lone caller cleans/restores under LOCK_EX then atomically downgrades to LOCK_SH;
+    # concurrent callers share LOCK_SH and only the last finisher cleans/restores.
+    lock_path = _mission_dir(store, mission_id) / ".worktree-base-replay.lock"
+    private_mkdir(lock_path.parent)
+    fd = open_lock(lock_path)
+    entered = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            ok_before, _restored, msg_before = verify_base_worktree(base_dir, base_sha, managed=False)
+            if not ok_before:
+                raise ValueError(msg_before)
+        else:
+            ok_before, _restored, msg_before = verify_base_worktree(base_dir, base_sha, managed=True)
+            if not ok_before:
+                raise ValueError(msg_before)
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        entered = True
+        yield state
+    finally:
+        try:
+            if entered:
+                ok_check, _restored, msg_check = verify_base_worktree(base_dir, base_sha, managed=False)
+                if not ok_check:
+                    state["drifted_after"] = msg_check or f"Base worktree {base_dir} changed during replay."
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    ok_after, restored_after, msg_after = verify_base_worktree(base_dir, base_sha, managed=True)
+                    if not ok_after or restored_after:
+                        state["drifted_after"] = (
+                            state["drifted_after"] or msg_after or f"Base worktree {base_dir} changed during replay."
+                        )
+        finally:
+            os.close(fd)
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Replay evidence for existing claims. Exit 0 if all are VERIFIED, 1 if not, 2 on a usage error.
 
@@ -1590,16 +1831,39 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if entry["claim"] is None:
             raise ValueError(f"No claim {entry['spec']['claim_id']!r} from role {entry['spec']['role']!r}")
     _, _, env_policy = _resolve_mission_config(args, state.defaults)
+    recorded_base_dir = state.defaults.get("base_dir")
+    recorded_base_sha = state.defaults.get("base_sha")
     checkouts = {entry["spec"][name] for entry in basis if entry["spec"]["artifact"] is None
                  for name in ("base_dir", "head_dir") if entry["spec"][name]}
-    before_replay = {path: git_head(Path(path)) for path in checkouts if Path(path).is_dir()}
-    tasks = [_replay_task(entry["spec"], entry["claim"]) for entry in basis]
-    if args.claim:
-        replays = replay_claims_parallel(tasks, max_workers=min(4, len(tasks)), env_policy=env_policy)
-    elif "evidence" in tasks[0]:
-        replays = [verify_query_evidence(**tasks[0])]
-    else:
-        replays = [replay_code_evidence(**tasks[0], env_policy=env_policy)]
+    uses_recorded_base = (
+        isinstance(recorded_base_dir, str) and bool(recorded_base_dir)
+        and isinstance(recorded_base_sha, str) and bool(recorded_base_sha)
+        and any(Path(p).resolve() == Path(recorded_base_dir).resolve() for p in checkouts if Path(p).is_dir())
+    )
+    managed_base = (
+        _is_managed_base(state.defaults, args.mission_id, Path(recorded_base_dir))
+        if uses_recorded_base and isinstance(recorded_base_dir, str) else False
+    )
+    base_session = (
+        _base_replay_session(
+            store, args.mission_id, Path(recorded_base_dir), recorded_base_sha, managed=managed_base,
+        )
+        if uses_recorded_base and isinstance(recorded_base_dir, str) and isinstance(recorded_base_sha, str)
+        else nullcontext({"drifted_after": None})
+    )
+    with base_session as base_state:
+        before_replay = {path: (git_head(Path(path)), worktree_fingerprint(Path(path)))
+                         for path in checkouts if Path(path).is_dir()}
+        tasks = [_replay_task(entry["spec"], entry["claim"]) for entry in basis]
+        reset_replay_cancel()
+        with _sigterm_as_exit(kill_active_replays):
+            if args.claim:
+                replays = replay_claims_parallel(tasks, max_workers=min(4, len(tasks)), env_policy=env_policy)
+            elif "evidence" in tasks[0]:
+                replays = [verify_query_evidence(**tasks[0])]
+            else:
+                replays = [replay_code_evidence(**tasks[0], env_policy=env_policy)]
+    base_drifted_after = base_state["drifted_after"]
 
     # Read each checkout once after replay. Never share revisions across invocations.
     revision = cache(git_head)
@@ -1614,7 +1878,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if evidence is not None and command_has_secret(evidence.command):
             evidence = None
         verdicts.append((spec["role"], _verdict_payload(spec["claim_id"], replay, evidence)))
-    if moved := sorted(path for path, sha in before_replay.items() if revision(Path(path)) != sha):
+    if base_drifted_after is not None:
+        raise RuntimeError(f"The checkout changed during replay, so nothing was recorded; verify again: {base_drifted_after}")
+    if moved := sorted(path for path, (sha, fp) in before_replay.items()
+                       if revision(Path(path)) != sha or worktree_fingerprint(Path(path)) != fp):
         raise RuntimeError(f"The checkout changed during replay, so nothing was recorded; verify again: {moved}")
 
     with store.transaction() as tx:
@@ -1647,6 +1914,21 @@ def cmd_verify(args: argparse.Namespace) -> int:
     else:
         _emit({"ok": verified, "replay": replays[0], "event": events[0]})
     return EXIT_OK if verified else EXIT_GATE_BLOCKED
+
+
+def format_local_time(value: str) -> str:
+    """Format an ISO 8601 timestamp as local date and time to the second with zone name."""
+    if not isinstance(value, str) or not value:
+        return ""
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local = dt.astimezone()
+    zone = local.tzname() or local.strftime("%z")
+    return f"{local.strftime('%Y-%m-%d %H:%M:%S')} {zone}"
 
 
 def _age_seconds(since: str, now: str) -> float | None:
@@ -1752,7 +2034,7 @@ def render_dashboard(
         )
         lines.append(f"gates: {marks}")
         if latest is not None:
-            lines.append(f"latest: {field(latest.timestamp)} {field(latest.event_type.value)}")
+            lines.append(f"latest: {field(format_local_time(latest.timestamp))} {field(latest.event_type.value)}")
 
     role_width = max(0, width - (45 if wide else 14))
     header = f"{'ROLE':<{role_width}} {'STATE':<13}"
@@ -1891,6 +2173,12 @@ def _watch_tui(args: argparse.Namespace) -> int:
 def cmd_watch(args: argparse.Namespace) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise ValueError("--interval must be positive and finite")
+    if getattr(args, "web", False):
+        from asw.web import serve
+
+        if args.once or args.render_tui is not None:
+            raise ValueError("--web cannot be combined with --once or --[no-]render-tui")
+        return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval)
     tui = args.render_tui
     if tui is None:  # pipes and --once keep the plain text that scripts read
         tui = not args.once and sys.stdin.isatty() and sys.stdout.isatty()
@@ -2432,7 +2720,11 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 f"Do not write result files: the host records it as {result_path.name}.",
                 limits,
             )
-            details: dict[str, Any] = {"work_dir": str(work_dir)}
+            details: dict[str, Any] = {
+                "work_dir": str(work_dir),
+                "role_profile": role_profile,
+                "task": redact_held_out(slice_text, spellings),
+            }
             if managed is not None:
                 details.update(managed_worktree=True, branch=managed["branch"])
                 identity = _path_identity(work_dir)
@@ -3116,7 +3408,7 @@ def cmd_install_skills(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-VISIBLE_COMMANDS = ("start", "spawn", "collect", "verify", "resolve", "finish", "status", "decide", "reap",
+VISIBLE_COMMANDS = ("start", "spawn", "collect", "verify", "resolve", "supersede", "finish", "status", "decide", "reap",
                     "doctor", "audit", "install-skills", "watch")
 
 
@@ -3216,6 +3508,11 @@ def _build_parser() -> argparse.ArgumentParser:
     resolve.add_argument("--amend", action="store_true",
                          help="record an explicit amendment when updating an already-resolved item")
 
+    supersede = add("supersede", cmd_supersede, "retire a replaced worker's claims after its revision is approved")
+    supersede.add_argument("role", metavar="ROLE")
+    supersede.add_argument("--by", required=True, metavar="REVISION", help="the approved revision role")
+    supersede.add_argument("--why", required=True, metavar="REASON", help="why the claims are superseded")
+
     finish = add("finish", cmd_finish, "check the four gates and close the mission")
     finish.add_argument("--base-repo")
     finish.add_argument("--head", "--head-repo", dest="head_repo")
@@ -3277,6 +3574,7 @@ def _build_parser() -> argparse.ArgumentParser:
     watch = add("watch", cmd_watch, "show a live dashboard", mission="given", squad="lenient")
     watch.add_argument("--interval", type=float, default=1.0)
     watch.add_argument("--once", action="store_true")
+    watch.add_argument("--web", action="store_true", help="serve a local dashboard with swarm launch controls")
     watch.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
                        help="interactive dashboard (default in a terminal). Use Up/Down to select a worker and Enter for logs")
 

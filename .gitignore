@@ -15,5 +15,9 @@ __pycache__/
 dist/
 build/
 
+# Web dashboard build caches & dependencies
+web/node_modules/
+web/.vite/
+
 # macOS
 .DS_Store

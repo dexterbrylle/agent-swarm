@@ -33,6 +33,7 @@ namespaces = false
 [tool.setuptools.package-data]
 asw = [
     "data/agentswarm.toml",
+    "data/web/*",
     "data/doctrine/**/*",
     "data/skills/agent-swarm-skill/**/*",
 ]
