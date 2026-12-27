@@ -56,6 +56,81 @@ export function formatUsd(amount: number | null): string {
   return `$${amount.toFixed(2)}`;
 }
 
+export function formatCost(amount: number | null): string {
+  if (amount === null || !Number.isFinite(amount)) {
+    return "not reported";
+  }
+  return formatUsd(amount);
+}
+
+export function formatRelativeTime(
+  raw: string | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  if (!raw || !raw.trim()) {
+    return "—";
+  }
+  const date = parseIsoTimestamp(raw);
+  if (date === null) {
+    return "—";
+  }
+  const diffS = Math.max(0, Math.round((nowMs - date.getTime()) / 1000));
+  if (diffS < 5) {
+    return "just now";
+  }
+  if (diffS < 60) {
+    return `${diffS}s ago`;
+  }
+  if (diffS < 3600) {
+    return `${Math.floor(diffS / 60)}m ago`;
+  }
+  if (diffS < 86400) {
+    return `${Math.floor(diffS / 3600)}h ago`;
+  }
+  return `${Math.floor(diffS / 86400)}d ago`;
+}
+
+export function describeWorkerEndState(state: string, verdict: string = ""): string {
+  const s = state.trim().toLowerCase();
+  const v = verdict.trim().toUpperCase();
+  if (s === "reaped") return "reaped";
+  if (s === "failed") return "failed";
+  if (s === "blocked" || v === "BLOCKED") return "blocked";
+  if (v === "ISSUES" || s === "issues") return "has issues";
+  if (s === "passed" || s === "approved" || v === "PASS") return "passed";
+  if (s === "stopped") return "stopped";
+  if (s === "done" || s === "completed") return "finished";
+  return state || "finished";
+}
+
+export function isBranchMergedForDisplay(task: TaskRow): boolean {
+  const bs = task.branch_status;
+  if (!bs) return false;
+  return bs.merged || (task.approved && bs.ahead_commits === 0);
+}
+
+export function getBranchStatusLabel(task: TaskRow): string {
+  const bs = task.branch_status;
+  if (!bs) return "—";
+  if (isBranchMergedForDisplay(task)) return "merged";
+  if (bs.dirty) return "dirty";
+  return "unmerged";
+}
+
+export function getDiffDisabledReason(task: TaskRow | null): string | null {
+  if (!task || !task.role) {
+    return "No worker branch";
+  }
+  const bs = task.branch_status;
+  if (!bs) {
+    return "No branch";
+  }
+  if (!bs.dirty && bs.ahead_commits === 0 && bs.changed_files === 0) {
+    return isBranchMergedForDisplay(task) ? "Already merged" : "No changes";
+  }
+  return null;
+}
+
 export function formatTokens(count: number | null): string {
   if (count === null || !Number.isFinite(count)) {
     return "—";
@@ -147,11 +222,27 @@ function parseIsoTimestamp(raw: string): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
+const DATE_TIME_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>();
+
+function getCachedFormatter(
+  locale: string | undefined,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const key = `${locale ?? ""}|${JSON.stringify(options)}`;
+  const cached = DATE_TIME_FORMATTER_CACHE.get(key);
+  if (cached) {
+    return cached;
+  }
+  const formatter = new Intl.DateTimeFormat(locale, options);
+  DATE_TIME_FORMATTER_CACHE.set(key, formatter);
+  return formatter;
+}
+
 function calendarPartsInZone(
   date: Date,
   timeZone?: string,
 ): { readonly year: string; readonly month: string; readonly day: string } {
-  const parts = new Intl.DateTimeFormat("en-CA", {
+  const parts = getCachedFormatter("en-CA", {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -196,13 +287,13 @@ export function formatLocalTime(
 
   const tzOpt = timeZone ? { timeZone } : {};
   const text = isToday
-    ? new Intl.DateTimeFormat(undefined, {
+    ? getCachedFormatter(undefined, {
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
         ...tzOpt,
       }).format(date)
-    : new Intl.DateTimeFormat(undefined, {
+    : getCachedFormatter(undefined, {
         ...(sameYear ? {} : { year: "numeric" }),
         month: "short",
         day: "numeric",
@@ -212,7 +303,7 @@ export function formatLocalTime(
         ...tzOpt,
       }).format(date);
 
-  const title = new Intl.DateTimeFormat(undefined, {
+  const title = getCachedFormatter(undefined, {
     year: "numeric",
     month: "short",
     day: "numeric",

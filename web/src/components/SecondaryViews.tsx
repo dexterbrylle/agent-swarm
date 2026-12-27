@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  fallbackCharacter,
+  poseForState,
+  type AssignedCharacter,
+} from "../characters";
+import {
   disambiguateMissionLabels,
+  formatCost,
   formatDuration,
+  formatRelativeTime,
+  formatTokens,
+  getBranchStatusLabel,
+  getDiffDisabledReason,
   isConfirmationTargetValid,
   isLeadStoppable,
   isWorkerReapable,
@@ -16,6 +26,7 @@ import type {
   SetupInfo,
   WatchMission,
 } from "../types";
+import { Character } from "./Character";
 import { ConfirmInline } from "./ConfirmInline";
 import { ExpandableText } from "./ExpandableText";
 
@@ -230,6 +241,9 @@ export function ErrorStateScreen({
 export function AgentsView({
   mission,
   missionActive,
+  stale = false,
+  search = "",
+  characters,
   reapingRole,
   onInspectAgent,
   onViewDiff,
@@ -238,8 +252,11 @@ export function AgentsView({
 }: {
   readonly mission: WatchMission;
   readonly missionActive: boolean;
+  readonly stale?: boolean;
+  readonly search?: string;
+  readonly characters: ReadonlyMap<string, AssignedCharacter>;
   readonly reapingRole: string | null;
-  readonly onInspectAgent: (role: string) => void;
+  readonly onInspectAgent: (role: string, opener: HTMLButtonElement | null) => void;
   readonly onViewDiff: (role: string) => void;
   readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<boolean>;
   readonly onStopLead: (target: ReapLeadTarget, reason: string) => Promise<boolean>;
@@ -249,19 +266,30 @@ export function AgentsView({
   const lastTriggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocusRef = useRef(false);
 
-  const workerTasks = mission.tasks.filter((t) => t.kind === "worker");
+  const query = search.trim().toLowerCase();
+  const allWorkerTasks = mission.tasks.filter((t) => t.kind === "worker");
+  const workerTasks = query
+    ? allWorkerTasks.filter((t) =>
+        `${t.role ?? ""} ${t.title} ${t.state} ${t.provider} ${t.harness} ${t.model} ${t.verdict} ${t.summary} ${t.current_step?.label ?? ""}`
+          .toLowerCase()
+          .includes(query),
+      )
+    : allWorkerTasks;
+
   const matchedTask =
     confirmTarget?.kind === "worker"
-      ? workerTasks.find((t) => t.role === confirmTarget.role) ?? null
+      ? allWorkerTasks.find((t) => t.role === confirmTarget.role) ?? null
       : null;
 
-  const confirmValid = isConfirmationTargetValid(
-    confirmTarget,
-    mission.mission_id,
-    missionActive,
-    matchedTask,
-    mission.lead,
-  );
+  const confirmValid =
+    !stale &&
+    isConfirmationTargetValid(
+      confirmTarget,
+      mission.mission_id,
+      missionActive,
+      matchedTask,
+      mission.lead,
+    );
 
   useEffect(() => {
     if (confirmTarget !== null && !confirmValid) {
@@ -277,18 +305,27 @@ export function AgentsView({
     }
   }, [confirmTarget]);
 
+  const leadChar =
+    characters.get("lead") ??
+    fallbackCharacter(mission.mission_id, "lead", mission.lead?.harness ?? "lead", "lead");
+  const leadMatches =
+    !query ||
+    `lead autonomous ${mission.lead?.harness ?? ""} ${mission.lead?.model ?? ""} ${mission.lead?.running ? "running" : "stopped"}`
+      .toLowerCase()
+      .includes(query);
+
   return (
     <section className="panel" aria-labelledby="agents-view-heading">
       <div className="panel-header">
-        <h2 id="agents-view-heading" className="panel-title">
+        <h2 id="agents-view-heading" tabIndex={-1} className="panel-title">
           Agents
         </h2>
         <span className="panel-meta">
-          {workerTasks.length} workers{mission.lead ? " · 1 lead" : ""}
+          {workerTasks.length} workers{mission.lead && leadMatches ? " · 1 lead" : ""}
         </span>
       </div>
 
-      {mission.lead && (
+      {mission.lead && leadMatches && (
         <div
           className="panel-body"
           style={{
@@ -299,27 +336,37 @@ export function AgentsView({
           }}
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-            <div>
-              <strong>Autonomous lead</strong>{" "}
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="worker-identity-btn"
+                onClick={(e) => onInspectAgent("lead", e.currentTarget)}
+              >
+                <Character
+                  character={leadChar}
+                  pose={poseForState(mission.lead.running ? "running" : "stopped", {
+                    running: mission.lead.running,
+                  })}
+                  size={32}
+                />
+                <strong>Autonomous lead</strong>
+              </button>
               <span className="mono text-secondary">
                 {mission.lead.harness} · {mission.lead.model}
               </span>
-              <span
-                className={mission.lead.running ? "pill pill-lime" : "pill"}
-                style={{ marginLeft: "8px" }}
-              >
+              <span className={mission.lead.running ? "pill pill-lime" : "pill"}>
                 {mission.lead.running ? "running" : "stopped"}
               </span>
             </div>
-            <div style={{ display: "flex", gap: "8px" }}>
-              <button type="button" onClick={() => onInspectAgent("lead")}>
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button type="button" onClick={(e) => onInspectAgent("lead", e.currentTarget)}>
                 Inspect log
               </button>
               {isLeadStoppable(missionActive, mission.lead) && (
                 <button
                   type="button"
                   className="btn-danger"
-                  disabled={reapingRole !== null}
+                  disabled={reapingRole !== null || stale}
                   onClick={(e) => {
                     lastTriggerRef.current = e.currentTarget;
                     setConfirmTarget({ kind: "lead", mission: mission.mission_id });
@@ -358,14 +405,14 @@ export function AgentsView({
       )}
 
       <div className="table-scroll">
-        <table className="data-table">
+        <table className="data-table data-table-stackable">
           <thead>
             <tr>
               <th>Role</th>
               <th>State</th>
+              <th>Current step</th>
               <th>Provider / model</th>
-              <th>Work</th>
-              <th>Wait</th>
+              <th>Timing / usage</th>
               <th>Verdict</th>
               <th>Actions</th>
             </tr>
@@ -374,21 +421,38 @@ export function AgentsView({
             {workerTasks.length === 0 ? (
               <tr>
                 <td colSpan={7} className="text-muted">
-                  No workers spawned yet.
+                  {query ? "No agents match your search." : "No workers spawned yet."}
                 </td>
               </tr>
             ) : (
               workerTasks.map((task) => {
                 const role = task.role ?? task.id;
                 const canReap = isWorkerReapable(missionActive, task);
+                const diffDisabledReason = getDiffDisabledReason(task);
                 const confirmingThis =
                   confirmValid &&
                   confirmTarget?.kind === "worker" &&
                   confirmTarget.role === role;
+                const char =
+                  characters.get(role) ??
+                  fallbackCharacter(mission.mission_id, role, task.harness, "worker");
+                const pose = poseForState(task.state, {
+                  running: task.lane === "in_progress",
+                  approved: task.approved,
+                  verdict: task.verdict,
+                });
+
                 return (
                   <tr key={task.id}>
-                    <td>
-                      <strong>{role}</strong>
+                    <td className="cell-identity">
+                      <button
+                        type="button"
+                        className="worker-identity-btn"
+                        onClick={(e) => onInspectAgent(role, e.currentTarget)}
+                      >
+                        <Character character={char} pose={pose} size={32} />
+                        <strong>{role}</strong>
+                      </button>
                       {task.summary && (
                         <ExpandableText
                           text={task.summary}
@@ -398,28 +462,62 @@ export function AgentsView({
                         />
                       )}
                     </td>
-                    <td>{task.state || task.lane}</td>
-                    <td className="mono">
+                    <td data-label="State">{task.state || task.lane}</td>
+                    <td data-label="Step" className="cell-step">
+                      {task.current_step?.label ? (
+                        <span className="row-step-ellipsis" title={task.current_step.label}>
+                          {task.current_step.label}
+                        </span>
+                      ) : (
+                        <span className="text-muted">—</span>
+                      )}
+                    </td>
+                    <td data-label="Model" className="mono">
                       {[task.provider, task.model].filter(Boolean).join(" / ") || "—"}
                     </td>
-                    <td className="text-lime">{formatDuration(task.work_s)}</td>
-                    <td className={task.lane === "review" && task.wait_s > 0 ? "text-amber" : "text-secondary"}>
-                      {formatDuration(task.wait_s)}
+                    <td data-label="Usage" className="cell-usage">
+                      <div>
+                        <span className="text-lime">{formatDuration(task.work_s)} work</span>
+                        {" · "}
+                        <span className={task.lane === "review" && task.wait_s > 0 ? "text-amber" : "text-secondary"}>
+                          {formatDuration(task.wait_s)} wait
+                        </span>
+                      </div>
+                      <div className="text-muted" style={{ fontSize: "11px" }}>
+                        {[
+                          task.last_activity_at ? formatRelativeTime(task.last_activity_at) : null,
+                          `${formatTokens(task.tokens_used)} tok`,
+                          formatCost(task.cost_usd),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </div>
                     </td>
-                    <td>{task.verdict || "—"}</td>
-                    <td>
-                      <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                        <button type="button" onClick={() => onInspectAgent(role)}>
+                    <td data-label="Verdict">{task.verdict || "—"}</td>
+                    <td className="cell-actions">
+                      <div className="row-actions-group">
+                        <button type="button" onClick={(e) => onInspectAgent(role, e.currentTarget)}>
                           Log
                         </button>
-                        <button type="button" onClick={() => onViewDiff(role)}>
-                          Diff
-                        </button>
+                        <span className="diff-action-wrap">
+                          <button
+                            type="button"
+                            disabled={diffDisabledReason !== null}
+                            onClick={() => onViewDiff(role)}
+                          >
+                            Diff
+                          </button>
+                          {diffDisabledReason && (
+                            <span className="text-muted" style={{ fontSize: "11px" }}>
+                              {diffDisabledReason}
+                            </span>
+                          )}
+                        </span>
                         {canReap && (
                           <button
                             type="button"
                             className="btn-danger"
-                            disabled={reapingRole !== null}
+                            disabled={reapingRole !== null || stale}
                             onClick={(e) => {
                               if (!task.role) return;
                               lastTriggerRef.current = e.currentTarget;
@@ -475,13 +573,28 @@ export function AgentsView({
 export function CodebaseView({
   setup,
   mission,
+  search = "",
+  characters,
+  onInspectAgent,
   onViewDiff,
 }: {
   readonly setup: SetupInfo | null;
   readonly mission: WatchMission;
+  readonly search?: string;
+  readonly characters: ReadonlyMap<string, AssignedCharacter>;
+  readonly onInspectAgent: (role: string, opener: HTMLButtonElement | null) => void;
   readonly onViewDiff: (role: string) => void;
 }) {
-  const branches = mission.tasks.filter((t) => t.branch_status !== null);
+  const query = search.trim().toLowerCase();
+  const allBranches = mission.tasks.filter((t) => t.branch_status !== null);
+  const branches = query
+    ? allBranches.filter((t) => {
+        const bs = t.branch_status!;
+        return `${t.role ?? ""} ${bs.branch} ${bs.target_branch} ${bs.head_sha ?? ""} ${getBranchStatusLabel(t)}`
+          .toLowerCase()
+          .includes(query);
+      })
+    : allBranches;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
@@ -505,20 +618,20 @@ export function CodebaseView({
           </div>
           <div>
             <div className="agent-meta-label">Worker branches</div>
-            <div>{branches.length}</div>
+            <div>{allBranches.length}</div>
           </div>
         </div>
       </section>
 
       <section className="panel" aria-labelledby="worker-branches-heading">
         <div className="panel-header">
-          <h2 id="worker-branches-heading" className="panel-title">
+          <h2 id="worker-branches-heading" tabIndex={-1} className="panel-title">
             Worker branches and diffs
           </h2>
           <span className="panel-meta">{branches.length} branches</span>
         </div>
         <div className="table-scroll">
-          <table className="data-table">
+          <table className="data-table data-table-stackable">
             <thead>
               <tr>
                 <th>Worker</th>
@@ -534,7 +647,7 @@ export function CodebaseView({
               {branches.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="text-muted">
-                    No worker branches in this mission.
+                    {query ? "No branches match your search." : "No worker branches in this mission."}
                   </td>
                 </tr>
               ) : (
@@ -542,24 +655,53 @@ export function CodebaseView({
                   const bs = task.branch_status;
                   if (!bs) return null;
                   const role = task.role ?? task.id;
+                  const diffDisabledReason = getDiffDisabledReason(task);
+                  const statusLabel = getBranchStatusLabel(task);
+                  const char =
+                    characters.get(role) ??
+                    fallbackCharacter(mission.mission_id, role, task.harness, "worker");
+                  const pose = poseForState(task.state, {
+                    running: task.lane === "in_progress",
+                    approved: task.approved,
+                    verdict: task.verdict,
+                  });
+
                   return (
                     <tr key={task.id}>
-                      <td><strong>{role}</strong></td>
-                      <td className="mono">{bs.branch}</td>
-                      <td className="mono">{bs.target_branch || "HEAD"}</td>
-                      <td className="mono">{shortSha(bs.head_sha)}</td>
-                      <td>
-                        <span className="pill">
-                          {bs.merged ? "merged" : bs.dirty ? "dirty" : "unmerged"}
-                        </span>
+                      <td className="cell-identity">
+                        <button
+                          type="button"
+                          className="worker-identity-btn"
+                          onClick={(e) => onInspectAgent(role, e.currentTarget)}
+                        >
+                          <Character character={char} pose={pose} size={32} />
+                          <strong>{role}</strong>
+                        </button>
                       </td>
-                      <td>
+                      <td data-label="Branch" className="mono">{bs.branch}</td>
+                      <td data-label="Target" className="mono">{bs.target_branch || "HEAD"}</td>
+                      <td data-label="HEAD" className="mono">{shortSha(bs.head_sha)}</td>
+                      <td data-label="Status">
+                        <span className="pill">{statusLabel}</span>
+                      </td>
+                      <td data-label="Changes">
                         {bs.ahead_commits} ahead · {bs.changed_files} files
                       </td>
-                      <td>
-                        <button type="button" onClick={() => onViewDiff(role)}>
-                          View diff
-                        </button>
+                      <td className="cell-actions">
+                        <span className="diff-action-wrap">
+                          <button
+                            type="button"
+                            disabled={diffDisabledReason !== null}
+                            onClick={() => onViewDiff(role)}
+                          >
+                            View diff
+                          </button>
+                          {diffDisabledReason && (
+                            <span className="text-muted" style={{ fontSize: "11px" }}>
+                              {diffDisabledReason}
+                            </span>
+                          )}
+                        </span>
                       </td>
                     </tr>
                   );
@@ -583,6 +725,7 @@ const GATE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 export function GatesView({
   mission,
   missionActive,
+  stale = false,
   finishing,
   aborting,
   resolvingId,
@@ -596,6 +739,7 @@ export function GatesView({
 }: {
   readonly mission: WatchMission;
   readonly missionActive: boolean;
+  readonly stale?: boolean;
   readonly finishing: boolean;
   readonly aborting: boolean;
   readonly resolvingId: string | null;
@@ -620,13 +764,15 @@ export function GatesView({
   const abortTriggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreAbortFocusRef = useRef(false);
 
-  const confirmAbortValid = isConfirmationTargetValid(
-    confirmAbortTarget,
-    mission.mission_id,
-    missionActive,
-    null,
-    null,
-  );
+  const confirmAbortValid =
+    !stale &&
+    isConfirmationTargetValid(
+      confirmAbortTarget,
+      mission.mission_id,
+      missionActive,
+      null,
+      null,
+    );
 
   useEffect(() => {
     if (confirmAbortTarget !== null && !confirmAbortValid) {
@@ -647,7 +793,7 @@ export function GatesView({
       <section className="panel" aria-labelledby="gates-panel-heading">
         <div className="panel-header">
           <div className="panel-title-group">
-            <h2 id="gates-panel-heading" className="panel-title">
+            <h2 id="gates-panel-heading" tabIndex={-1} className="panel-title">
               Finish gates
             </h2>
             <span className="panel-meta">
@@ -656,7 +802,12 @@ export function GatesView({
           </div>
           {missionActive && (
             <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-              <button type="button" className="btn-neutral-light" onClick={onFinish} disabled={finishing || aborting}>
+              <button
+                type="button"
+                className="btn-neutral-light"
+                onClick={onFinish}
+                disabled={finishing || aborting || stale}
+              >
                 {finishing ? "Finishing..." : "Finish mission"}
               </button>
               <button
@@ -664,7 +815,7 @@ export function GatesView({
                 type="button"
                 className="btn-danger"
                 onClick={() => setConfirmAbortTarget({ kind: "abort", mission: mission.mission_id })}
-                disabled={finishing || aborting}
+                disabled={finishing || aborting || stale}
               >
                 Abort mission
               </button>
@@ -678,7 +829,7 @@ export function GatesView({
               finishError={finishError}
               missionActive={missionActive}
               finishing={finishing}
-              disabled={aborting}
+              disabled={aborting || stale}
               onAllowPathsAndFinish={onAllowPathsAndFinish}
             />
           )}
@@ -767,7 +918,7 @@ export function GatesView({
                       onSubmit={async (e) => {
                         e.preventDefault();
                         const why = draft.why.trim();
-                        if (!why || resolvingId !== null) return;
+                        if (!why || resolvingId !== null || stale) return;
                         await onResolveItem(
                           mission.mission_id,
                           item.id,
@@ -785,7 +936,7 @@ export function GatesView({
                           onUpdateChecklistDraft(item.id, { why: e.target.value })
                         }
                         required
-                        disabled={resolvingId !== null}
+                        disabled={resolvingId !== null || stale}
                       />
                       <input
                         type="text"
@@ -795,11 +946,11 @@ export function GatesView({
                         onChange={(e) =>
                           onUpdateChecklistDraft(item.id, { evidence: e.target.value })
                         }
-                        disabled={resolvingId !== null}
+                        disabled={resolvingId !== null || stale}
                       />
                       <button
                         type="submit"
-                        disabled={resolvingId !== null || !draft.why.trim()}
+                        disabled={resolvingId !== null || stale || !draft.why.trim()}
                       >
                         {resolvingId === item.id ? "Resolving..." : "Resolve"}
                       </button>

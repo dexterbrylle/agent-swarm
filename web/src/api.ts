@@ -29,14 +29,21 @@ import type {
   StartRequest,
   StartResponse,
   TaskClaim,
+  TaskCurrentStep,
   TaskKind,
   TaskLane,
   TaskRow,
   WaitByAuthorRow,
   WatchMission,
   WatchSnapshot,
+  WorkerCounts,
+  WorkerDetail,
+  WorkerFileRef,
   WorkerLegacyRow,
   WorkerOption,
+  WorkerStep,
+  WorkerStepKind,
+  WorkerStepStatus,
 } from "./types";
 
 export const SESSION_TOKEN_KEY = "asw.session.token";
@@ -48,6 +55,9 @@ const TASK_LANES: ReadonlySet<string> = new Set(["review", "in_progress", "todo"
 const CLAIM_REPLAYS: ReadonlySet<string> = new Set(["verified", "failed", "pending", "superseded"]);
 const DIFF_STATUSES: ReadonlySet<string> = new Set(["added", "modified", "deleted", "renamed"]);
 const DIFF_LINE_KINDS: ReadonlySet<string> = new Set(["context", "add", "del"]);
+const STEP_KINDS: ReadonlySet<string> = new Set(["command", "read", "edit", "search", "message", "tool", "error"]);
+const STEP_STATUSES: ReadonlySet<string> = new Set(["running", "ok", "failed", "unknown"]);
+const FILE_ACTIONS: ReadonlySet<string> = new Set(["read", "edit"]);
 
 export class ApiParseError extends Error {
   constructor(message: string) {
@@ -325,6 +335,17 @@ function parseTaskClaim(raw: unknown, path: string): TaskClaim {
   };
 }
 
+function parseTaskCurrentStep(raw: unknown, path: string): TaskCurrentStep | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const obj = expectRecord(raw, path);
+  return {
+    kind: expectStringOrEmpty(obj.kind, `${path}.kind`),
+    label: expectStringOrEmpty(obj.label, `${path}.label`),
+  };
+}
+
 function parseTask(raw: unknown, path: string): TaskRow {
   const obj = expectRecord(raw, path);
   const claimsRaw = expectArray(obj.claims, `${path}.claims`);
@@ -338,6 +359,7 @@ function parseTask(raw: unknown, path: string): TaskRow {
     provider: expectStringOrEmpty(obj.provider, `${path}.provider`),
     harness: expectStringOrEmpty(obj.harness, `${path}.harness`),
     model: expectStringOrEmpty(obj.model, `${path}.model`),
+    effort: expectStringOrEmpty(obj.effort, `${path}.effort`),
     work_began_s: expectNullableNumber(obj.work_began_s, `${path}.work_began_s`),
     work_ended_s: expectNullableNumber(obj.work_ended_s, `${path}.work_ended_s`),
     wait_began_s: expectNullableNumber(obj.wait_began_s, `${path}.wait_began_s`),
@@ -352,6 +374,97 @@ function parseTask(raw: unknown, path: string): TaskRow {
     branch_status: parseBranchStatus(obj.branch_status, `${path}.branch_status`),
     checklist_item_ids: expectStringArray(obj.checklist_item_ids, `${path}.checklist_item_ids`),
     approved: expectBoolean(obj.approved, `${path}.approved`),
+    current_step: parseTaskCurrentStep(obj.current_step, `${path}.current_step`),
+    last_activity_at: expectNullableString(obj.last_activity_at, `${path}.last_activity_at`),
+    tokens_used: expectNullableNumber(obj.tokens_used, `${path}.tokens_used`),
+    cost_usd: expectNullableNumber(obj.cost_usd, `${path}.cost_usd`),
+  };
+}
+
+function parseWorkerStep(raw: unknown, path: string): WorkerStep {
+  const obj = expectRecord(raw, path);
+  const kind = expectString(obj.kind, `${path}.kind`);
+  if (!STEP_KINDS.has(kind)) {
+    throw new ApiParseError(`Invalid step kind "${kind}" at ${path}.kind.`);
+  }
+  const status = expectString(obj.status, `${path}.status`);
+  if (!STEP_STATUSES.has(status)) {
+    throw new ApiParseError(`Invalid step status "${status}" at ${path}.status.`);
+  }
+  return {
+    id: expectString(obj.id, `${path}.id`),
+    kind: kind as WorkerStepKind,
+    label: expectStringOrEmpty(obj.label, `${path}.label`),
+    detail: expectStringOrEmpty(obj.detail, `${path}.detail`),
+    status: status as WorkerStepStatus,
+    duration_s: expectNullableNumber(obj.duration_s, `${path}.duration_s`),
+  };
+}
+
+function parseWorkerCounts(raw: unknown, path: string): WorkerCounts {
+  const obj = expectRecord(raw, path);
+  return {
+    command: expectNumber(obj.command, `${path}.command`),
+    read: expectNumber(obj.read, `${path}.read`),
+    edit: expectNumber(obj.edit, `${path}.edit`),
+    search: expectNumber(obj.search, `${path}.search`),
+    message: expectNumber(obj.message, `${path}.message`),
+    tool: expectNumber(obj.tool, `${path}.tool`),
+    error: expectNumber(obj.error, `${path}.error`),
+  };
+}
+
+function parseWorkerFileRef(raw: unknown, path: string): WorkerFileRef {
+  const obj = expectRecord(raw, path);
+  const action = expectString(obj.action, `${path}.action`);
+  if (!FILE_ACTIONS.has(action)) {
+    throw new ApiParseError(`Invalid file action "${action}" at ${path}.action.`);
+  }
+  return {
+    path: expectString(obj.path, `${path}.path`),
+    action: action as "read" | "edit",
+    count: expectNumber(obj.count, `${path}.count`),
+  };
+}
+
+export function parseWorkerDetail(raw: unknown): WorkerDetail {
+  const obj = expectRecord(raw, "worker");
+  const kind = expectString(obj.kind, "worker.kind");
+  if (kind !== "worker" && kind !== "lead") {
+    throw new ApiParseError(`Invalid worker kind "${kind}" at worker.kind.`);
+  }
+  return {
+    mission: expectString(obj.mission, "worker.mission"),
+    role: expectString(obj.role, "worker.role"),
+    launch: expectNullableString(obj.launch, "worker.launch"),
+    kind,
+    harness: expectStringOrEmpty(obj.harness, "worker.harness"),
+    provider: expectStringOrEmpty(obj.provider, "worker.provider"),
+    model: expectStringOrEmpty(obj.model, "worker.model"),
+    effort: expectStringOrEmpty(obj.effort, "worker.effort"),
+    state: expectStringOrEmpty(obj.state, "worker.state"),
+    lane: expectTaskLane(obj.lane, "worker.lane"),
+    running: expectBoolean(obj.running, "worker.running"),
+    started_at: expectNullableString(obj.started_at, "worker.started_at"),
+    ended_at: expectNullableString(obj.ended_at, "worker.ended_at"),
+    last_activity_at: expectNullableString(obj.last_activity_at, "worker.last_activity_at"),
+    tokens_used: expectNullableNumber(obj.tokens_used, "worker.tokens_used"),
+    cost_usd: expectNullableNumber(obj.cost_usd, "worker.cost_usd"),
+    task: expectStringOrEmpty(obj.task, "worker.task"),
+    task_truncated: expectBoolean(obj.task_truncated, "worker.task_truncated"),
+    current:
+      obj.current === null || obj.current === undefined
+        ? null
+        : parseWorkerStep(obj.current, "worker.current"),
+    steps: expectArray(obj.steps, "worker.steps").map((s, idx) =>
+      parseWorkerStep(s, `worker.steps[${idx}]`),
+    ),
+    steps_truncated: expectBoolean(obj.steps_truncated, "worker.steps_truncated"),
+    counts: parseWorkerCounts(obj.counts, "worker.counts"),
+    files: expectArray(obj.files, "worker.files").map((f, idx) =>
+      parseWorkerFileRef(f, `worker.files[${idx}]`),
+    ),
+    notice: expectStringOrEmpty(obj.notice, "worker.notice"),
   };
 }
 
@@ -774,6 +887,7 @@ export interface ApiClient {
   getSetup(signal?: AbortSignal): Promise<SetupInfo>;
   getOptions(signal?: AbortSignal): Promise<readonly WorkerOption[]>;
   getWatch(params: { readonly mission?: string; readonly role?: string }, signal?: AbortSignal): Promise<WatchSnapshot>;
+  getWorker(params: { readonly mission: string; readonly role: string }, signal?: AbortSignal): Promise<WorkerDetail>;
   getDiff(params: { readonly mission: string; readonly role: string }, signal?: AbortSignal): Promise<DiffPayload>;
   startMission(payload: StartRequest): Promise<StartResponse>;
   approveWorker(payload: ApproveRequest): Promise<ApproveResponse>;
@@ -848,6 +962,14 @@ export function createApiClient(
       return request(
         query ? `watch?${query}` : "watch",
         parseWatchSnapshot,
+        signal !== undefined ? { signal } : undefined,
+      );
+    },
+    getWorker(params, signal) {
+      const qs = new URLSearchParams({ mission: params.mission, role: params.role });
+      return request(
+        `worker?${qs.toString()}`,
+        parseWorkerDetail,
         signal !== undefined ? { signal } : undefined,
       );
     },

@@ -4,7 +4,9 @@ import {
   escapeHiddenCharsForDisplay,
   findConflictingClaimEdits,
   formatDuration,
+  getDiffDisabledReason,
   inspectHiddenCommandChars,
+  isBranchMergedForDisplay,
   isClaimMissingCommand,
   isClaimReplayEligible,
   isConfirmationTargetValid,
@@ -52,6 +54,7 @@ interface InlineReviewCardProps {
   readonly draft: ReviewDraft;
   readonly checklistDraft: ChecklistResolutionDraft;
   readonly missionActive: boolean;
+  readonly stale?: boolean;
   readonly options: readonly WorkerOption[];
   readonly busyAction: "approve" | "request-changes" | "reap" | "resolve" | null;
   readonly onUpdateDraft: (updater: (prev: ReviewDraft) => ReviewDraft) => void;
@@ -88,6 +91,7 @@ export function InlineReviewCard({
   draft,
   checklistDraft,
   missionActive,
+  stale = false,
   options,
   busyAction,
   onUpdateDraft,
@@ -183,6 +187,8 @@ export function InlineReviewCard({
   );
 
   const anyBusy = busyAction !== null;
+  const actionsDisabled = anyBusy || stale;
+  const diffDisabledReason = getDiffDisabledReason(task);
 
   function renderHiddenCharsWarning(claimId: string, value: string) {
     const findings = inspectHiddenCommandChars(value);
@@ -464,7 +470,7 @@ export function InlineReviewCard({
           {task.branch_status && (
             <div className="branch-merge-box">
               <div>
-                {task.branch_status.merged ? (
+                {isBranchMergedForDisplay(task) ? (
                   <>
                     Branch <span className="mono">{task.branch_status.branch}</span> merged into{" "}
                     <span className="mono">{task.branch_status.target_branch || "HEAD"}</span>
@@ -620,7 +626,7 @@ export function InlineReviewCard({
             type="button"
             className="btn-approve"
             onClick={onApprove}
-            disabled={anyBusy || hasChanges || unmergedTargetMissing || hasUnconfirmedHiddenChars}
+            disabled={actionsDisabled || hasChanges || unmergedTargetMissing || hasUnconfirmedHiddenChars}
           >
             {busyAction === "approve" ? "Approving..." : "Approve"}
           </button>
@@ -635,7 +641,7 @@ export function InlineReviewCard({
                 feedbackOpen: !prev.feedbackOpen,
               }))
             }
-            disabled={anyBusy}
+            disabled={actionsDisabled}
             aria-expanded={draft.feedbackOpen}
           >
             Request changes
@@ -643,13 +649,20 @@ export function InlineReviewCard({
         )}
 
         {task.role !== null && (
-          <button
-            type="button"
-            onClick={() => onViewDiff(task.role as string)}
-            disabled={anyBusy}
-          >
-            View diff
-          </button>
+          <span className="diff-action-wrap">
+            <button
+              type="button"
+              onClick={() => onViewDiff(task.role as string)}
+              disabled={anyBusy || diffDisabledReason !== null}
+            >
+              View diff
+            </button>
+            {diffDisabledReason && (
+              <span className="text-muted" style={{ fontSize: "11px" }}>
+                {diffDisabledReason}
+              </span>
+            )}
+          </span>
         )}
 
         {canReap && !reapConfirmationValid && (
@@ -666,7 +679,7 @@ export function InlineReviewCard({
                 launch: task.launch,
               });
             }}
-            disabled={anyBusy}
+            disabled={actionsDisabled}
           >
             Reap worker
           </button>
@@ -733,7 +746,7 @@ export function InlineReviewCard({
             <button
               type="submit"
               className="btn-neutral-light"
-              disabled={anyBusy || hasChanges || !draft.feedback.trim()}
+              disabled={actionsDisabled || hasChanges || !draft.feedback.trim()}
             >
               {busyAction === "request-changes" ? "Sending..." : "Send change request"}
             </button>
@@ -798,7 +811,7 @@ export function InlineReviewCard({
             onChange={(e) => onUpdateChecklistDraft({ evidence: e.target.value })}
             disabled={anyBusy}
           />
-          <button type="submit" disabled={anyBusy || !checklistDraft.why.trim()}>
+          <button type="submit" disabled={actionsDisabled || !checklistDraft.why.trim()}>
             {busyAction === "resolve" ? "Resolving..." : "Resolve item"}
           </button>
         </form>

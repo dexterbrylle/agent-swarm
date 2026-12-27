@@ -5,6 +5,7 @@ import type {
   WatchEmpty,
   WatchMission,
   WatchWaiting,
+  WorkerDetail,
   WorkerOption,
 } from "../types";
 
@@ -112,6 +113,7 @@ export function makeReviewTaskFixture(overrides: Partial<TaskRow> = {}): TaskRow
     provider: "openai",
     harness: "codex",
     model: "gpt-6.2-sol",
+    effort: "high",
     work_began_s: 10,
     work_ended_s: 310,
     wait_began_s: 310,
@@ -149,6 +151,10 @@ export function makeReviewTaskFixture(overrides: Partial<TaskRow> = {}): TaskRow
     },
     checklist_item_ids: ["coder-1"],
     approved: false,
+    current_step: { kind: "command", label: "pytest -q tests/test_auth.py" },
+    last_activity_at: "2026-12-27T07:50:10Z",
+    tokens_used: 12400,
+    cost_usd: 0.42,
     ...overrides,
   };
 }
@@ -164,6 +170,7 @@ export function makeRunningTaskFixture(overrides: Partial<TaskRow> = {}): TaskRo
     provider: "anthropic",
     harness: "claude",
     model: "claude-sonnet-5-6",
+    effort: "medium",
     work_began_s: 500,
     work_ended_s: 910,
     wait_began_s: null,
@@ -178,6 +185,10 @@ export function makeRunningTaskFixture(overrides: Partial<TaskRow> = {}): TaskRo
     branch_status: null,
     checklist_item_ids: ["scout-1"],
     approved: false,
+    current_step: { kind: "search", label: "Scanning HTTP response headers" },
+    last_activity_at: "2026-12-27T07:55:00Z",
+    tokens_used: 4200,
+    cost_usd: null,
     ...overrides,
   };
 }
@@ -193,6 +204,7 @@ export function makeTodoTaskFixture(overrides: Partial<TaskRow> = {}): TaskRow {
     provider: "",
     harness: "",
     model: "",
+    effort: "",
     work_began_s: null,
     work_ended_s: null,
     wait_began_s: null,
@@ -207,6 +219,10 @@ export function makeTodoTaskFixture(overrides: Partial<TaskRow> = {}): TaskRow {
     branch_status: null,
     checklist_item_ids: ["docs-check"],
     approved: false,
+    current_step: null,
+    last_activity_at: null,
+    tokens_used: null,
+    cost_usd: null,
     ...overrides,
   };
 }
@@ -351,6 +367,60 @@ export function makeDiffFixture(overrides: Partial<DiffPayload> = {}): DiffPaylo
         ],
       },
     ],
+    ...overrides,
+  };
+}
+
+export function makeWorkerDetailFixture(overrides: Partial<WorkerDetail> = {}): WorkerDetail {
+  return {
+    mission: "web-fix-token-race-1a2b3c4d",
+    role: "scout-1",
+    launch: "launch-002",
+    kind: "worker",
+    harness: "claude",
+    provider: "anthropic",
+    model: "claude-sonnet-5-6",
+    effort: "medium",
+    state: "running",
+    lane: "in_progress",
+    running: true,
+    started_at: "2026-12-27T07:45:00Z",
+    ended_at: null,
+    last_activity_at: "2026-12-27T07:55:00Z",
+    tokens_used: 4200,
+    cost_usd: null,
+    task: "Audit HTTP middleware headers for security gaps.\nLine 2 of task.\nLine 3 of task.\nLine 4 of task with extra details to allow expanding.",
+    task_truncated: false,
+    current: {
+      id: "step-2",
+      kind: "command",
+      label: "npm run test",
+      detail: "vitest run\n2 passed",
+      status: "running",
+      duration_s: 4.2,
+    },
+    steps: [
+      {
+        id: "step-1",
+        kind: "read",
+        label: "src/middleware.py",
+        detail: "Read 120 lines",
+        status: "ok",
+        duration_s: 0.4,
+      },
+      {
+        id: "step-2",
+        kind: "command",
+        label: "npm run test",
+        detail: "vitest run\n2 passed",
+        status: "running",
+        duration_s: 4.2,
+      },
+    ],
+    steps_truncated: false,
+    counts: { command: 1, read: 1, edit: 0, search: 0, message: 0, tool: 0, error: 0 },
+    files: [{ path: "src/middleware.py", action: "read", count: 1 }],
+    notice: "",
     ...overrides,
   };
 }

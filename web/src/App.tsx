@@ -7,11 +7,11 @@ import {
   initSessionToken,
   type ApiClient,
 } from "./api";
+import { assignMissionCharacters } from "./characters";
 import { ActivityFeedCard } from "./components/ActivityFeedCard";
 import { ConfirmInline } from "./components/ConfirmInline";
 import { DiffDrawer } from "./components/DiffDrawer";
 import type { ReviewDraft } from "./components/InlineReviewCard";
-import { LiveAgentCard } from "./components/LiveAgentCard";
 import { MetricsStrip } from "./components/MetricsStrip";
 import { NewSwarmDialog } from "./components/NewSwarmDialog";
 import {
@@ -28,6 +28,7 @@ import { Sidebar } from "./components/Sidebar";
 import { TaskTimeline, type TaskFocusRequest } from "./components/TaskTimeline";
 import { TopBar } from "./components/TopBar";
 import { WaitBreakdownCard } from "./components/WaitBreakdownCard";
+import { WorkerView } from "./components/WorkerView";
 import {
   buildInitialClaimCommands,
   captureReviewBaseline,
@@ -57,12 +58,16 @@ import type {
   ViewMode,
   WatchMission,
   WatchSnapshot,
+  WorkerDetail,
   WorkerOption,
 } from "./types";
+
+const WATCH_TIMEOUT_MS = 10_000;
 
 interface AppProps {
   readonly initialToken?: string | null;
   readonly clientOverride?: ApiClient;
+  readonly watchTimeoutMs?: number;
 }
 
 interface SnapshotRecord {
@@ -89,21 +94,35 @@ function createInitialDraft(task: TaskRow, missionId: string): ReviewDraft {
   };
 }
 
-function detectMobileViewport(): boolean {
+function detectViewport(maxWidth: number): boolean {
   if (typeof window === "undefined") {
     return false;
   }
   if (typeof window.matchMedia === "function") {
-    return window.matchMedia("(max-width: 960px)").matches;
+    return window.matchMedia(`(max-width: ${maxWidth}px)`).matches;
   }
-  return window.innerWidth <= 960;
+  return window.innerWidth <= maxWidth;
 }
 
 function isAuthExpiredError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 403;
 }
 
-export function App({ initialToken, clientOverride }: AppProps = {}) {
+function focusSectionHeading(section: SidebarSection): void {
+  const idMap: Readonly<Record<SidebarSection, string>> = {
+    tasks: "timeline-heading",
+    agents: "agents-view-heading",
+    codebase: "worker-branches-heading",
+    gates: "gates-panel-heading",
+  };
+  document.getElementById(idMap[section])?.focus();
+}
+
+export function App({
+  initialToken,
+  clientOverride,
+  watchTimeoutMs = WATCH_TIMEOUT_MS,
+}: AppProps = {}) {
   const [token] = useState<string | null>(() =>
     initialToken !== undefined ? initialToken : initSessionToken(),
   );
@@ -126,18 +145,26 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
 
   const [selectedMission, setSelectedMission] = useState<string>("");
   const [selectedRole, setSelectedRole] = useState<string | null>(null);
+  const [workerViewRole, setWorkerViewRole] = useState<string | null>(null);
   const [section, setSection] = useState<SidebarSection>("tasks");
   const [viewMode, setViewMode] = useState<ViewMode>("timeline");
   const [search, setSearch] = useState<string>("");
-  const [isMobile, setIsMobile] = useState<boolean>(() => detectMobileViewport());
+  const [isMobile, setIsMobile] = useState<boolean>(() => detectViewport(960));
+  const [isPhone, setIsPhone] = useState<boolean>(() => detectViewport(680));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [snapshotRecord, setSnapshotRecord] = useState<SnapshotRecord | null>(null);
   const [connection, setConnection] = useState<ConnectionState>("connecting");
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Mission-scoped persistent interactive UI state across polls (keyed by taskScopeKey(missionId, taskId))
+  // Worker detail state (/api/worker)
+  const [workerDetail, setWorkerDetail] = useState<WorkerDetail | null>(null);
+  const [workerDetailLoading, setWorkerDetailLoading] = useState(false);
+  const [workerDetailError, setWorkerDetailError] = useState<string | null>(null);
+
+  // Mission-scoped persistent interactive UI state across polls
   const [expandedTaskKeys, setExpandedTaskKeys] = useState<Readonly<Record<string, true>>>({});
   const [draftsByKey, setDraftsByKey] = useState<Readonly<Record<string, ReviewDraft>>>({});
   const [checklistDraftsByKey, setChecklistDraftsByKey] = useState<
@@ -180,6 +207,15 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
   const selectedRoleRef = useRef(selectedRole);
   selectedRoleRef.current = selectedRole;
 
+  const workerViewRoleRef = useRef(workerViewRole);
+  workerViewRoleRef.current = workerViewRole;
+
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
+
+  const isPhoneRef = useRef(isPhone);
+  isPhoneRef.current = isPhone;
+
   const snapshotRecordRef = useRef(snapshotRecord);
   snapshotRecordRef.current = snapshotRecord;
 
@@ -191,15 +227,32 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
   const inFlightAbortRef = useRef<AbortController | null>(null);
   const pollInFlightRef = useRef(false);
   const pollVersionRef = useRef(0);
+
+  const workerPollTimerRef = useRef<number | null>(null);
+  const workerAbortRef = useRef<AbortController | null>(null);
+  const workerReqVersionRef = useRef(0);
+  const workerFinishedKeyRef = useRef<string | null>(null);
+  const workerOpenerRef = useRef<HTMLButtonElement | null>(null);
+  const workerPushedHistoryRef = useRef(false);
+
   const diffAbortRef = useRef<AbortController | null>(null);
   const diffRequestIdRef = useRef(0);
   const focusSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const activeMutationsRef = useRef<Set<string>>(new Set());
 
-  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
   const headerAbortTriggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreHeaderAbortFocusRef = useRef(false);
+
+  const stopWorkerPolling = useCallback(() => {
+    if (workerPollTimerRef.current !== null) {
+      window.clearTimeout(workerPollTimerRef.current);
+      workerPollTimerRef.current = null;
+    }
+    workerReqVersionRef.current += 1;
+    workerAbortRef.current?.abort();
+    workerAbortRef.current = null;
+  }, []);
 
   const expireSession = useCallback(() => {
     if (sessionExpiredRef.current) {
@@ -210,12 +263,16 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     setConnection("disconnected");
     setNewSwarmOpen(false);
     setConfirmHeaderAbortTarget(null);
+    setWorkerViewRole(null);
+    workerViewRoleRef.current = null;
+    setWorkerDetail(null);
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
     inFlightAbortRef.current?.abort();
     inFlightAbortRef.current = null;
+    stopWorkerPolling();
     diffRequestIdRef.current += 1;
     diffAbortRef.current?.abort();
     diffAbortRef.current = null;
@@ -224,7 +281,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     setDiffError(null);
     setDiffLoading(false);
     clearSessionToken();
-  }, []);
+  }, [stopWorkerPolling]);
 
   const isViewingMission = useCallback((missionId: string): boolean => {
     if (sessionExpiredRef.current) {
@@ -264,21 +321,40 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       return;
     }
     const update = () => {
-      const mobile = detectMobileViewport();
+      const mobile = detectViewport(960);
+      const phone = detectViewport(680);
       setIsMobile(mobile);
+      setIsPhone(phone);
       if (!mobile) {
         setMobileMenuOpen(false);
       }
     };
     update();
-    const mql = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
-    mql?.addEventListener?.("change", update);
+    const mqlMobile =
+      typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
+    const mqlPhone =
+      typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 680px)") : null;
+    mqlMobile?.addEventListener?.("change", update);
+    mqlPhone?.addEventListener?.("change", update);
     window.addEventListener("resize", update);
     return () => {
-      mql?.removeEventListener?.("change", update);
+      mqlMobile?.removeEventListener?.("change", update);
+      mqlPhone?.removeEventListener?.("change", update);
       window.removeEventListener("resize", update);
     };
   }, []);
+
+  // Lock body scrolling while mobile menu is open (audit fix #7)
+  useEffect(() => {
+    if (!isMobile || !mobileMenuOpen) {
+      return;
+    }
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [isMobile, mobileMenuOpen]);
 
   const loadOptions = useCallback(async () => {
     if (!client || sessionExpiredRef.current) return;
@@ -320,6 +396,12 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       const requestedMission = selectedMissionRef.current;
       const requestedRole = selectedRoleRef.current ?? null;
 
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, watchTimeoutMs);
+
       try {
         const next = await client.getWatch(
           {
@@ -348,23 +430,32 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         snapshotRecordRef.current = nextRecord;
         setSnapshotRecord(nextRecord);
         setConnection("live");
+        setLastUpdatedAt(new Date().toISOString());
         setPollError(null);
         return next.history;
       } catch (err) {
         if (!mountedRef.current || version !== pollVersionRef.current) {
           return null;
         }
-        if (err instanceof DOMException && err.name === "AbortError") {
+        if (!timedOut && err instanceof DOMException && err.name === "AbortError") {
           return null;
         }
         if (isAuthExpiredError(err)) {
           expireSession();
           return null;
         }
-        setConnection("disconnected");
-        setPollError(err instanceof Error ? err.message : "Connection to dashboard lost.");
+        const hadSnapshot = snapshotRecordRef.current !== null;
+        setConnection(hadSnapshot ? "stale" : "disconnected");
+        setPollError(
+          timedOut
+            ? "Dashboard update timed out. Data may be stale."
+            : err instanceof Error
+              ? err.message
+              : "Connection to dashboard lost.",
+        );
         return null;
       } finally {
+        window.clearTimeout(timeoutId);
         if (version === pollVersionRef.current) {
           pollInFlightRef.current = false;
         }
@@ -381,7 +472,98 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         }
       }
     },
-    [client, expireSession],
+    [client, expireSession, watchTimeoutMs],
+  );
+
+  const pollWorkerDetail = useCallback(
+    async (missionId: string, role: string, force: boolean = false) => {
+      if (!client || !mountedRef.current || sessionExpiredRef.current) {
+        return;
+      }
+      if (workerViewRoleRef.current !== role) {
+        return;
+      }
+      const key = `${missionId}\0${role}`;
+      if (!force && workerFinishedKeyRef.current === key) {
+        return;
+      }
+
+      if (workerPollTimerRef.current !== null) {
+        window.clearTimeout(workerPollTimerRef.current);
+        workerPollTimerRef.current = null;
+      }
+
+      workerAbortRef.current?.abort();
+      const controller = new AbortController();
+      workerAbortRef.current = controller;
+      const version = ++workerReqVersionRef.current;
+
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, watchTimeoutMs);
+
+      setWorkerDetailLoading(true);
+      try {
+        const data = await client.getWorker({ mission: missionId, role }, controller.signal);
+        if (
+          !mountedRef.current ||
+          sessionExpiredRef.current ||
+          version !== workerReqVersionRef.current ||
+          workerViewRoleRef.current !== role
+        ) {
+          return;
+        }
+        setWorkerDetail(data);
+        setWorkerDetailError(null);
+        setWorkerDetailLoading(false);
+
+        if (!data.running) {
+          workerFinishedKeyRef.current = key;
+          return;
+        }
+        workerFinishedKeyRef.current = null;
+        const base = intervalMsRef.current;
+        const delay = document.hidden ? Math.max(base * 4, 8000) : base;
+        workerPollTimerRef.current = window.setTimeout(() => {
+          void pollWorkerDetail(missionId, role, false);
+        }, delay);
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          version !== workerReqVersionRef.current ||
+          workerViewRoleRef.current !== role
+        ) {
+          return;
+        }
+        if (!timedOut && err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (isAuthExpiredError(err)) {
+          expireSession();
+          return;
+        }
+        setWorkerDetailLoading(false);
+        if (err instanceof ApiError && err.status === 400) {
+          setWorkerDetailError(err.message || "Worker not found or request was invalid.");
+          return;
+        }
+        setWorkerDetailError(
+          timedOut
+            ? "Request timed out while loading worker progress. Retrying..."
+            : "Could not reach the dashboard server. Retrying...",
+        );
+        const base = intervalMsRef.current;
+        const delay = document.hidden ? Math.max(base * 4, 8000) : base;
+        workerPollTimerRef.current = window.setTimeout(() => {
+          void pollWorkerDetail(missionId, role, false);
+        }, delay);
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    },
+    [client, expireSession, watchTimeoutMs],
   );
 
   const loadSetupAndStart = useCallback(async () => {
@@ -418,20 +600,116 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         window.clearTimeout(pollTimerRef.current);
       }
       inFlightAbortRef.current?.abort();
+      stopWorkerPolling();
       diffAbortRef.current?.abort();
     };
-  }, [loadSetupAndStart]);
+  }, [loadSetupAndStart, stopWorkerPolling]);
 
   useEffect(() => {
     if (!client) return;
     function handleVisibility() {
       if (!document.hidden && setup && !sessionExpiredRef.current) {
         void pollOnce(false);
+        const rec = snapshotRecordRef.current;
+        const activeMissionId = rec?.snapshot.kind === "mission" ? rec.snapshot.mission_id : null;
+        if (activeMissionId && workerViewRoleRef.current) {
+          void pollWorkerDetail(activeMissionId, workerViewRoleRef.current, false);
+        }
       }
     }
     document.addEventListener("visibilitychange", handleVisibility);
     return () => document.removeEventListener("visibilitychange", handleVisibility);
-  }, [client, setup, pollOnce]);
+  }, [client, setup, pollOnce, pollWorkerDetail]);
+
+  const closeWorkerViewInternal = useCallback(
+    (restoreFocus: boolean) => {
+      stopWorkerPolling();
+      workerFinishedKeyRef.current = null;
+      workerViewRoleRef.current = null;
+      setWorkerViewRole(null);
+      setWorkerDetail(null);
+      setWorkerDetailError(null);
+      setWorkerDetailLoading(false);
+      if (restoreFocus) {
+        const opener = workerOpenerRef.current;
+        workerOpenerRef.current = null;
+        window.setTimeout(() => {
+          if (opener && opener.isConnected) {
+            opener.focus();
+          } else {
+            focusSectionHeading(sectionRef.current);
+          }
+        }, 0);
+      } else {
+        workerOpenerRef.current = null;
+      }
+    },
+    [stopWorkerPolling],
+  );
+
+  const handleCloseWorkerView = useCallback(() => {
+    if (workerPushedHistoryRef.current) {
+      workerPushedHistoryRef.current = false;
+      closeWorkerViewInternal(true);
+      window.history.back();
+      return;
+    }
+    closeWorkerViewInternal(true);
+  }, [closeWorkerViewInternal]);
+
+  // Browser Back button closes phone worker view (keep token out of address bar)
+  useEffect(() => {
+    function handlePopState(event: PopStateEvent) {
+      if (!workerViewRoleRef.current) {
+        return;
+      }
+      const state = event.state as { aswWorkerView?: boolean } | null;
+      if (!state?.aswWorkerView) {
+        workerPushedHistoryRef.current = false;
+        closeWorkerViewInternal(true);
+      }
+    }
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [closeWorkerViewInternal]);
+
+  const handleOpenWorker = useCallback(
+    (role: string, opener: HTMLButtonElement | null) => {
+      const rec = snapshotRecordRef.current;
+      const liveMissionId = rec?.snapshot.kind === "mission" ? rec.snapshot.mission_id : null;
+      if (!liveMissionId) {
+        return;
+      }
+      const wasOpen = workerViewRoleRef.current !== null;
+      if (!wasOpen && opener) {
+        workerOpenerRef.current = opener;
+      } else if (opener && !workerOpenerRef.current) {
+        workerOpenerRef.current = opener;
+      }
+
+      if (isPhoneRef.current && !wasOpen) {
+        const cleanUrl = `${window.location.pathname || "/"}${window.location.search || ""}`;
+        window.history.pushState({ aswWorkerView: true, role }, "", cleanUrl);
+        workerPushedHistoryRef.current = true;
+      }
+
+      selectedRoleRef.current = role;
+      setSelectedRole(role);
+      workerViewRoleRef.current = role;
+      setWorkerViewRole(role);
+
+      // Immediately clear previous worker data so stale data is never shown.
+      stopWorkerPolling();
+      workerFinishedKeyRef.current = null;
+      setWorkerDetail(null);
+      setWorkerDetailError(null);
+      setWorkerDetailLoading(true);
+
+      void pollOnce(true);
+      void pollWorkerDetail(liveMissionId, role, true);
+    },
+    [pollOnce, pollWorkerDetail, stopWorkerPolling],
+  );
 
   const closeDiff = useCallback(() => {
     diffRequestIdRef.current += 1;
@@ -508,16 +786,14 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     selectedRoleRef.current = null;
     setSelectedMission(missionId);
     setSelectedRole(null);
+    closeWorkerViewInternal(false);
+    workerPushedHistoryRef.current = false;
     closeDiff();
     setNotice(null);
+    setPollError(null);
+    setConnection("connecting");
     setConfirmHeaderAbortTarget(null);
     setHeaderAbortReason("");
-    void pollOnce(true);
-  }
-
-  function handleSelectRole(role: string) {
-    selectedRoleRef.current = role;
-    setSelectedRole(role);
     void pollOnce(true);
   }
 
@@ -1148,7 +1424,6 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         ...(evidence ? { evidence } : {}),
       });
       if (!mountedRef.current) return false;
-      // Clear only this exact (missionId, itemId) draft on success.
       setChecklistDraftsByKey((prev) => {
         if (!prev[scopeKey]) return prev;
         const next = { ...prev };
@@ -1214,10 +1489,13 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     void fetchDiff(missionId, role, task?.id ?? null);
   }
 
-  async function handleCopySessionLink(): Promise<boolean> {
-    if (!token) {
-      return false;
-    }
+  const getPrivateSessionLink = useCallback((): string | null => {
+    if (!token) return null;
+    return buildPrivateSessionLink(token);
+  }, [token]);
+
+  const handleCopySessionLink = useCallback(async (): Promise<boolean> => {
+    if (!token) return false;
     const url = buildPrivateSessionLink(token);
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -1225,16 +1503,18 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         return true;
       }
     } catch {
-      // Fallback below
+      // Fallback handled by CopySessionLinkControl
     }
     return false;
-  }
+  }, [token]);
 
   function handleMissionStarted(response: StartResponse) {
     selectedMissionRef.current = response.mission;
     selectedRoleRef.current = null;
     setSelectedMission(response.mission);
     setSelectedRole(null);
+    closeWorkerViewInternal(false);
+    workerPushedHistoryRef.current = false;
     setSection("tasks");
     closeDiff();
     setConfirmHeaderAbortTarget(null);
@@ -1247,9 +1527,15 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     void pollOnce(true);
   }
 
-  const snapshot = snapshotRecord?.snapshot ?? null;
+  const snapshotMatchesSelection =
+    snapshotRecord !== null &&
+    (selectedMission === "" || snapshotRecord.requestedMission === selectedMission);
+
+  const snapshot = snapshotMatchesSelection ? snapshotRecord.snapshot : null;
   const mission = snapshot?.kind === "mission" ? snapshot : null;
   const missionId = mission?.mission_id ?? null;
+
+  const stale = connection === "stale" || connection === "disconnected";
 
   const missionActive = isMissionActionable(
     mission,
@@ -1258,13 +1544,15 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     sessionExpired,
   );
 
-  const headerAbortValid = isConfirmationTargetValid(
-    confirmHeaderAbortTarget,
-    missionId,
-    missionActive,
-    null,
-    null,
-  );
+  const headerAbortValid =
+    !stale &&
+    isConfirmationTargetValid(
+      confirmHeaderAbortTarget,
+      missionId,
+      missionActive,
+      null,
+      null,
+    );
 
   useEffect(() => {
     if (confirmHeaderAbortTarget !== null && !headerAbortValid) {
@@ -1279,6 +1567,13 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       headerAbortTriggerRef.current?.focus();
     }
   }, [confirmHeaderAbortTarget]);
+
+  const characters = useMemo(() => {
+    if (!missionId || !mission) {
+      return new Map();
+    }
+    return assignMissionCharacters(missionId, mission.tasks, mission.lead);
+  }, [missionId, mission]);
 
   const missionExpandedTaskIds = useMemo<Readonly<Record<string, true>>>(() => {
     if (!missionId) return {};
@@ -1338,7 +1633,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     return <NoTokenScreen expired={sessionExpired} />;
   }
 
-  const history = snapshot ? snapshot.history : [];
+  const history = snapshotRecord ? snapshotRecord.snapshot.history : [];
   const finishError = missionId ? (finishErrorByMission[missionId] ?? null) : null;
   const finishingCurrent = missionId !== null && Boolean(finishingByMission[missionId]);
   const abortingCurrent = missionId !== null && Boolean(abortingByMission[missionId]);
@@ -1354,7 +1649,51 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
   const gatesSummary =
     mission && mission.gates.length > 0 ? `${gatesPassed}/${mission.gates.length}` : "";
 
-  const effectiveSelectedRole = selectedRole ?? mission?.selected ?? null;
+  const activeMissionStatus = mission
+    ? mission.aborted
+      ? "aborted"
+      : mission.mode === "finished"
+        ? "finished"
+        : "active"
+    : null;
+
+  const effectiveSelectedRole = workerViewRole ?? selectedRole ?? mission?.selected ?? null;
+  const inspectorOpen = workerViewRole !== null && mission !== null;
+  const escapeDisabled = diffTarget !== null || newSwarmOpen || mobileMenuOpen;
+
+  const renderWorkerView = () =>
+    mission && missionId ? (
+      <WorkerView
+        missionId={missionId}
+        inspectorOpen={inspectorOpen}
+        isPhone={isPhone}
+        escapeDisabled={escapeDisabled}
+        displayedRole={effectiveSelectedRole}
+        outputRole={mission.selected}
+        tasks={mission.tasks}
+        workers={mission.workers}
+        lead={mission.lead}
+        output={mission.output}
+        nextAction={mission.next_action}
+        missionActive={missionActive}
+        stale={stale}
+        reaping={reapingRoleForCurrent !== null}
+        characters={characters}
+        detail={workerDetail}
+        detailLoading={workerDetailLoading}
+        detailError={workerDetailError}
+        onRetryDetail={() => {
+          if (missionId && workerViewRole) {
+            void pollWorkerDetail(missionId, workerViewRole, true);
+          }
+        }}
+        onOpenWorker={handleOpenWorker}
+        onCloseInspector={handleCloseWorkerView}
+        onViewDiff={(role) => handleOpenDiff(missionId, role)}
+        onReapRole={(target, reason) => handleReapRole(target, reason)}
+        onStopLead={(target, reason) => handleStopLead(target, reason)}
+      />
+    ) : null;
 
   return (
     <div className="app-shell">
@@ -1365,7 +1704,10 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         history={history}
         selectedMission={selectedMission}
         activeMissionId={missionId}
+        activeMissionStatus={activeMissionStatus}
         onSelectMission={handleSelectMission}
+        onCopySessionLink={handleCopySessionLink}
+        getPrivateSessionLink={getPrivateSessionLink}
         reviewCount={reviewCount}
         agentCount={agentCount}
         branchCount={branchCount}
@@ -1373,18 +1715,20 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         isMobile={isMobile}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
-        returnFocusRef={menuButtonRef}
       />
 
-      <div className="workspace-main">
+      <div className="workspace-main" inert={isMobile && mobileMenuOpen}>
         <TopBar
           project={setup?.project ?? ""}
           section={section}
           connection={connection}
+          lastUpdatedAt={lastUpdatedAt}
           search={search}
           onSearchChange={setSearch}
           onCopySessionLink={handleCopySessionLink}
+          getPrivateSessionLink={getPrivateSessionLink}
           canFinish={missionActive}
+          finishDisabled={stale}
           finishing={finishingCurrent}
           onFinishMission={() => {
             if (missionId) {
@@ -1394,7 +1738,6 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
           onOpenNewSwarm={() => setNewSwarmOpen(true)}
           mobileMenuOpen={mobileMenuOpen}
           onToggleMobileMenu={() => setMobileMenuOpen((prev) => !prev)}
-          menuButtonRef={menuButtonRef}
         />
 
         <main className="page-body">
@@ -1412,7 +1755,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
               finishError={finishError}
               missionActive={missionActive}
               finishing={finishingCurrent}
-              disabled={abortingCurrent}
+              disabled={abortingCurrent || stale}
               onAllowPathsAndFinish={(paths) => void handleFinishMission(missionId, paths)}
               onOpenGates={() => setSection("gates")}
             />
@@ -1437,15 +1780,19 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
 
           {!setupError && pollError && !snapshot && (
             <ErrorStateScreen
-              title="Disconnected from dashboard"
+              title={selectedMission ? `Could not load mission ${selectedMission}` : "Disconnected from dashboard"}
               message={pollError}
-              onRetry={() => void pollOnce()}
+              onRetry={() => void pollOnce(true)}
             />
           )}
 
           {!setupError && !pollError && !snapshot && (
-            <section className="state-screen" aria-label="Loading">
-              <p className="text-secondary">Loading mission cockpit...</p>
+            <section className="state-screen" aria-label="Loading" aria-busy="true">
+              <p className="text-secondary">
+                {selectedMission
+                  ? `Loading mission ${selectedMission}...`
+                  : "Loading mission cockpit..."}
+              </p>
             </section>
           )}
 
@@ -1501,7 +1848,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                       onClick={() =>
                         setConfirmHeaderAbortTarget({ kind: "abort", mission: missionId })
                       }
-                      disabled={abortingCurrent}
+                      disabled={abortingCurrent || stale}
                     >
                       Abort mission
                     </button>
@@ -1552,7 +1899,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                 </div>
               )}
 
-              <MetricsStrip kpis={mission.kpis} />
+              {section === "tasks" && <MetricsStrip kpis={mission.kpis} />}
 
               {section === "tasks" && (
                 <div className="cockpit-grid">
@@ -1569,11 +1916,14 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                       checklistDrafts={missionChecklistDrafts}
                       busyByTask={missionBusyByTask}
                       missionActive={missionActive}
+                      stale={stale}
                       options={options}
                       search={search}
+                      characters={characters}
                       focusRequest={pendingTaskFocus}
                       onClearFocusRequest={clearPendingTaskFocus}
                       onToggleTask={(task) => handleToggleTask(missionId, task)}
+                      onOpenWorker={handleOpenWorker}
                       onUpdateDraft={(taskId, updater) =>
                         handleUpdateDraft(missionId, taskId, updater)
                       }
@@ -1592,72 +1942,76 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                   </div>
 
                   <div className="cockpit-rail">
-                    <LiveAgentCard
-                      missionId={missionId}
-                      selectedRole={effectiveSelectedRole}
-                      outputRole={mission.selected}
-                      tasks={mission.tasks}
-                      workers={mission.workers}
-                      lead={mission.lead}
-                      output={mission.output}
-                      nextAction={mission.next_action}
-                      missionActive={missionActive}
-                      reaping={reapingRoleForCurrent !== null}
-                      onSelectRole={handleSelectRole}
-                      onReapRole={(target, reason) => handleReapRole(target, reason)}
-                      onStopLead={(target, reason) => handleStopLead(target, reason)}
-                    />
+                    {renderWorkerView()}
                     <WaitBreakdownCard rows={mission.wait_by_author} />
                     <ActivityFeedCard
                       decisions={mission.decisions}
                       gates={mission.gates}
                       events={mission.events}
                       search={search}
+                      onOpenGates={() => setSection("gates")}
+                      onOpenWorker={handleOpenWorker}
                     />
                   </div>
                 </div>
               )}
 
-              {section === "agents" && (
-                <AgentsView
-                  mission={mission}
-                  missionActive={missionActive}
-                  reapingRole={reapingRoleForCurrent}
-                  onInspectAgent={(role) => {
-                    handleSelectRole(role);
-                    setSection("tasks");
-                  }}
-                  onViewDiff={(role) => handleOpenDiff(missionId, role)}
-                  onReapRole={(target, reason) => handleReapRole(target, reason)}
-                  onStopLead={(target, reason) => handleStopLead(target, reason)}
-                />
-              )}
+              {section !== "tasks" && (
+                <div className={inspectorOpen && !isPhone ? "cockpit-grid" : undefined}>
+                  <div className={inspectorOpen && !isPhone ? "cockpit-primary" : undefined}>
+                    {section === "agents" && (
+                      <AgentsView
+                        mission={mission}
+                        missionActive={missionActive}
+                        stale={stale}
+                        search={search}
+                        characters={characters}
+                        reapingRole={reapingRoleForCurrent}
+                        onInspectAgent={handleOpenWorker}
+                        onViewDiff={(role) => handleOpenDiff(missionId, role)}
+                        onReapRole={(target, reason) => handleReapRole(target, reason)}
+                        onStopLead={(target, reason) => handleStopLead(target, reason)}
+                      />
+                    )}
 
-              {section === "codebase" && (
-                <CodebaseView
-                  setup={setup}
-                  mission={mission}
-                  onViewDiff={(role) => handleOpenDiff(missionId, role)}
-                />
-              )}
+                    {section === "codebase" && (
+                      <CodebaseView
+                        setup={setup}
+                        mission={mission}
+                        search={search}
+                        characters={characters}
+                        onInspectAgent={handleOpenWorker}
+                        onViewDiff={(role) => handleOpenDiff(missionId, role)}
+                      />
+                    )}
 
-              {section === "gates" && (
-                <GatesView
-                  mission={mission}
-                  missionActive={missionActive}
-                  finishing={finishingCurrent}
-                  aborting={abortingCurrent}
-                  resolvingId={resolvingIdForCurrent}
-                  finishError={finishError}
-                  checklistDrafts={missionChecklistDrafts}
-                  onUpdateChecklistDraft={(itemId, patch) =>
-                    handleUpdateChecklistDraft(missionId, itemId, patch)
-                  }
-                  onFinish={() => void handleFinishMission(missionId)}
-                  onAllowPathsAndFinish={(paths) => void handleFinishMission(missionId, paths)}
-                  onAbort={(target, reason) => handleAbortMission(target, reason)}
-                  onResolveItem={(mId, id, why, ev) => handleResolveItem(mId, id, why, ev)}
-                />
+                    {section === "gates" && (
+                      <GatesView
+                        mission={mission}
+                        missionActive={missionActive}
+                        stale={stale}
+                        finishing={finishingCurrent}
+                        aborting={abortingCurrent}
+                        resolvingId={resolvingIdForCurrent}
+                        finishError={finishError}
+                        checklistDrafts={missionChecklistDrafts}
+                        onUpdateChecklistDraft={(itemId, patch) =>
+                          handleUpdateChecklistDraft(missionId, itemId, patch)
+                        }
+                        onFinish={() => void handleFinishMission(missionId)}
+                        onAllowPathsAndFinish={(paths) => void handleFinishMission(missionId, paths)}
+                        onAbort={(target, reason) => handleAbortMission(target, reason)}
+                        onResolveItem={(mId, id, why, ev) => handleResolveItem(mId, id, why, ev)}
+                      />
+                    )}
+                  </div>
+
+                  {inspectorOpen && (
+                    <div className={isPhone ? undefined : "cockpit-rail"}>
+                      {renderWorkerView()}
+                    </div>
+                  )}
+                </div>
               )}
             </>
           )}

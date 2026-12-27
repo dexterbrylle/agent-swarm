@@ -63,6 +63,11 @@ export interface BranchStatus {
   readonly changed_files: number;
 }
 
+export interface TaskCurrentStep {
+  readonly kind: string;
+  readonly label: string;
+}
+
 export interface TaskRow {
   readonly id: string;
   readonly kind: TaskKind;
@@ -73,6 +78,7 @@ export interface TaskRow {
   readonly provider: string;
   readonly harness: string;
   readonly model: string;
+  readonly effort: string;
   readonly work_began_s: number | null;
   readonly work_ended_s: number | null;
   readonly wait_began_s: number | null;
@@ -87,6 +93,65 @@ export interface TaskRow {
   readonly branch_status: BranchStatus | null;
   readonly checklist_item_ids: readonly string[];
   readonly approved: boolean;
+  readonly current_step: TaskCurrentStep | null;
+  readonly last_activity_at: string | null;
+  readonly tokens_used: number | null;
+  readonly cost_usd: number | null;
+}
+
+export type WorkerStepKind = "command" | "read" | "edit" | "search" | "message" | "tool" | "error";
+export type WorkerStepStatus = "running" | "ok" | "failed" | "unknown";
+
+export interface WorkerStep {
+  readonly id: string;
+  readonly kind: WorkerStepKind;
+  readonly label: string;
+  readonly detail: string;
+  readonly status: WorkerStepStatus;
+  readonly duration_s: number | null;
+}
+
+export interface WorkerCounts {
+  readonly command: number;
+  readonly read: number;
+  readonly edit: number;
+  readonly search: number;
+  readonly message: number;
+  readonly tool: number;
+  readonly error: number;
+}
+
+export interface WorkerFileRef {
+  readonly path: string;
+  readonly action: "read" | "edit";
+  readonly count: number;
+}
+
+export interface WorkerDetail {
+  readonly mission: string;
+  readonly role: string;
+  readonly launch: string | null;
+  readonly kind: "worker" | "lead";
+  readonly harness: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly effort: string;
+  readonly state: string;
+  readonly lane: TaskLane;
+  readonly running: boolean;
+  readonly started_at: string | null;
+  readonly ended_at: string | null;
+  readonly last_activity_at: string | null;
+  readonly tokens_used: number | null;
+  readonly cost_usd: number | null;
+  readonly task: string;
+  readonly task_truncated: boolean;
+  readonly current: WorkerStep | null;
+  readonly steps: readonly WorkerStep[];
+  readonly steps_truncated: boolean;
+  readonly counts: WorkerCounts;
+  readonly files: readonly WorkerFileRef[];
+  readonly notice: string;
 }
 
 export interface KpiWaitingOnYou {
@@ -385,4 +450,4 @@ export interface FinishErrorInfo {
 
 export type SidebarSection = "tasks" | "agents" | "codebase" | "gates";
 export type ViewMode = "timeline" | "board";
-export type ConnectionState = "connecting" | "live" | "disconnected";
+export type ConnectionState = "connecting" | "live" | "stale" | "disconnected";

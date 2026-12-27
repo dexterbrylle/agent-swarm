@@ -37,6 +37,7 @@ export function ConfirmInline({
       onKeyDown={(e) => {
         if (e.key === "Escape" && !busy) {
           e.preventDefault();
+          e.stopPropagation();
           onCancel();
         }
       }}

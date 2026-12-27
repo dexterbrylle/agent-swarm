@@ -7,27 +7,8 @@ interface ActivityFeedCardProps {
   readonly gates: readonly GateStatus[];
   readonly events: readonly EventEntry[];
   readonly search: string;
-}
-
-const GATE_LABELS: Readonly<Record<string, string>> = {
-  G1: "Liveness",
-  G2: "Coverage",
-  G3: "Integrity",
-  G4: "Evidence",
-};
-
-function gateToneClass(status: string): string {
-  const lower = status.toLowerCase();
-  if (lower === "ok" || lower === "pass") {
-    return "pill pill-lime";
-  }
-  if (lower === "block" || lower === "fail") {
-    return "pill pill-red";
-  }
-  if (lower === "pending") {
-    return "pill pill-amber";
-  }
-  return "pill";
+  readonly onOpenGates: () => void;
+  readonly onOpenWorker: (role: string, opener: HTMLButtonElement | null) => void;
 }
 
 function decisionToneClass(result: string): string {
@@ -44,7 +25,14 @@ function decisionToneClass(result: string): string {
   return "pill";
 }
 
-export function ActivityFeedCard({ decisions, gates, events, search }: ActivityFeedCardProps) {
+export function ActivityFeedCard({
+  decisions,
+  gates,
+  events,
+  search,
+  onOpenGates,
+  onOpenWorker,
+}: ActivityFeedCardProps) {
   const [tab, setTab] = useState<"decisions" | "events">("decisions");
   const query = search.trim().toLowerCase();
 
@@ -59,7 +47,9 @@ export function ActivityFeedCard({ decisions, gates, events, search }: ActivityF
         `${e.role_name} ${e.kind} ${e.summary}`.toLowerCase().includes(query),
       )
     : events
-  ).slice().reverse();
+  )
+    .slice()
+    .reverse();
 
   const passedCount = gates.filter((g) => g.status.toLowerCase() === "ok").length;
 
@@ -70,9 +60,13 @@ export function ActivityFeedCard({ decisions, gates, events, search }: ActivityF
           <h2 id="activity-feed-heading" className="panel-title">
             Activity
           </h2>
-          <span className="panel-meta">
+          <button
+            type="button"
+            className="pill pill-button"
+            onClick={onOpenGates}
+          >
             {passedCount}/{gates.length} gates
-          </span>
+          </button>
         </div>
         <div className="segmented" role="group" aria-label="Activity view">
           <button
@@ -92,44 +86,39 @@ export function ActivityFeedCard({ decisions, gates, events, search }: ActivityF
         </div>
       </div>
 
-      {gates.length > 0 && (
-        <div aria-label="Gate summary" style={{ borderBottom: "1px solid var(--border-subtle)" }}>
-          {gates.map((gate) => (
-            <div key={gate.id} className="gate-row">
-              <span>
-                <span className="mono">{gate.id}</span>{" "}
-                <span className="text-secondary">{GATE_LABELS[gate.id] ?? ""}</span>
-              </span>
-              <span className={gateToneClass(gate.status)}>{gate.status}</span>
-            </div>
-          ))}
-        </div>
-      )}
-
       {tab === "decisions" ? (
         <div className="feed-list">
           {filteredDecisions.length === 0 ? (
             <div className="feed-item text-muted">No decisions recorded yet.</div>
           ) : (
-            filteredDecisions.map((entry, idx) => (
-              <div key={`${entry.timestamp}-${entry.role}-${idx}`} className="feed-item">
-                <div className="feed-item-head">
-                  <span>
-                    <strong>{entry.role || "lead"}</strong>{" "}
-                    <span className="text-secondary">{entry.what}</span>
-                  </span>
-                  {entry.result && (
-                    <span className={decisionToneClass(entry.result)}>{entry.result}</span>
-                  )}
+            filteredDecisions.map((entry, idx) => {
+              const role = entry.role || "lead";
+              return (
+                <div key={`${entry.timestamp}-${entry.role}-${idx}`} className="feed-item">
+                  <div className="feed-item-head">
+                    <span>
+                      <button
+                        type="button"
+                        className="worker-link-btn"
+                        onClick={(e) => onOpenWorker(role, e.currentTarget)}
+                      >
+                        {role}
+                      </button>{" "}
+                      <span className="text-secondary">{entry.what}</span>
+                    </span>
+                    {entry.result && (
+                      <span className={decisionToneClass(entry.result)}>{entry.result}</span>
+                    )}
+                  </div>
+                  {entry.why && <p className="text-secondary">{entry.why}</p>}
+                  <LocalTime
+                    value={entry.timestamp}
+                    className="text-muted mono"
+                    style={{ fontSize: "11px" }}
+                  />
                 </div>
-                {entry.why && <p className="text-secondary">{entry.why}</p>}
-                <LocalTime
-                  value={entry.timestamp}
-                  className="text-muted mono"
-                  style={{ fontSize: "11px" }}
-                />
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       ) : (
@@ -137,22 +126,31 @@ export function ActivityFeedCard({ decisions, gates, events, search }: ActivityF
           {filteredEvents.length === 0 ? (
             <div className="feed-item text-muted">No events recorded yet.</div>
           ) : (
-            filteredEvents.slice(0, 60).map((ev, idx) => (
-              <div key={`${ev.timestamp}-${ev.role_name}-${ev.kind}-${idx}`} className="feed-item">
-                <div className="feed-item-head">
-                  <span>
-                    <strong>{ev.role_name || "lead"}</strong>{" "}
-                    <span className="mono text-muted">{ev.kind}</span>
-                  </span>
-                  <LocalTime
-                    value={ev.timestamp}
-                    className="text-muted mono"
-                    style={{ fontSize: "11px" }}
-                  />
+            filteredEvents.slice(0, 60).map((ev, idx) => {
+              const role = ev.role_name || "lead";
+              return (
+                <div key={`${ev.timestamp}-${ev.role_name}-${ev.kind}-${idx}`} className="feed-item">
+                  <div className="feed-item-head">
+                    <span>
+                      <button
+                        type="button"
+                        className="worker-link-btn"
+                        onClick={(e) => onOpenWorker(role, e.currentTarget)}
+                      >
+                        {role}
+                      </button>{" "}
+                      <span className="mono text-muted">{ev.kind}</span>
+                    </span>
+                    <LocalTime
+                      value={ev.timestamp}
+                      className="text-muted mono"
+                      style={{ fontSize: "11px" }}
+                    />
+                  </div>
+                  {ev.summary && <p className="text-secondary">{ev.summary}</p>}
                 </div>
-                {ev.summary && <p className="text-secondary">{ev.summary}</p>}
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}

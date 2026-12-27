@@ -23,7 +23,7 @@ export function ExpandableText({
 
   useEffect(() => {
     setExpanded(false);
-  }, [resetKey, text]);
+  }, [resetKey]);
 
   useLayoutEffect(() => {
     const el = textRef.current;

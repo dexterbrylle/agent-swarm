@@ -1,5 +1,18 @@
-import { useEffect, useRef, useState } from "react";
-import { computeTimelineSpan, describeTaskTiming, formatDuration, type ReapWorkerTarget } from "../format";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  fallbackCharacter,
+  poseForState,
+  type AssignedCharacter,
+} from "../characters";
+import {
+  computeTimelineSpan,
+  describeTaskTiming,
+  formatCost,
+  formatDuration,
+  formatRelativeTime,
+  formatTokens,
+  type ReapWorkerTarget,
+} from "../format";
 import type {
   ChecklistResolutionDraft,
   TaskLane,
@@ -7,6 +20,7 @@ import type {
   ViewMode,
   WorkerOption,
 } from "../types";
+import { Character } from "./Character";
 import { InlineReviewCard, type ReviewDraft } from "./InlineReviewCard";
 
 export interface TaskFocusRequest {
@@ -27,11 +41,14 @@ interface TaskTimelineProps {
   readonly checklistDrafts: Readonly<Record<string, ChecklistResolutionDraft>>;
   readonly busyByTask: Readonly<Record<string, "approve" | "request-changes" | "reap" | "resolve">>;
   readonly missionActive: boolean;
+  readonly stale: boolean;
   readonly options: readonly WorkerOption[];
   readonly search: string;
+  readonly characters: ReadonlyMap<string, AssignedCharacter>;
   readonly focusRequest: TaskFocusRequest | null;
   readonly onClearFocusRequest: () => void;
   readonly onToggleTask: (task: TaskRow) => void;
+  readonly onOpenWorker: (role: string, opener: HTMLButtonElement | null) => void;
   readonly onUpdateDraft: (taskId: string, updater: (prev: ReviewDraft) => ReviewDraft) => void;
   readonly onUpdateChecklistDraft: (
     itemId: string,
@@ -67,30 +84,40 @@ const LANE_EMPTY_TEXT: Readonly<Record<TaskLane, string>> = {
 };
 
 function laneSummary(lane: TaskLane, count: number): string {
-  if (count === 0) {
-    return "";
-  }
-  if (lane === "review") {
-    return `${count} waiting on you`;
-  }
-  if (lane === "in_progress") {
-    return `${count} running`;
-  }
-  if (lane === "todo") {
-    return `${count} open`;
-  }
+  if (count === 0) return "";
+  if (lane === "review") return `${count} waiting on you`;
+  if (lane === "in_progress") return `${count} running`;
+  if (lane === "todo") return `${count} open`;
   return `${count} settled`;
 }
 
 function verdictBadgeClass(verdict: string): string {
   const upper = verdict.toUpperCase();
-  if (upper === "PASS") {
-    return "pill pill-lime";
-  }
-  if (upper === "BLOCKED" || upper === "ISSUES") {
-    return "pill pill-red";
-  }
+  if (upper === "PASS") return "pill pill-lime";
+  if (upper === "BLOCKED" || upper === "ISSUES") return "pill pill-red";
   return "pill";
+}
+
+function formatLabeledTime(task: TaskRow): { text: string; className: string } {
+  if (task.lane === "review" && task.wait_s > 0) {
+    return { text: `${formatDuration(task.wait_s)} wait`, className: "text-amber" };
+  }
+  if (task.work_s > 0) {
+    return {
+      text: `${formatDuration(task.work_s)} work`,
+      className: task.lane === "in_progress" ? "text-lime" : "text-secondary",
+    };
+  }
+  if (task.wait_s > 0) {
+    return { text: `${formatDuration(task.wait_s)} wait`, className: "text-secondary" };
+  }
+  return { text: "—", className: "text-secondary" };
+}
+
+interface FocusedRowControl {
+  readonly taskId: string;
+  readonly control: "expand" | "worker";
+  readonly lane: TaskLane;
 }
 
 export function TaskTimeline({
@@ -105,11 +132,14 @@ export function TaskTimeline({
   checklistDrafts,
   busyByTask,
   missionActive,
+  stale,
   options,
   search,
+  characters,
   focusRequest,
   onClearFocusRequest,
   onToggleTask,
+  onOpenWorker,
   onUpdateDraft,
   onUpdateChecklistDraft,
   onAcknowledgeChanges,
@@ -126,13 +156,16 @@ export function TaskTimeline({
     done: false,
   });
   const headingRef = useRef<HTMLHeadingElement | null>(null);
-  const rowButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const expandButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const workerButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const focusedRowRef = useRef<FocusedRowControl | null>(null);
+  const prevLanesRef = useRef<Map<string, TaskLane>>(new Map());
 
   useEffect(() => {
     if (!focusRequest || focusRequest.missionId !== missionId) {
       return;
     }
-    const targetButton = rowButtonRefs.current.get(focusRequest.taskId);
+    const targetButton = expandButtonRefs.current.get(focusRequest.taskId);
     if (targetButton && targetButton.isConnected) {
       targetButton.focus();
     } else {
@@ -141,18 +174,45 @@ export function TaskTimeline({
     onClearFocusRequest();
   }, [focusRequest, missionId, tasks, viewMode, onClearFocusRequest]);
 
-  function registerRowButton(taskId: string, el: HTMLButtonElement | null) {
-    if (el) {
-      rowButtonRefs.current.set(taskId, el);
-    } else {
-      rowButtonRefs.current.delete(taskId);
+  // Restore focus when a focused row remounts after changing lane (audit fix #6).
+  useLayoutEffect(() => {
+    const prevLanes = prevLanesRef.current;
+    const focused = focusedRowRef.current;
+    if (focused) {
+      const task = tasks.find((t) => t.id === focused.taskId);
+      const prevLane = prevLanes.get(focused.taskId);
+      if (task && prevLane && prevLane !== task.lane) {
+        const active = document.activeElement;
+        if (!active || active === document.body) {
+          const map = focused.control === "worker" ? workerButtonRefs.current : expandButtonRefs.current;
+          const btn = map.get(task.id);
+          if (btn && btn.isConnected) {
+            btn.focus();
+            focusedRowRef.current = { ...focused, lane: task.lane };
+          }
+        }
+      }
     }
+    const nextLanes = new Map<string, TaskLane>();
+    for (const task of tasks) {
+      nextLanes.set(task.id, task.lane);
+    }
+    prevLanesRef.current = nextLanes;
+  }, [tasks, viewMode]);
+
+  function registerButton(
+    map: Map<string, HTMLButtonElement>,
+    taskId: string,
+    el: HTMLButtonElement | null,
+  ) {
+    if (el) map.set(taskId, el);
+    else map.delete(taskId);
   }
 
   const query = search.trim().toLowerCase();
   const visibleTasks = query
     ? tasks.filter((t) =>
-        `${t.title} ${t.role ?? ""} ${t.provider} ${t.model} ${t.state} ${t.summary}`
+        `${t.title} ${t.role ?? ""} ${t.provider} ${t.model} ${t.state} ${t.summary} ${t.current_step?.label ?? ""}`
           .toLowerCase()
           .includes(query),
       )
@@ -170,6 +230,14 @@ export function TaskTimeline({
 
   function toggleLane(lane: TaskLane) {
     setCollapsed((prev) => ({ ...prev, [lane]: !prev[lane] }));
+  }
+
+  function getChar(task: TaskRow): AssignedCharacter {
+    const role = task.role ?? task.id;
+    return (
+      characters.get(role) ??
+      fallbackCharacter(missionId, role, task.harness, task.kind === "lead" ? "lead" : "worker")
+    );
   }
 
   const axisSeconds = Math.max(totalSeconds, 1);
@@ -230,13 +298,13 @@ export function TaskTimeline({
         <div>
           <div className="timeline-axis" aria-hidden="true">
             <span>Task</span>
-            <span className="timeline-axis-author">Author</span>
+            <span className="timeline-axis-author">Worker</span>
             <div className="timeline-axis-ticks">
               <span>0s</span>
               <span>{formatDuration(axisSeconds / 2)}</span>
               <span className="timeline-axis-now">Now</span>
             </div>
-            <span className="timeline-axis-right">Wait / time</span>
+            <span className="timeline-axis-right">Time</span>
           </div>
 
           {LANE_META.map(({ id, label }) => {
@@ -287,95 +355,148 @@ export function TaskTimeline({
                     const draft = drafts[task.id];
                     const span = computeTimelineSpan(task, axisSeconds);
                     const timingText = describeTaskTiming(task);
-                    const rightMetric =
-                      task.lane === "review" && task.wait_s > 0
-                        ? formatDuration(task.wait_s)
-                        : task.work_s > 0
-                          ? formatDuration(task.work_s)
-                          : task.wait_s > 0
-                            ? formatDuration(task.wait_s)
-                            : "—";
+                    const rightMetric = formatLabeledTime(task);
                     const authorLabel = task.role ?? (task.kind === "checklist" ? "Checklist" : task.kind);
+                    const isWorker = task.kind === "worker" || task.kind === "lead";
+                    const workerRole = isWorker ? (task.role ?? (task.kind === "lead" ? "lead" : task.id)) : null;
+                    const stateLabel = task.state || label;
+                    const accessibleName = [
+                      task.title,
+                      authorLabel,
+                      label,
+                      stateLabel,
+                      task.verdict ? task.verdict : "",
+                      timingText,
+                    ]
+                      .filter(Boolean)
+                      .join(", ");
+
+                    const detailBits: string[] = [];
+                    if (isWorker) {
+                      if (task.last_activity_at) {
+                        detailBits.push(formatRelativeTime(task.last_activity_at));
+                      }
+                      detailBits.push(`${formatTokens(task.tokens_used)} tok`);
+                      detailBits.push(formatCost(task.cost_usd));
+                    }
+
+                    const char = isWorker ? getChar(task) : null;
+                    const pose = poseForState(task.state, {
+                      running: task.lane === "in_progress",
+                      approved: task.approved,
+                      verdict: task.verdict,
+                    });
 
                     return (
                       <div
                         key={task.id}
                         className={`timeline-row-wrap${isExpanded ? " expanded" : ""}`}
                       >
-                        <button
-                          ref={(el) => registerRowButton(task.id, el)}
-                          type="button"
-                          className="timeline-row"
-                          aria-expanded={isExpanded}
-                          aria-current={task.role !== null && selectedRole === task.role ? "true" : undefined}
-                          aria-label={`${task.title}, ${authorLabel}, ${label}, ${timingText}`}
-                          onClick={() => onToggleTask(task)}
-                        >
-                          <span className="row-title-col">
-                            <span className="row-title-head">
-                              <span className="row-title">{task.title}</span>
-                              {task.lane === "review" && task.verdict && (
-                                <span className={`verdict-badge ${verdictBadgeClass(task.verdict)}`}>
-                                  {task.verdict}
+                        <div className="timeline-row-shell">
+                          <button
+                            ref={(el) => registerButton(expandButtonRefs.current, task.id, el)}
+                            type="button"
+                            className="timeline-row-main"
+                            aria-expanded={isExpanded}
+                            aria-current={task.role !== null && selectedRole === task.role ? "true" : undefined}
+                            aria-label={accessibleName}
+                            onFocus={() => {
+                              focusedRowRef.current = { taskId: task.id, control: "expand", lane: task.lane };
+                            }}
+                            onBlur={(e) => {
+                              if (!e.currentTarget.closest(".lane-group")?.contains(e.relatedTarget as Node | null)) {
+                                focusedRowRef.current = null;
+                              }
+                            }}
+                            onClick={() => onToggleTask(task)}
+                          >
+                            <span className="row-title-col">
+                              <span className="row-title-head">
+                                <span className="row-title">{task.title}</span>
+                                {task.lane === "review" && task.verdict && (
+                                  <span className={`verdict-badge ${verdictBadgeClass(task.verdict)}`}>
+                                    {task.verdict}
+                                  </span>
+                                )}
+                              </span>
+                              <span className="row-sub">
+                                {stateLabel}
+                                {task.lane !== "review" && task.verdict ? ` · ${task.verdict}` : ""}
+                                {" · "}
+                                {timingText}
+                              </span>
+                              {isWorker && (task.current_step?.label || detailBits.length > 0) && (
+                                <span className="row-detail-line">
+                                  {task.current_step?.label && (
+                                    <span className="row-step-ellipsis">{task.current_step.label}</span>
+                                  )}
+                                  {detailBits.length > 0 && (
+                                    <span className="row-metrics-inline">{detailBits.join(" · ")}</span>
+                                  )}
                                 </span>
                               )}
                             </span>
-                            <span className="row-sub">
-                              {task.state || label}
-                              {task.lane !== "review" && task.verdict ? ` · ${task.verdict}` : ""}
-                              {" · "}
-                              {timingText}
-                            </span>
-                          </span>
 
-                          <span className="row-author-col">
-                            <span className="avatar" aria-hidden="true">
-                              {authorLabel.slice(0, 1).toUpperCase()}
+                            <span className="row-track-col" aria-hidden="true">
+                              {task.lane === "todo" && !span.hasWork && !span.hasWait && (
+                                <span className="bar-todo-line" />
+                              )}
+                              {span.hasWork && (
+                                <span
+                                  className={`bar-segment ${task.lane === "done" ? "bar-work-done" : "bar-work"}`}
+                                  style={{
+                                    left: `${span.workLeftPct}%`,
+                                    width: `${span.workWidthPct}%`,
+                                  }}
+                                />
+                              )}
+                              {span.hasWait && (
+                                <span
+                                  className={`bar-segment ${task.lane === "review" ? "bar-wait-review" : "bar-wait-done"}`}
+                                  style={{
+                                    left: `${span.waitLeftPct}%`,
+                                    width: `${span.waitWidthPct}%`,
+                                  }}
+                                />
+                              )}
                             </span>
-                            <span className="row-author-text">
-                              <span className="row-author-name">{authorLabel}</span>
-                              <span className="row-author-provider">
-                                {task.provider || task.model || task.kind}
+
+                            <span className={`row-duration-col ${rightMetric.className}`}>
+                              {rightMetric.text}
+                            </span>
+                          </button>
+
+                          {workerRole && char ? (
+                            <button
+                              ref={(el) => registerButton(workerButtonRefs.current, task.id, el)}
+                              type="button"
+                              className="row-author-btn"
+                              aria-label={`Open worker ${authorLabel}`}
+                              onFocus={() => {
+                                focusedRowRef.current = { taskId: task.id, control: "worker", lane: task.lane };
+                              }}
+                              onClick={(e) => onOpenWorker(workerRole, e.currentTarget)}
+                            >
+                              <Character character={char} pose={pose} size={32} />
+                              <span className="row-author-text">
+                                <span className="row-author-name">{authorLabel}</span>
+                                <span className="row-author-provider">
+                                  {task.provider || task.model || task.kind}
+                                </span>
+                              </span>
+                            </button>
+                          ) : (
+                            <span className="row-author-col">
+                              <span className="avatar" aria-hidden="true">
+                                {authorLabel.slice(0, 1).toUpperCase()}
+                              </span>
+                              <span className="row-author-text">
+                                <span className="row-author-name">{authorLabel}</span>
+                                <span className="row-author-provider">checklist</span>
                               </span>
                             </span>
-                          </span>
-
-                          <span className="row-track-col" aria-hidden="true">
-                            {task.lane === "todo" && !span.hasWork && !span.hasWait && (
-                              <span className="bar-todo-line" />
-                            )}
-                            {span.hasWork && (
-                              <span
-                                className={`bar-segment ${task.lane === "done" ? "bar-work-done" : "bar-work"}`}
-                                style={{
-                                  left: `${span.workLeftPct}%`,
-                                  width: `${span.workWidthPct}%`,
-                                }}
-                              />
-                            )}
-                            {span.hasWait && (
-                              <span
-                                className={`bar-segment ${task.lane === "review" ? "bar-wait-review" : "bar-wait-done"}`}
-                                style={{
-                                  left: `${span.waitLeftPct}%`,
-                                  width: `${span.waitWidthPct}%`,
-                                }}
-                              />
-                            )}
-                          </span>
-
-                          <span
-                            className={`row-duration-col${
-                              task.lane === "review" && task.wait_s > 0
-                                ? " text-amber"
-                                : task.lane === "in_progress"
-                                  ? " text-lime"
-                                  : " text-secondary"
-                            }`}
-                          >
-                            {rightMetric}
-                          </span>
-                        </button>
+                          )}
+                        </div>
 
                         {isExpanded && draft && (
                           <InlineReviewCard
@@ -384,6 +505,7 @@ export function TaskTimeline({
                             draft={draft}
                             checklistDraft={checklistDrafts[task.id] ?? EMPTY_CHECKLIST_DRAFT}
                             missionActive={missionActive}
+                            stale={stale}
                             options={options}
                             busyAction={busyByTask[task.id] ?? null}
                             onUpdateDraft={(updater) => onUpdateDraft(task.id, updater)}
@@ -426,62 +548,96 @@ export function TaskTimeline({
                     laneTasks.map((task) => {
                       const isExpanded = Boolean(expandedTaskIds[task.id]);
                       const draft = drafts[task.id];
+                      const isWorker = task.kind === "worker" || task.kind === "lead";
+                      const workerRole = isWorker ? (task.role ?? (task.kind === "lead" ? "lead" : task.id)) : null;
+                      const authorLabel = task.role ?? "checklist";
+                      const stateLabel = task.state || label;
+                      const char = isWorker ? getChar(task) : null;
+                      const pose = poseForState(task.state, {
+                        running: task.lane === "in_progress",
+                        approved: task.approved,
+                        verdict: task.verdict,
+                      });
+                      const rightMetric = formatLabeledTime(task);
+
                       return (
-                        <div key={task.id}>
-                          <button
-                            ref={(el) => registerRowButton(task.id, el)}
-                            type="button"
-                            className={`board-card${
-                              isExpanded
-                                ? " board-card-expanded"
-                                : id === "review"
-                                  ? " board-card-review"
-                                  : ""
-                            }`}
-                            aria-expanded={isExpanded}
-                            onClick={() => onToggleTask(task)}
-                          >
-                            <span className="board-card-head">
-                              <span className="board-card-title">{task.title}</span>
-                              {id === "review" && task.verdict && (
-                                <span className={`verdict-badge ${verdictBadgeClass(task.verdict)}`}>
-                                  {task.verdict}
+                        <div
+                          key={task.id}
+                          className={`board-card-shell${
+                            isExpanded
+                              ? " board-card-expanded"
+                              : id === "review"
+                                ? " board-card-review"
+                                : ""
+                          }`}
+                        >
+                          <div className="board-card-actions">
+                            <button
+                              ref={(el) => registerButton(expandButtonRefs.current, task.id, el)}
+                              type="button"
+                              className="board-card"
+                              aria-expanded={isExpanded}
+                              aria-label={`${task.title}, ${authorLabel}, ${label}, ${stateLabel}${task.verdict ? `, ${task.verdict}` : ""}, ${describeTaskTiming(task)}`}
+                              onFocus={() => {
+                                focusedRowRef.current = { taskId: task.id, control: "expand", lane: task.lane };
+                              }}
+                              onClick={() => onToggleTask(task)}
+                            >
+                              <span className="board-card-head">
+                                <span className="board-card-title">{task.title}</span>
+                                {id === "review" && task.verdict && (
+                                  <span className={`verdict-badge ${verdictBadgeClass(task.verdict)}`}>
+                                    {task.verdict}
+                                  </span>
+                                )}
+                              </span>
+                              <span className={rightMetric.className} style={{ fontSize: "11px" }}>
+                                {stateLabel} · {rightMetric.text}
+                              </span>
+                              {isWorker && task.current_step?.label && (
+                                <span className="row-step-ellipsis text-secondary" style={{ fontSize: "11px" }}>
+                                  {task.current_step.label}
                                 </span>
                               )}
-                            </span>
-                            <span className="text-secondary" style={{ fontSize: "12px" }}>
-                              {task.role ?? "checklist"}
-                              {task.provider ? ` · ${task.provider}` : ""}
-                            </span>
-                            <span
-                              className={
-                                id === "review" && task.wait_s > 0
-                                  ? "text-amber"
-                                  : id === "in_progress"
-                                    ? "text-lime"
-                                    : "text-muted"
-                              }
-                              style={{ fontSize: "11px" }}
-                            >
-                              {describeTaskTiming(task)}
-                            </span>
-                          </button>
+                              {isWorker && (
+                                <span className="text-muted" style={{ fontSize: "11px" }}>
+                                  {[
+                                    task.last_activity_at ? formatRelativeTime(task.last_activity_at) : null,
+                                    `${formatTokens(task.tokens_used)} tok`,
+                                    formatCost(task.cost_usd),
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </span>
+                              )}
+                            </button>
+
+                            {workerRole && char && (
+                              <button
+                                ref={(el) => registerButton(workerButtonRefs.current, task.id, el)}
+                                type="button"
+                                className="board-worker-btn"
+                                aria-label={`Open worker ${authorLabel}`}
+                                onFocus={() => {
+                                  focusedRowRef.current = { taskId: task.id, control: "worker", lane: task.lane };
+                                }}
+                                onClick={(e) => onOpenWorker(workerRole, e.currentTarget)}
+                              >
+                                <Character character={char} pose={pose} size={32} />
+                                <span>{authorLabel}</span>
+                              </button>
+                            )}
+                          </div>
 
                           {isExpanded && draft && (
-                            <div
-                              style={{
-                                marginTop: "6px",
-                                border: "1px solid var(--border-review)",
-                                borderRadius: "var(--radius-md)",
-                                background: "var(--bg-review)",
-                              }}
-                            >
+                            <div className="board-review-wrap">
                               <InlineReviewCard
                                 missionId={missionId}
                                 task={task}
                                 draft={draft}
                                 checklistDraft={checklistDrafts[task.id] ?? EMPTY_CHECKLIST_DRAFT}
                                 missionActive={missionActive}
+                                stale={stale}
                                 options={options}
                                 busyAction={busyByTask[task.id] ?? null}
                                 onUpdateDraft={(updater) => onUpdateDraft(task.id, updater)}

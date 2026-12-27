@@ -1,6 +1,7 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useRef } from "react";
 import { disambiguateMissionLabels } from "../format";
 import type { SetupInfo, SidebarSection } from "../types";
+import { CopySessionLinkControl } from "./TopBar";
 import { useFocusTrap } from "./useFocusTrap";
 
 interface SidebarProps {
@@ -10,7 +11,10 @@ interface SidebarProps {
   readonly history: readonly string[];
   readonly selectedMission: string;
   readonly activeMissionId: string | null;
+  readonly activeMissionStatus: string | null;
   readonly onSelectMission: (missionId: string) => void;
+  readonly onCopySessionLink: () => Promise<boolean>;
+  readonly getPrivateSessionLink: () => string | null;
   readonly reviewCount: number;
   readonly agentCount: number;
   readonly branchCount: number;
@@ -18,7 +22,6 @@ interface SidebarProps {
   readonly isMobile: boolean;
   readonly mobileOpen: boolean;
   readonly onCloseMobile: () => void;
-  readonly returnFocusRef?: RefObject<HTMLButtonElement | null>;
 }
 
 const NAV_ITEMS: readonly { readonly id: SidebarSection; readonly label: string }[] = [
@@ -35,7 +38,10 @@ export function Sidebar({
   history,
   selectedMission,
   activeMissionId,
+  activeMissionStatus,
   onSelectMission,
+  onCopySessionLink,
+  getPrivateSessionLink,
   reviewCount,
   agentCount,
   branchCount,
@@ -43,33 +49,11 @@ export function Sidebar({
   isMobile,
   mobileOpen,
   onCloseMobile,
-  returnFocusRef,
 }: SidebarProps) {
   const sidebarRef = useRef<HTMLElement | null>(null);
-  const wasMobileOpenRef = useRef(false);
   const isMobileHidden = isMobile && !mobileOpen;
 
   useFocusTrap(isMobile && mobileOpen, sidebarRef, onCloseMobile);
-
-  useEffect(() => {
-    const el = sidebarRef.current;
-    if (!el) {
-      return;
-    }
-    el.inert = isMobileHidden;
-    if (isMobileHidden) {
-      el.setAttribute("inert", "");
-    } else {
-      el.removeAttribute("inert");
-    }
-  }, [isMobileHidden]);
-
-  useEffect(() => {
-    if (wasMobileOpenRef.current && !mobileOpen && isMobile) {
-      returnFocusRef?.current?.focus();
-    }
-    wasMobileOpenRef.current = mobileOpen;
-  }, [mobileOpen, isMobile, returnFocusRef]);
 
   function badgeFor(id: SidebarSection): { text: string; amber: boolean } | null {
     switch (id) {
@@ -85,7 +69,7 @@ export function Sidebar({
   }
 
   const missionIds = Array.from(
-    new Set([selectedMission, ...history].filter((id) => id.length > 0)),
+    new Set([selectedMission, activeMissionId ?? "", ...history].filter((id) => id.length > 0)),
   );
   const missionLabels = disambiguateMissionLabels(missionIds);
   const itemTabIndex = isMobileHidden ? -1 : undefined;
@@ -105,6 +89,7 @@ export function Sidebar({
         className={`sidebar${mobileOpen ? " open" : ""}`}
         aria-label="Workspace navigation"
         aria-hidden={isMobileHidden || undefined}
+        inert={isMobileHidden}
       >
         <div className="sidebar-brand">
           <img src="/scout.svg" alt="" width={22} height={22} />
@@ -114,6 +99,16 @@ export function Sidebar({
               {setup?.project || "Local workspace"}
             </span>
           </div>
+          {isMobile && (
+            <button
+              type="button"
+              className="btn-ghost sidebar-close"
+              tabIndex={itemTabIndex}
+              onClick={onCloseMobile}
+            >
+              Close
+            </button>
+          )}
         </div>
 
         <div className="sidebar-scroll">
@@ -151,21 +146,20 @@ export function Sidebar({
           <div>
             <h2 className="sidebar-group-title">Missions</h2>
             <nav className="sidebar-nav" aria-label="Missions">
-              <button
-                type="button"
-                className="sidebar-item"
-                tabIndex={itemTabIndex}
-                aria-current={selectedMission === "" ? "true" : undefined}
-                onClick={() => {
-                  onSelectMission("");
-                  onCloseMobile();
-                }}
-              >
-                <span className="sidebar-item-label">Current mission</span>
-              </button>
               {missionIds.map((id) => {
-                const isSelected = selectedMission === id || (selectedMission === "" && activeMissionId === id);
+                const isSelected =
+                  selectedMission === id || (selectedMission === "" && activeMissionId === id);
+                const isActiveMission = activeMissionId === id;
                 const display = missionLabels[id] ?? { label: id, disambiguator: null };
+                const statusText = isActiveMission && activeMissionStatus ? activeMissionStatus : null;
+                const dotClass =
+                  statusText === "active"
+                    ? "status-dot status-dot-live"
+                    : statusText === "aborted"
+                      ? "status-dot status-dot-error"
+                      : statusText === "finished"
+                        ? "status-dot"
+                        : "status-dot";
                 return (
                   <button
                     key={id}
@@ -173,13 +167,17 @@ export function Sidebar({
                     className="sidebar-item"
                     tabIndex={itemTabIndex}
                     title={id}
-                    aria-current={isSelected && selectedMission === id ? "true" : undefined}
+                    aria-current={isSelected ? "true" : undefined}
                     onClick={() => {
                       onSelectMission(id);
                       onCloseMobile();
                     }}
                   >
+                    {isActiveMission && <span className={dotClass} aria-hidden="true" />}
                     <span className="sidebar-item-label">{display.label}</span>
+                    {statusText && (
+                      <span className="sidebar-badge">{statusText}</span>
+                    )}
                     {display.disambiguator && (
                       <span className="sidebar-badge mono">{display.disambiguator}</span>
                     )}
@@ -192,6 +190,14 @@ export function Sidebar({
                 </p>
               )}
             </nav>
+          </div>
+
+          <div className="sidebar-mobile-link">
+            <CopySessionLinkControl
+              onCopySessionLink={onCopySessionLink}
+              getPrivateSessionLink={getPrivateSessionLink}
+              tabIndex={itemTabIndex}
+            />
           </div>
         </div>
 

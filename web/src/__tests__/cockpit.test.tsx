@@ -13,6 +13,7 @@ import {
   makeReviewTaskFixture,
   makeRunningTaskFixture,
   makeSetupFixture,
+  makeWorkerDetailFixture,
 } from "./fixtures";
 
 function createMockClient(overrides: Partial<ApiClient> = {}): ApiClient {
@@ -20,6 +21,9 @@ function createMockClient(overrides: Partial<ApiClient> = {}): ApiClient {
     getSetup: vi.fn(async () => makeSetupFixture()),
     getOptions: vi.fn(async () => makeOptionsFixture()),
     getWatch: vi.fn(async () => makeMissionFixture()),
+    getWorker: vi.fn(async (params: { readonly mission: string; readonly role: string }) =>
+      makeWorkerDetailFixture({ mission: params.mission, role: params.role }),
+    ),
     getDiff: vi.fn(async () => makeDiffFixture()),
     startMission: vi.fn(async () => ({ mission: "web-new-12345678", errors: [] })),
     approveWorker: vi.fn(async () => ({
@@ -857,7 +861,27 @@ describe("Cockpit screens and interactions", () => {
       });
     });
 
-    const client = createMockClient({ getDiff });
+    const client = createMockClient({
+      getDiff,
+      getWatch: vi.fn(async () =>
+        makeMissionFixture({
+          tasks: [
+            makeReviewTaskFixture(),
+            makeRunningTaskFixture({
+              branch_status: {
+                branch: "fix-token-race/scout-1",
+                target_branch: "main",
+                head_sha: "fedcba0987654321",
+                ahead_commits: 1,
+                merged: false,
+                dirty: false,
+                changed_files: 1,
+              },
+            }),
+          ],
+        }),
+      ),
+    });
     render(<App initialToken="tok" clientOverride={client} />);
 
     // Open slow diff for coder-1, close it, then open fast diff for scout-1
@@ -1097,7 +1121,7 @@ describe("Cockpit screens and interactions", () => {
       const client = createMockClient();
       render(<App initialToken="tok" clientOverride={client} />);
 
-      const menuBtn = await screen.findByRole("button", { name: /toggle navigation/i });
+      const menuBtn = await screen.findByRole("button", { name: /^menu$/i });
       const aside = document.getElementById("workspace-sidebar")!;
       expect(aside).toHaveAttribute("aria-hidden", "true");
       expect(aside).toHaveAttribute("inert");
