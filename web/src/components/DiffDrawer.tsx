@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   escapeHiddenCharsForDisplay,
   inspectHiddenCommandChars,
@@ -6,7 +6,75 @@ import {
   type HiddenCharFinding,
 } from "../format";
 import type { DiffPayload } from "../types";
-import { useFocusTrap } from "./useFocusTrap";
+import "../styles/dialogs.css";
+
+interface DialogScrollLockState {
+  count: number;
+  htmlOverflow: string;
+  bodyOverflow: string;
+  htmlPaddingRight: string;
+  bodyPaddingRight: string;
+}
+
+const DIALOG_SCROLL_LOCK = "__aswDialogScrollLock";
+const DIALOG_STACK = "__aswDialogStack";
+
+function dialogStack(): HTMLDialogElement[] {
+  const holder = window as unknown as Record<string, unknown>;
+  let stack = holder[DIALOG_STACK] as HTMLDialogElement[] | undefined;
+  if (!stack) {
+    stack = [];
+    holder[DIALOG_STACK] = stack;
+  }
+  return stack;
+}
+
+function acquireDialogScrollLock(): () => void {
+  const holder = window as unknown as Record<string, unknown>;
+  let state = holder[DIALOG_SCROLL_LOCK] as DialogScrollLockState | undefined;
+  if (!state) {
+    state = {
+      count: 0,
+      htmlOverflow: "",
+      bodyOverflow: "",
+      htmlPaddingRight: "",
+      bodyPaddingRight: "",
+    };
+    holder[DIALOG_SCROLL_LOCK] = state;
+  }
+  const lock = state;
+  if (lock.count === 0) {
+    lock.htmlOverflow = document.documentElement.style.overflow;
+    lock.bodyOverflow = document.body.style.overflow;
+    lock.htmlPaddingRight = document.documentElement.style.paddingRight;
+    lock.bodyPaddingRight = document.body.style.paddingRight;
+    document.documentElement.style.overflow = "hidden";
+    document.body.style.overflow = "hidden";
+  }
+  lock.count += 1;
+  let released = false;
+  return () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    lock.count = Math.max(0, lock.count - 1);
+    if (lock.count === 0) {
+      document.documentElement.style.overflow = lock.htmlOverflow;
+      document.body.style.overflow = lock.bodyOverflow;
+      document.documentElement.style.paddingRight = lock.htmlPaddingRight;
+      document.body.style.paddingRight = lock.bodyPaddingRight;
+    }
+  };
+}
+
+function isTopDialog(dialog: HTMLDialogElement | null): boolean {
+  if (!dialog) {
+    return false;
+  }
+  const stack = dialogStack();
+  return stack[stack.length - 1] === dialog;
+}
 
 interface DiffDrawerProps {
   readonly open: boolean;
@@ -70,8 +138,54 @@ export function DiffDrawer({
   onRetry,
   onClose,
 }: DiffDrawerProps) {
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  useFocusTrap(open, panelRef, onClose);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const dialog = dialogRef.current;
+    if (!dialog) {
+      return;
+    }
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const releaseScroll = acquireDialogScrollLock();
+    const stack = dialogStack();
+    stack.push(dialog);
+    if (!dialog.hasAttribute("open")) {
+      if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute("open", "");
+      }
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || !isTopDialog(dialog)) {
+        return;
+      }
+      event.preventDefault();
+      onCloseRef.current();
+    }
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      const index = stack.lastIndexOf(dialog);
+      if (index >= 0) {
+        stack.splice(index, 1);
+      }
+      if (typeof dialog.close === "function") {
+        dialog.close();
+      } else {
+        dialog.removeAttribute("open");
+      }
+      releaseScroll();
+      if (opener && opener.isConnected) {
+        opener.focus();
+      }
+    };
+  }, [open]);
 
   const hiddenFindings = useMemo(() => collectDiffHiddenChars(diff), [diff]);
 
@@ -88,22 +202,24 @@ export function DiffDrawer({
   );
 
   return (
-    <div
-      className="drawer-backdrop"
+    <dialog
+      ref={dialogRef}
+      className="drawer-dialog"
+      aria-labelledby="diff-drawer-title"
+      aria-busy={loading}
+      onCancel={(e) => {
+        e.preventDefault();
+        if (isTopDialog(dialogRef.current)) {
+          onClose();
+        }
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           onClose();
         }
       }}
     >
-      <div
-        ref={panelRef}
-        className="drawer-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="diff-drawer-title"
-        tabIndex={-1}
-      >
+      <div className="drawer-panel">
         <div className="drawer-header">
           <div>
             <h2 id="diff-drawer-title" className="panel-title">
@@ -249,6 +365,6 @@ export function DiffDrawer({
           )}
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

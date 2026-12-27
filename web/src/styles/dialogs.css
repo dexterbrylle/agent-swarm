@@ -1,0 +1,70 @@
+/* Native dialog shells and audit fixes for NewSwarmDialog and DiffDrawer. */
+
+dialog.modal-dialog,
+dialog.drawer-dialog {
+  color: var(--text-primary);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+}
+
+dialog.modal-dialog {
+  width: min(680px, calc(100vw - 32px));
+  max-height: 92dvh;
+  margin: auto;
+}
+
+dialog.modal-dialog::backdrop {
+  background: rgba(5, 5, 7, 0.76);
+}
+
+dialog.drawer-dialog {
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  width: min(760px, 100vw);
+  height: 100dvh;
+  max-height: 100dvh;
+}
+
+dialog.drawer-dialog::backdrop {
+  background: rgba(5, 5, 7, 0.72);
+}
+
+dialog.modal-dialog .modal-panel,
+dialog.drawer-dialog .drawer-panel {
+  width: 100%;
+}
+
+dialog.drawer-dialog .drawer-panel {
+  height: 100%;
+}
+
+.modal-body,
+.drawer-body,
+.diff-lines {
+  overscroll-behavior: contain;
+}
+
+.modal-tab[aria-pressed="true"] {
+  color: var(--text-primary);
+  border-bottom-color: var(--neutral-btn-bg);
+}
+
+.lead-option-card:disabled {
+  opacity: 1;
+  color: var(--text-secondary);
+}
+
+.lead-option-card:disabled strong,
+.lead-option-card:disabled .lead-option-reason {
+  color: var(--text-secondary);
+}
+
+.diff-line {
+  width: max-content;
+  min-width: 100%;
+}

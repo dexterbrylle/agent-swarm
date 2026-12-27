@@ -11,7 +11,75 @@ import type {
   StartWorkerPlan,
   WorkerOption,
 } from "../types";
-import { useFocusTrap } from "./useFocusTrap";
+import "../styles/dialogs.css";
+
+interface DialogScrollLockState {
+  count: number;
+  htmlOverflow: string;
+  bodyOverflow: string;
+  htmlPaddingRight: string;
+  bodyPaddingRight: string;
+}
+
+const DIALOG_SCROLL_LOCK = "__aswDialogScrollLock";
+const DIALOG_STACK = "__aswDialogStack";
+
+function dialogStack(): HTMLDialogElement[] {
+  const holder = window as unknown as Record<string, unknown>;
+  let stack = holder[DIALOG_STACK] as HTMLDialogElement[] | undefined;
+  if (!stack) {
+    stack = [];
+    holder[DIALOG_STACK] = stack;
+  }
+  return stack;
+}
+
+function acquireDialogScrollLock(): () => void {
+  const holder = window as unknown as Record<string, unknown>;
+  let state = holder[DIALOG_SCROLL_LOCK] as DialogScrollLockState | undefined;
+  if (!state) {
+    state = {
+      count: 0,
+      htmlOverflow: "",
+      bodyOverflow: "",
+      htmlPaddingRight: "",
+      bodyPaddingRight: "",
+    };
+    holder[DIALOG_SCROLL_LOCK] = state;
+  }
+  const lock = state;
+  if (lock.count === 0) {
+    lock.htmlOverflow = document.documentElement.style.overflow;
+    lock.bodyOverflow = document.body.style.overflow;
+    lock.htmlPaddingRight = document.documentElement.style.paddingRight;
+    lock.bodyPaddingRight = document.body.style.paddingRight;
+    document.documentElement.style.overflow = "hidden";
+    document.body.style.overflow = "hidden";
+  }
+  lock.count += 1;
+  let released = false;
+  return () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    lock.count = Math.max(0, lock.count - 1);
+    if (lock.count === 0) {
+      document.documentElement.style.overflow = lock.htmlOverflow;
+      document.body.style.overflow = lock.bodyOverflow;
+      document.documentElement.style.paddingRight = lock.htmlPaddingRight;
+      document.body.style.paddingRight = lock.bodyPaddingRight;
+    }
+  };
+}
+
+function isTopDialog(dialog: HTMLDialogElement | null): boolean {
+  if (!dialog) {
+    return false;
+  }
+  const stack = dialogStack();
+  return stack[stack.length - 1] === dialog;
+}
 
 interface NewSwarmDialogProps {
   readonly open: boolean;
@@ -144,9 +212,11 @@ export function NewSwarmDialog({
 }: NewSwarmDialogProps) {
   const titleId = useId();
   const allowedPathsHelpId = useId();
-  const panelRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
   const nextKeyRef = useRef(1);
   const mountedRef = useRef(true);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const leads: readonly LeadOption[] = setup?.leads ?? [];
   const firstAvailableLead = leads.find((l) => l.available)?.harness ?? null;
@@ -175,6 +245,8 @@ export function NewSwarmDialog({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorDetails, setErrorDetails] = useState<readonly string[]>([]);
   const [ambiguousStart, setAmbiguousStart] = useState<AmbiguousStartState | null>(null);
+  const canEscapeRef = useRef(!submitting);
+  canEscapeRef.current = !submitting;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -183,7 +255,52 @@ export function NewSwarmDialog({
     };
   }, []);
 
-  useFocusTrap(open, panelRef, onClose, !submitting);
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const dialog = dialogRef.current;
+    if (!dialog) {
+      return;
+    }
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const releaseScroll = acquireDialogScrollLock();
+    const stack = dialogStack();
+    stack.push(dialog);
+    if (!dialog.hasAttribute("open")) {
+      if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute("open", "");
+      }
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || !isTopDialog(dialog)) {
+        return;
+      }
+      event.preventDefault();
+      if (canEscapeRef.current) {
+        onCloseRef.current();
+      }
+    }
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      const index = stack.lastIndexOf(dialog);
+      if (index >= 0) {
+        stack.splice(index, 1);
+      }
+      if (typeof dialog.close === "function") {
+        dialog.close();
+      } else {
+        dialog.removeAttribute("open");
+      }
+      releaseScroll();
+      if (opener && opener.isConnected) {
+        opener.focus();
+      }
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -242,6 +359,15 @@ export function NewSwarmDialog({
   if (effectiveMaxSpawns !== undefined) budgetSummaryParts.push(`Max spawns ${effectiveMaxSpawns}`);
   if (effectiveMaxWaves !== undefined) budgetSummaryParts.push(`Max waves ${effectiveMaxWaves}`);
   if (effectiveWallTimeout !== undefined) budgetSummaryParts.push(`Wall timeout ${effectiveWallTimeout}s`);
+
+  function switchMode(nextMode: "lead" | "wave") {
+    if (nextMode === mode) {
+      return;
+    }
+    setMode(nextMode);
+    setErrorMsg(null);
+    setErrorDetails([]);
+  }
 
   function resetForm() {
     setObjective("");
@@ -500,22 +626,23 @@ export function NewSwarmDialog({
     : [];
 
   return (
-    <div
-      className="modal-backdrop"
+    <dialog
+      ref={dialogRef}
+      className="modal-dialog"
+      aria-labelledby={titleId}
+      onCancel={(e) => {
+        e.preventDefault();
+        if (isTopDialog(dialogRef.current) && canEscapeRef.current) {
+          onClose();
+        }
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget && !submitting) {
           onClose();
         }
       }}
     >
-      <div
-        ref={panelRef}
-        className="modal-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        tabIndex={-1}
-      >
+      <div className="modal-panel">
         <div className="modal-header">
           <h2 id={titleId} className="panel-title" style={{ fontSize: "15px" }}>
             New swarm
@@ -530,35 +657,31 @@ export function NewSwarmDialog({
           </button>
         </div>
 
-        <div className="modal-tabs" role="tablist" aria-label="Launch mode">
+        <div className="modal-tabs" role="group" aria-label="Launch mode">
           <button
             type="button"
-            role="tab"
             id="tab-lead"
-            aria-selected={mode === "lead"}
-            aria-controls="panel-swarm-form"
+            aria-pressed={mode === "lead"}
             className="modal-tab"
             disabled={submitting}
-            onClick={() => setMode("lead")}
+            onClick={() => switchMode("lead")}
           >
             Autonomous lead
           </button>
           <button
             type="button"
-            role="tab"
             id="tab-wave"
-            aria-selected={mode === "wave"}
-            aria-controls="panel-swarm-form"
+            aria-pressed={mode === "wave"}
             className="modal-tab"
             disabled={submitting}
-            onClick={() => setMode("wave")}
+            onClick={() => switchMode("wave")}
           >
             Custom wave
           </button>
         </div>
 
         <form id="panel-swarm-form" onSubmit={handleSubmit} style={{ display: "contents" }}>
-          <div className="modal-body" role="tabpanel" aria-labelledby={mode === "lead" ? "tab-lead" : "tab-wave"}>
+          <div className="modal-body">
             {ambiguousStart && (
               <div className="banner banner-amber" role="alert">
                 <div style={{ display: "flex", flexDirection: "column", gap: "8px", width: "100%" }}>
@@ -704,8 +827,8 @@ export function NewSwarmDialog({
                             {lead.effort ? ` · ${lead.effort}` : ""}
                           </span>
                           {!lead.available && (
-                            <span className="note-neutral" style={{ fontSize: "11px" }}>
-                              {lead.reason || "Unavailable"}
+                            <span className="note-neutral lead-option-reason" style={{ fontSize: "11px" }}>
+                              Unavailable{lead.reason ? `: ${lead.reason}` : ""}
                             </span>
                           )}
                         </button>
@@ -1028,6 +1151,6 @@ export function NewSwarmDialog({
           </div>
         </form>
       </div>
-    </div>
+    </dialog>
   );
 }

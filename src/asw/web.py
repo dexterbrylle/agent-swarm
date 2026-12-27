@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from asw import cli, evidence, tui, web_actions
+from asw import cli, evidence, tui, web_actions, worker_progress
 from asw.redact import PEM_BEGIN_RE, PEM_END_RE, REDACTED_SECRET, redact_text
 from asw.schema import BudgetConfig, EventType
 from asw.store import DB_NAME, LedgerStore, utc_now, validate_mission_id, validate_role
@@ -53,6 +53,11 @@ ASSETS = {
     "/scout.svg": ("scout.svg", "image/svg+xml"),
     "/geist.woff2": ("geist-latin-wght-normal.woff2", "font/woff2"),
     "/geist-mono.woff2": ("geist-mono-latin-wght-normal.woff2", "font/woff2"),
+    "/art-claude.png": ("art-claude.png", "image/png"),
+    "/art-codex.png": ("art-codex.png", "image/png"),
+    "/art-agy.png": ("art-agy.png", "image/png"),
+    "/art-pi.png": ("art-pi.png", "image/png"),
+    "/art-lead.png": ("art-lead.png", "image/png"),
 }
 
 DIFF_LIMIT = 256 * 1024
@@ -215,6 +220,170 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
     return result
 
 
+
+def _reported_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _reported_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
+def _iso_or_none(value: Any, clean: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return clean(value)
+
+
+def _worker_detail_lane(root: Path, role: str, ctx: dict[str, Any], state: Any, worker: dict[str, Any],
+                        events: list[Any], clean: Any, replayed: set[str], now: str, aborted: bool) -> tuple[str, bool, str, str]:
+    raw_state = ctx["raw_state"]
+    needs_collect = raw_state in ("SPAWNING", "RUNNING") and bool(cli._needs_collect(worker, now))
+    if raw_state in ("SPAWNING", "RUNNING"):
+        if needs_collect:
+            lane, state_label = "review", "needs collect"
+        else:
+            lane, state_label = "in_progress", raw_state.lower()
+    elif raw_state == "COMPLETED":
+        state_label = "done"
+        item_rows = _role_item_rows(_checklist_rows(state), role, ctx["claim_ids"])
+        branch_status = None
+        details = ctx["details"]
+        if isinstance(details.get("branch"), str) and details.get("branch"):
+            project = project_dir(root)
+            toplevel = cli.git_toplevel(project)
+            if toplevel is not None:
+                base_sha = state.defaults.get("base_sha") if isinstance(state.defaults.get("base_sha"), str) else None
+                target_branch = _target_branch(project)
+                branch_tips = _branch_tips(project)
+                target_ref = f"refs/heads/{target_branch}" if target_branch else None
+                target_sha = (branch_tips.get(target_ref) if target_ref is not None
+                              else _git_text(project, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"))
+                branch_status = _branch_status(
+                    project, base_sha, worker, clean, toplevel=toplevel,
+                    target_branch=target_branch, target_sha=target_sha,
+                    branch_tips=branch_tips, skip_status=state.status == "FINISHED" or aborted,
+                    stats_cache=_BRANCH_STATS_CACHE,
+                )
+        settled, _, _ = _completed_settlement(role, ctx, item_rows, replayed, branch_status, state=state)
+        lane = "done" if settled else "review"
+    elif raw_state == "FAILED":
+        lane, state_label = "review", "failed"
+    elif raw_state == "REAPED":
+        lane, state_label = "done", "reaped"
+    else:
+        lane, state_label = "review", (raw_state.lower() or "waiting")
+    if lane == "review" and (state.status == "FINISHED" or aborted):
+        lane = "done"
+    return raw_state, needs_collect, lane, state_label
+
+
+def worker_detail(root: Path, mission: str, role: str) -> dict:
+    root = Path(root)
+    mission = validate_mission_id(mission)
+    role = validate_role(role)
+    if not (root / DB_NAME).is_file():
+        raise ValueError(f"Unknown mission: {mission}")
+    store = LedgerStore(root)
+    events = store.status_events(mission)
+    state = cli.mission_state(events)
+    clean, _spellings, _values = _clean_for(state, events)
+    now = utc_now()
+    aborted, _abort_ts = _is_aborted(events)
+    replayed = evidence.evaluate_claims(events)["replayed_keys"]
+    lead_record = _read_lead_json(root, mission)
+
+    if role in state.workers:
+        worker = state.workers[role]
+        ctx = _worker_context(mission, state, events, role)
+        details = ctx["details"]
+        raw_state, needs_collect, lane, state_label = _worker_detail_lane(
+            root, role, ctx, state, worker, events, clean, replayed, now, aborted,
+        )
+        running = raw_state in ("SPAWNING", "RUNNING") and not needs_collect
+        ended_at = None
+        if raw_state == "COMPLETED" and ctx["complete_ev"] is not None:
+            ended_at = _iso_or_none(ctx["complete_ev"].timestamp, clean)
+        elif raw_state == "FAILED" and ctx["fail_ev"] is not None:
+            ended_at = _iso_or_none(ctx["fail_ev"].timestamp, clean)
+        elif raw_state == "REAPED" and ctx["reap_ev"] is not None:
+            ended_at = _iso_or_none(ctx["reap_ev"].timestamp, clean)
+        task_raw = details.get("task")
+        task, task_truncated = worker_progress.redact_task(task_raw if isinstance(task_raw, str) else "", clean)
+        progress = worker_progress.detail_progress(root, mission, role, details, clean, running=running)
+        return {
+            "mission": clean(mission),
+            "role": clean(role),
+            "launch": clean(ctx["launch"]),
+            "kind": "worker",
+            "harness": clean(str(details.get("harness") or "")),
+            "provider": clean(str(details.get("provider_family") or details.get("provider") or "")),
+            "model": clean(str(details.get("model") or "")),
+            "effort": clean(str(details.get("effort") or "")),
+            "state": state_label,
+            "lane": lane,
+            "running": running,
+            "started_at": _iso_or_none(ctx["spawned_at"], clean),
+            "ended_at": ended_at,
+            "last_activity_at": progress["last_activity_at"],
+            "tokens_used": _reported_int(worker.get("tokens_used")),
+            "cost_usd": _reported_float(worker.get("cost_usd")),
+            "task": task,
+            "task_truncated": task_truncated,
+            "current": progress["current"],
+            "steps": progress["steps"],
+            "steps_truncated": progress["steps_truncated"],
+            "counts": progress["counts"],
+            "files": progress["files"],
+            "notice": progress["notice"],
+        }
+
+    if role == "lead" and lead_record is not None:
+        token = lead_record.get("token") if isinstance(lead_record.get("token"), str) else ""
+        running = _lead_running(lead_record)
+        started = lead_record.get("started_at") if isinstance(lead_record.get("started_at"), str) else None
+        harness = clean(str(lead_record.get("harness") or ""))
+        provider = clean(str(lead_record.get("provider") or LEAD_PROVIDERS.get(str(lead_record.get("harness") or ""), "")))
+        launch_seed = f"{mission}:lead:{token}:{started or ''}"
+        launch = hashlib.sha256(launch_seed.encode()).hexdigest()[:16]
+        details = {"spawn_token": token}
+        task_raw = lead_record.get("task") if isinstance(lead_record.get("task"), str) else state.objective
+        task, task_truncated = worker_progress.redact_task(task_raw if isinstance(task_raw, str) else "", clean)
+        progress = worker_progress.detail_progress(root, mission, "lead", details, clean, running=running)
+        return {
+            "mission": clean(mission),
+            "role": "lead",
+            "launch": launch,
+            "kind": "lead",
+            "harness": harness,
+            "provider": provider,
+            "model": clean(str(lead_record.get("model") or "")),
+            "effort": clean(str(lead_record.get("effort") or "")),
+            "state": "running" if running else "stopped",
+            "lane": "in_progress" if running else "done",
+            "running": running,
+            "started_at": _iso_or_none(started, clean),
+            "ended_at": None if running else _iso_or_none(lead_record.get("ended_at"), clean),
+            "last_activity_at": progress["last_activity_at"],
+            "tokens_used": None,
+            "cost_usd": None,
+            "task": task,
+            "task_truncated": task_truncated,
+            "current": progress["current"],
+            "steps": progress["steps"],
+            "steps_truncated": progress["steps_truncated"],
+            "counts": progress["counts"],
+            "files": progress["files"],
+            "notice": progress["notice"],
+        }
+    raise ValueError(f"Unknown role: {role}")
+
 def _role_end_ts(events: list[Any], role: str, clock_end: str) -> str:
     end = clock_end
     for event in events:
@@ -371,9 +540,11 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             title = item_rows[role][0]["item"]
         summary_raw = (worker.get("blocked_reason") or worker.get("summary")
                        or (worker["fail_reasons"][-1] if raw_state == "FAILED" and worker.get("fail_reasons") else ""))
+        running = raw_state in ("SPAWNING", "RUNNING") and not needs_collect
+        progress = worker_progress.watch_progress(root, mission, role, details, clean, running=running)
         task = {
             "id": clean(role),
-            "kind": "lead" if role == "lead" else "worker",
+            "kind": "worker",
             "role": clean(role),
             "title": clean(title or role),
             "lane": lane,
@@ -395,6 +566,11 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "branch_status": branch_status,
             "checklist_item_ids": [clean(rid) for rid in item_ids[role]],
             "approved": approved,
+            "current_step": progress["current_step"],
+            "last_activity_at": progress["last_activity_at"],
+            "tokens_used": _reported_int(worker.get("tokens_used")),
+            "cost_usd": _reported_float(worker.get("cost_usd")),
+            "effort": clean(str(details.get("effort") or "")),
         }
         tasks.append(task)
         worker_tasks.append(task)
@@ -407,6 +583,9 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             worker_log_mtime(root, mission, "lead", {"spawn_token": token}) or started or clock_end
         )
         launch_seed = f"{mission}:lead:{token}:{started or ''}"
+        lead_progress = worker_progress.watch_progress(
+            root, mission, "lead", {"spawn_token": token}, clean, running=running,
+        )
         tasks.append({
             "id": "lead",
             "kind": "lead",
@@ -431,6 +610,11 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "branch_status": None,
             "checklist_item_ids": [],
             "approved": False,
+            "current_step": lead_progress["current_step"],
+            "last_activity_at": lead_progress["last_activity_at"],
+            "tokens_used": None,
+            "cost_usd": None,
+            "effort": clean(str(lead_record.get("effort") or "")),
         })
 
     for row in checklist_rows:
@@ -461,6 +645,11 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "branch_status": None,
             "checklist_item_ids": [clean(row["id"])],
             "approved": False,
+            "current_step": None,
+            "last_activity_at": None,
+            "tokens_used": None,
+            "cost_usd": None,
+            "effort": "",
         })
 
     review = [task for task in tasks if task["lane"] == "review"]
@@ -972,7 +1161,11 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if not post and url.path in ASSETS:
             name, mime = ASSETS[url.path]
-            return self.send_body(200, files("asw").joinpath("data", "web", name).read_bytes(), mime)
+            try:
+                data = files("asw").joinpath("data", "web", name).read_bytes()
+            except (OSError, ValueError):
+                return self.send_body(404, {"error": "Not found."})
+            return self.send_body(200, data, mime)
         auth = self.headers.get("Authorization", "")
         if not secrets.compare_digest(auth.encode(), f"Bearer {server.token}".encode()) or (
             post and self.headers.get("Origin") != server.origin
@@ -989,6 +1182,13 @@ class Handler(BaseHTTPRequestHandler):
                 requested = params["mission"][0] if "mission" in params else server.mission
                 safe = snapshot(server.root, requested, params.get("role", [None])[0])
                 return self.send_body(200, safe)
+            if not post and url.path == "/api/worker":
+                params = parse_qs(url.query, keep_blank_values=True)
+                mission = params.get("mission", [None])[0]
+                role = params.get("role", [None])[0]
+                if not mission or not role:
+                    raise ValueError("Give a mission and role.")
+                return self.send_body(200, worker_detail(server.root, mission, role))
             if not post and url.path == "/api/diff":
                 params = parse_qs(url.query, keep_blank_values=True)
                 mission = params.get("mission", [None])[0]
