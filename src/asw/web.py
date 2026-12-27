@@ -4,16 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+import math
 import re
 import secrets
-import shutil
 import sqlite3
-import stat
-import subprocess
-import sys
 import threading
-from contextlib import ExitStack
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -21,16 +16,34 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from asw import cli, spawn, tui, web_actions
-from asw.policy import build_worker_policy, git_helper_env
-from asw.redact import redact_output, redact_text, refuse_secret, sensitive_env_values
+from asw import cli, tui, web_actions
+from asw.redact import redact_text
 from asw.schema import EventType
-from asw.evidence import claim_key
 from asw.store import DB_NAME, LedgerStore, utc_now, validate_mission_id, validate_role
 from asw.watch_log import preview_line, worker_log_mtime, worker_tail
-from asw.web_actions import ActionError, ACTIONS, launch, launch_options, lead_options, project_dir
-
-_INITIAL_ACTIONS = web_actions.ACTIONS
+from asw.web_actions import (
+    ActionError,
+    LEAD_PROVIDERS,
+    _branch_ref,
+    _branch_status,
+    _checklist_rows,
+    _claims_for_role,
+    _clean_for,
+    _completed_settlement,
+    _git_bytes,
+    _git_proc,
+    _git_text,
+    _is_aborted,
+    _lead_running,
+    _read_lead_json,
+    _role_item_rows,
+    _target_branch,
+    _worker_context,
+    launch,
+    launch_options,
+    lead_options,
+    project_dir,
+)
 
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -44,7 +57,6 @@ ASSETS = {
 DIFF_LIMIT = 256 * 1024
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _BINARY_RE = re.compile(r"^Binary files (.+) and (.+) differ$")
-_LEAD_PROVIDERS = {"claude": "anthropic", "codex": "openai", "agy": "google", "pi": "pi"}
 
 
 def _sec(start: str | None, ts: str | None) -> float | None:
@@ -59,127 +71,6 @@ def _dur(begin: str | None, end: str | None) -> float | None:
         return None
     age = cli._age_seconds(begin, end)
     return max(0.0, age) if age is not None else None
-
-
-def _claims_for_role(state: Any, role: str) -> list[tuple[str, str, Any]]:
-    out = []
-    for key, claim in state.claims.items():
-        try:
-            owner, claim_id = json.loads(key)
-        except (ValueError, TypeError):
-            continue
-        if owner == role and isinstance(claim_id, str):
-            out.append((key, claim_id, claim))
-    out.sort(key=lambda item: item[1])
-    return out
-
-
-def _git_proc(cwd: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
-    try:
-        return cli._git(cwd, *args, check=False)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
-        return None
-
-
-def _git_bytes(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(cwd), *args], capture_output=True, timeout=120, env=git_helper_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def _git_text(cwd: Path, *args: str) -> str | None:
-    done = _git_proc(cwd, *args)
-    return done.stdout.strip() if done is not None and done.returncode == 0 else None
-
-
-def _branch_status(project: Path, base_sha: str | None, worker: dict[str, Any], clean: Any) -> dict | None:
-    details = worker.get("details") if isinstance(worker.get("details"), dict) else {}
-    branch = details.get("branch")
-    if not isinstance(branch, str) or not branch.strip() or branch.startswith("-"):
-        return None
-    branch = branch.strip()
-    if cli.git_toplevel(project) is None:
-        return None
-    target = _git_text(project, "rev-parse", "--abbrev-ref", "HEAD")
-    target_branch = target if target and target != "HEAD" else None
-    target_ref = target_branch or "HEAD"
-    head_sha = _git_text(project, "rev-parse", "--verify", branch)
-    ahead, merged, changed = 0, False, 0
-    if head_sha:
-        count = _git_text(project, "rev-list", "--count", f"{target_ref}..{branch}")
-        if count and count.isdigit():
-            ahead = int(count)
-        ancestry = _git_proc(project, "merge-base", "--is-ancestor", branch, target_ref)
-        merged = ancestry is not None and ancestry.returncode == 0
-        base_ref = base_sha or target_ref
-        names = _git_text(project, "diff", "--name-only", f"{base_ref}...{branch}")
-        if names is not None:
-            changed = len([line for line in names.splitlines() if line.strip()])
-    dirty = False
-    work_dir = details.get("work_dir")
-    cwd = Path(work_dir) if isinstance(work_dir, str) and work_dir else project
-    if cwd.is_dir():
-        status = _git_text(cwd, "status", "--porcelain")
-        dirty = bool(status) if status is not None else False
-    return {
-        "branch": clean(branch),
-        "target_branch": clean(target_branch) if target_branch else None,
-        "head_sha": head_sha,
-        "ahead_commits": ahead,
-        "merged": merged,
-        "dirty": dirty,
-        "changed_files": changed,
-    }
-
-
-def _read_lead_json(root: Path, mission: str) -> dict[str, Any] | None:
-    try:
-        with ExitStack() as stack:
-            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            stack.callback(os.close, directory)
-            directory = os.open(mission, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            stack.callback(os.close, directory)
-            fd = os.open("lead.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
-            stack.callback(os.close, fd)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
-                return None
-            data = os.read(fd, 65536)
-    except (OSError, ValueError):
-        return None
-    try:
-        record = json.loads(data.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return None
-    return record if isinstance(record, dict) else None
-
-
-def _lead_running(record: dict[str, Any]) -> bool:
-    pid = record.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    pgid = record.get("pgid", pid)
-    if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 0:
-        pgid = pid
-    token = record.get("token") if isinstance(record.get("token"), str) else None
-    start = record.get("pid_start") or record.get("start_identity") or record.get("start")
-    start = start if isinstance(start, str) and start else None
-    try:
-        if spawn.group_ownership(pid, pgid, start, token) is spawn.GroupOwnership.OWNED:
-            return True
-    except (OSError, ValueError, RuntimeError):
-        pass
-    if start:
-        info = spawn._process_info(pid)
-        if info is not None and not info[0].startswith("Z") and info[1] == start:
-            try:
-                return os.getpgid(pid) == pgid
-            except OSError:
-                return False
-    return False
 
 
 def _lead_info(root: Path, mission: str, spellings: list[str], clean: Any) -> tuple[dict | None, dict | None]:
@@ -229,22 +120,12 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
         raise
     state = cli.mission_state(events)
     now = utc_now()
-    spellings = cli.held_out_redactions(state, events)
-    values = (*sensitive_env_values(), *spellings)
+    clean, spellings, _ = _clean_for(state, events)
     replayed = cli.replayed_claims(events)
-
-    def clean(value: Any) -> str:
-        return cli.redact_held_out(redact_output(str(value), values), spellings)
 
     finish_events = [ev for ev in events if ev.event_type is EventType.MISSION_FINISH]
     finish_ts = finish_events[-1].timestamp if finish_events and state.status == "FINISHED" else None
-    abort_events = [
-        ev for ev in events
-        if ev.event_type is EventType.DECISION and isinstance(ev.payload, dict)
-        and ev.payload.get("what") == "mission aborted" and ev.payload.get("result") == "aborted"
-    ]
-    abort_ts = abort_events[-1].timestamp if abort_events else None
-    aborted = abort_ts is not None
+    aborted, abort_ts = _is_aborted(events)
     clock_end = finish_ts or abort_ts or now
 
     view = tui.build_snapshot(
@@ -325,55 +206,35 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
            for r in state.workers):
         project = project_dir(root)
 
-    checklist_rows = []
-    for row in state.checklist:
-        rid = row.get("id")
-        if not isinstance(rid, str) or not rid:
-            continue
-        checklist_rows.append({
-            "id": rid,
-            "item": row.get("item") if isinstance(row.get("item"), str) and row.get("item") else rid,
-            "claim_id": row.get("claim_id") if isinstance(row.get("claim_id"), str) else None,
-            "role": row.get("role") if isinstance(row.get("role"), str) else None,
-            "resolved": bool(row.get("resolved")),
-            "raw": row,
-        })
+    checklist_rows = _checklist_rows(state)
 
-    worker_claims: dict[str, list[tuple[str, str, Any]]] = {}
-    worker_claim_ids: dict[str, set[str]] = {}
-    for role in state.workers:
-        claims = _claims_for_role(state, role)
-        worker_claims[role] = claims
-        worker_claim_ids[role] = {cid for _, cid, _ in claims}
-
-    item_ids: dict[str, list[str]] = {role: [] for role in state.workers}
-    item_rows: dict[str, list[dict]] = {role: [] for role in state.workers}
+    contexts: dict[str, dict[str, Any]] = {}
+    item_ids: dict[str, list[str]] = {}
+    item_rows: dict[str, list[dict]] = {}
     covered: set[str] = set()
-    for row in checklist_rows:
-        for role in state.workers:
-            if row["id"] == role or (row["claim_id"] and row["claim_id"] in worker_claim_ids[role]):
-                item_ids[role].append(row["id"])
-                item_rows[role].append(row)
-                covered.add(row["id"])
+    for role in state.workers:
+        ctx = _worker_context(mission, state, events, role)
+        contexts[role] = ctx
+        rows = _role_item_rows(checklist_rows, role, ctx["claim_ids"])
+        item_rows[role] = rows
+        item_ids[role] = [row["id"] for row in rows]
+        covered.update(item_ids[role])
 
     tasks: list[dict] = []
     worker_tasks: list[dict] = []
     for role, worker in sorted(state.workers.items()):
-        details = worker.get("details") if isinstance(worker.get("details"), dict) else {}
-        rev = role_events.get(role, [])
-        spawn_ev = next((ev for ev in reversed(rev) if ev.event_type is EventType.WORKER_SPAWNING), None)
-        spawn_seq = spawn_ev.seq if spawn_ev else 0
-        spawned_at = worker.get("spawned_at") or (spawn_ev.timestamp if spawn_ev else None)
-        last_complete = next((ev for ev in reversed(rev) if ev.event_type is EventType.WORKER_COMPLETE), None)
-        complete_ev = last_complete if last_complete and last_complete.seq > spawn_seq else None
-        fail_ev = next((ev for ev in reversed(rev) if ev.event_type is EventType.WORKER_FAIL
-                        and ev.seq > spawn_seq), None)
-        reap_ev = next((ev for ev in reversed(rev) if ev.event_type is EventType.WORKER_REAP
-                        and ev.seq > spawn_seq), None)
-        raw_state = worker.get("state") or ""
+        ctx = contexts[role]
+        details = ctx["details"]
+        rev = ctx["rev"]
+        spawned_at = ctx["spawned_at"]
+        last_complete = ctx["last_complete"]
+        complete_ev = ctx["complete_ev"]
+        fail_ev = ctx["fail_ev"]
+        reap_ev = ctx["reap_ev"]
+        raw_state = ctx["raw_state"]
         needs_collect = (raw_state in ("SPAWNING", "RUNNING") and cli._needs_collect(worker, now))
         claims_out = []
-        for key, claim_id, claim in worker_claims[role]:
+        for key, claim_id, claim in ctx["claims"]:
             replay = "verified" if key in replayed else "pending"
             if replay != "verified":
                 generation = last_complete.seq if last_complete else 0
@@ -413,48 +274,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             state_label = "done"
             work_end_ts = complete_ev.timestamp if complete_ev else spawned_at
             wait_begin_ts = work_end_ts
-            settled, settle_ts = False, work_end_ts
-            completion_seq = complete_ev.seq if complete_ev else 0
-            approvals = [
-                ev for ev in rev
-                if ev.event_type is EventType.DECISION and ev.seq > completion_seq
-                and isinstance(ev.payload, dict) and ev.payload.get("result") == "approved"
-            ]
-            if approvals:
-                settled, approved = True, True
-                settle_ts = max(approvals, key=lambda ev: ev.seq).timestamp
-            else:
-                has_any = bool(worker_claims[role]) or bool(item_rows[role])
-                result_payload = (complete_ev.payload.get("result")
-                                  if complete_ev is not None and isinstance(complete_ev.payload, dict) else None)
-                reported = result_payload.get("claims", []) if isinstance(result_payload, dict) else []
-                reported_verified = [
-                    claim.get("claim_id") for claim in reported
-                    if isinstance(claim, dict) and isinstance(claim.get("claim_id"), str)
-                    and claim.get("verdict") == "VERIFIED"
-                ]
-                verified_ok = all(claim_key(role, cid) in replayed for cid in reported_verified)
-                branch_ok = branch_status is None or branch_status["merged"]
-                checklist_ok = all(row["resolved"] for row in item_rows[role])
-                if has_any and verified_ok and branch_ok and checklist_ok:
-                    settled, approved = True, True
-                    settle_seq = completion_seq
-                    claim_names = {cid for _, cid, _ in worker_claims[role]}
-                    item_names = set(item_ids[role])
-                    for ev in rev:
-                        if ev.seq <= completion_seq:
-                            continue
-                        if (ev.event_type is EventType.CLAIM_VERIFIED
-                                and ev.payload.get("claim_id") in claim_names
-                                and ev.payload.get("verdict") == "VERIFIED"
-                                and claim_key(role, ev.payload.get("claim_id")) in replayed):
-                            if ev.seq > settle_seq:
-                                settle_seq, settle_ts = ev.seq, ev.timestamp
-                        elif ev.event_type is EventType.CHECKLIST_RESOLVED and (
-                            ev.payload.get("item_id", ev.payload.get("id")) in item_names
-                        ):
-                            if ev.seq > settle_seq:
-                                settle_seq, settle_ts = ev.seq, ev.timestamp
+            settled, approved, settle_ts = _completed_settlement(role, ctx, item_rows[role], replayed, branch_status)
             lane = "done" if settled else "review"
             wait_end_ts = settle_ts if settled else clock_end
         elif raw_state == "FAILED":
@@ -470,8 +290,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             wait_begin_ts, wait_end_ts = work_end_ts, clock_end
         if lane == "review" and (state.status == "FINISHED" or aborted):
             lane = "done"
-        completion_mark = last_complete.seq if last_complete else 0
-        launch = hashlib.sha256(f"{mission}:{role}:{spawn_seq}:{completion_mark}".encode()).hexdigest()[:16]
+        launch = ctx["launch"]
         title = next((row["item"] for row in item_rows[role] if row["id"] == role), None)
         if title is None and item_rows[role]:
             title = item_rows[role][0]["item"]
@@ -520,7 +339,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "title": "Lead",
             "lane": "in_progress" if running else "done",
             "state": "running" if running else "stopped",
-            "provider": _LEAD_PROVIDERS.get(lead["harness"], ""),
+            "provider": LEAD_PROVIDERS.get(lead["harness"], ""),
             "harness": lead["harness"],
             "model": lead["model"],
             "work_began_s": _sec(start, started),
@@ -570,8 +389,8 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
         })
 
     review = [task for task in tasks if task["lane"] == "review"]
-    work_values = [task["work_s"] for task in tasks
-                   if task["kind"] != "checklist" and task["work_s"] is not None]
+    work_values = [task["work_s"] for task in worker_tasks
+                   if task["state"] == "done" and task["work_s"] is not None]
     wait_values = [task["wait_s"] for task in tasks
                    if task["kind"] != "checklist" and task["wait_began_s"] is not None
                    and task["wait_s"] is not None]
@@ -587,11 +406,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             cost_complete = False
             break
         cost = result_payload.get("cost_usd")
-        tokens = result_payload.get("tokens_used", 0)
-        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
-            cost_complete = False
-            break
-        if cost == 0 and (isinstance(tokens, bool) or not isinstance(tokens, int) or tokens == 0):
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost <= 0:
             cost_complete = False
             break
     return {
@@ -732,33 +547,29 @@ def diff(root: Path, mission: str, role: str) -> dict:
         raise ValueError(f"Unknown role: {role}")
     worker = state.workers[role]
     details = worker.get("details") if isinstance(worker.get("details"), dict) else {}
-    spellings = cli.held_out_redactions(state, events)
-    values = (*sensitive_env_values(), *spellings)
-
-    def clean(value: Any) -> str:
-        return cli.redact_held_out(redact_output(str(value), values), spellings)
+    clean, _, _ = _clean_for(state, events)
 
     base_sha = state.defaults.get("base_sha") if isinstance(state.defaults.get("base_sha"), str) else None
-    branch = details.get("branch") if isinstance(details.get("branch"), str) else None
+    raw_branch = details.get("branch") if isinstance(details.get("branch"), str) else None
     empty = {
         "role": clean(role), "base_sha": clean(base_sha) if base_sha else None,
         "head_sha": None, "stat": "", "truncated": False, "files": [],
     }
-    if not branch or not branch.strip() or branch.startswith("-"):
+    branch_ref = _branch_ref(raw_branch)
+    if branch_ref is None:
         return empty
-    branch = branch.strip()
     project = project_dir(root)
     if cli.git_toplevel(project) is None:
         raise ValueError("This project is not a Git repository.")
-    head_sha = _git_text(project, "rev-parse", "--verify", branch)
+    head_sha = _git_text(project, "rev-parse", "--verify", "--quiet", f"{branch_ref}^{{commit}}")
     if base_sha is None:
-        base_sha = _git_text(project, "merge-base", branch, "HEAD")
+        base_sha = _git_text(project, "merge-base", branch_ref, "HEAD")
     if not base_sha or not head_sha:
         raise ValueError("Cannot read this worker branch.")
     patch = _git_bytes(
         project, "-c", "core.quotePath=false", "-c", "color.ui=false", "-c", "diff.external=",
         "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "-U3",
-        f"{base_sha}...{branch}",
+        f"{base_sha}...{branch_ref}", "--",
     )
     if patch is None or patch.returncode != 0:
         raise ValueError("Cannot read this worker branch.")
@@ -779,7 +590,7 @@ def diff(root: Path, mission: str, role: str) -> dict:
     stat_proc = _git_proc(
         project, "-c", "core.quotePath=false", "-c", "color.ui=false", "-c", "diff.external=",
         "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--stat",
-        f"{base_sha}...{branch}",
+        f"{base_sha}...{branch_ref}", "--",
     )
     stat = clean(stat_proc.stdout.strip()) if stat_proc is not None and stat_proc.returncode == 0 else ""
     return {
@@ -799,8 +610,7 @@ def _setup(root: Path, mission: str | None, interval: float) -> dict:
     branch = None
     dirty = False
     if is_repo:
-        current = _git_text(project, "rev-parse", "--abbrev-ref", "HEAD")
-        branch = current if current and current != "HEAD" else None
+        branch = _target_branch(project)
         status = _git_text(project, "status", "--porcelain")
         dirty = bool(status) if status is not None else False
     return {
@@ -909,8 +719,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Give a mission and role.")
                 return self.send_body(200, diff(server.root, mission, role))
             if post:
-                actions = web_actions.ACTIONS if web_actions.ACTIONS is not _INITIAL_ACTIONS else ACTIONS
-                action = actions.get(url.path)
+                action = web_actions.ACTIONS.get(url.path)
                 if action is None:
                     return self.send_body(404, {"error": "Unknown route."})
                 data = self._json_body()
