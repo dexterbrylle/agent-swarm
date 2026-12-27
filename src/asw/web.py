@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from asw import cli, tui, web_actions
-from asw.redact import redact_text
-from asw.schema import EventType
+from asw import cli, evidence, tui, web_actions
+from asw.redact import PEM_BEGIN_RE, PEM_END_RE, REDACTED_SECRET, redact_text
+from asw.schema import BudgetConfig, EventType
 from asw.store import DB_NAME, LedgerStore, utc_now, validate_mission_id, validate_role
 from asw.watch_log import preview_line, worker_log_mtime, worker_tail
 from asw.web_actions import (
@@ -27,7 +27,6 @@ from asw.web_actions import (
     _branch_ref,
     _branch_status,
     _checklist_rows,
-    _claims_for_role,
     _clean_for,
     _completed_settlement,
     _git_bytes,
@@ -39,6 +38,7 @@ from asw.web_actions import (
     _role_item_rows,
     _target_branch,
     _worker_context,
+    ensure_collectors,
     launch,
     launch_options,
     lead_options,
@@ -55,22 +55,41 @@ ASSETS = {
 }
 
 DIFF_LIMIT = 256 * 1024
-_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _BINARY_RE = re.compile(r"^Binary files (.+) and (.+) differ$")
+_BASE64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]{40,}$")
+_BRANCH_STATS_CACHE: dict[tuple[str, str, str, str], tuple[int, bool, int]] = {}
 
 
-def _sec(start: str | None, ts: str | None) -> float | None:
-    if not start or not ts:
+def _elapsed(start: str | None, end: str | None) -> float | None:
+    if not start or not end:
         return None
-    age = cli._age_seconds(start, ts)
+    age = cli._age_seconds(start, end)
     return max(0.0, age) if age is not None else None
 
 
-def _dur(begin: str | None, end: str | None) -> float | None:
-    if not begin or not end:
-        return None
-    age = cli._age_seconds(begin, end)
-    return max(0.0, age) if age is not None else None
+def _visible_controls(text: str) -> str:
+    """Replace control characters (except tab) with visible symbols."""
+    out = []
+    changed = False
+    for ch in text:
+        code = ord(ch)
+        if code < 32 and ch != "\t":
+            out.append(chr(0x2400 + code))
+            changed = True
+        elif code == 0x7F:
+            out.append("\u2421")
+            changed = True
+        elif 0x80 <= code <= 0x9F or code in (0x2028, 0x2029):
+            out.append(f"\\u{code:04x}")
+            changed = True
+        else:
+            out.append(ch)
+    return "".join(out) if changed else text
+
+
+def _preview_lines(lines: tuple[str, ...] | list[str]) -> list[str]:
+    return [line for raw in lines if (line := preview_line(raw))]
 
 
 def _lead_info(root: Path, mission: str, spellings: list[str], clean: Any) -> tuple[dict | None, dict | None]:
@@ -84,7 +103,7 @@ def _lead_info(root: Path, mission: str, spellings: list[str], clean: Any) -> tu
         "harness": clean(record.get("harness") or ""),
         "model": clean(record.get("model") or ""),
         "started_at": clean(record.get("started_at") or ""),
-        "output": [preview_line(line) for line in lines],
+        "output": _preview_lines(lines),
     }
     return record, info
 
@@ -122,15 +141,22 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
     now = utc_now()
     clean, spellings, _ = _clean_for(state, events)
     replayed = cli.replayed_claims(events)
+    superseded = evidence.superseded_claims(events) if hasattr(evidence, "superseded_claims") else set()
 
     finish_events = [ev for ev in events if ev.event_type is EventType.MISSION_FINISH]
     finish_ts = finish_events[-1].timestamp if finish_events and state.status == "FINISHED" else None
     aborted, abort_ts = _is_aborted(events)
     clock_end = finish_ts or abort_ts or now
 
+    needs_collect_by_worker: dict[int, bool] = {}
+    for worker in state.workers.values():
+        if worker.get("state") in ("SPAWNING", "RUNNING"):
+            needs_collect_by_worker[id(worker)] = bool(cli._needs_collect(worker, now))
+
     view = tui.build_snapshot(
         state, now, replayed, spellings=spellings, events=events,
-        result_path=root / requested / "result.json", needs_collect_fn=cli._needs_collect,
+        result_path=root / requested / "result.json",
+        needs_collect_fn=lambda w, _now: needs_collect_by_worker.get(id(w), False),
         age_seconds_fn=cli._age_seconds,
     )
     result = asdict(view)
@@ -157,6 +183,9 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
         )
 
     lead_record, lead = _lead_info(root, requested, spellings, clean)
+    if (lead_record is not None and lead is not None and not lead["running"]
+            and state.status == "ACTIVE" and not aborted):
+        ensure_collectors(root, requested, state, command_fn=web_actions._command, dedupe=True)
     result["aborted"] = aborted
     result["lead"] = lead
     result["decisions"] = [
@@ -164,8 +193,10 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
          "why": clean(d.why), "result": clean(d.result)}
         for d in reversed(state.decisions)
     ][:50]
-    result.update(_task_projection(root, requested, state, events, clean, replayed, start, clock_end,
-                                    lead_record, lead, aborted, finish_ts, now))
+    result.update(_task_projection(
+        root, requested, state, events, clean, replayed, superseded, needs_collect_by_worker,
+        start, clock_end, lead_record, lead, aborted, finish_ts, now,
+    ))
 
     selected_lead = selected == "lead" and "lead" not in state.workers and lead is not None
     if selected_lead:
@@ -176,7 +207,7 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
         focus = focus or next((w for w in view.workers if w.animating), view.workers[0])
         lines = worker_tail(root, requested, focus.key, state.workers[focus.key].get("details", {}), spellings)
         result["selected"] = focus.name
-        result["output"] = [preview_line(line) for line in lines]
+        result["output"] = _preview_lines(lines)
     return result
 
 
@@ -192,19 +223,42 @@ def _role_end_ts(events: list[Any], role: str, clock_end: str) -> str:
     return end
 
 
+def _branch_tips(project: Path) -> dict[str, str]:
+    out = _git_text(project, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
+    tips: dict[str, str] = {}
+    if not out:
+        return tips
+    for line in out.splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and parts[0] and parts[1]:
+            tips[parts[0]] = parts[1].strip()
+    return tips
+
+
 def _task_projection(root: Path, mission: str, state: Any, events: list[Any], clean: Any,
-                     replayed: set[str], start: str, clock_end: str, lead_record: dict | None,
+                     replayed: set[str], superseded: set[str], needs_collect_by_worker: dict[int, bool],
+                     start: str, clock_end: str, lead_record: dict | None,
                      lead: dict | None, aborted: bool, finish_ts: str | None, now: str) -> dict:
-    role_events: dict[str, list[Any]] = {}
-    for ev in events:
-        if ev.role:
-            role_events.setdefault(ev.role, []).append(ev)
     base_sha = state.defaults.get("base_sha") if isinstance(state.defaults.get("base_sha"), str) else None
     project = None
+    toplevel = None
+    target_branch = None
+    target_sha = None
+    branch_tips: dict[str, str] | None = None
+    mission_over = state.status == "FINISHED" or aborted
     if any(isinstance((state.workers[r].get("details") or {}).get("branch"), str)
            and (state.workers[r].get("details") or {}).get("branch")
            for r in state.workers):
         project = project_dir(root)
+        toplevel = cli.git_toplevel(project)
+        if toplevel is not None:
+            target_branch = _target_branch(project)
+            branch_tips = _branch_tips(project)
+            target_ref = f"refs/heads/{target_branch}" if target_branch else None
+            target_sha = (
+                branch_tips.get(target_ref) if target_ref is not None
+                else _git_text(project, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+            )
 
     checklist_rows = _checklist_rows(state)
 
@@ -232,17 +286,21 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
         fail_ev = ctx["fail_ev"]
         reap_ev = ctx["reap_ev"]
         raw_state = ctx["raw_state"]
-        needs_collect = (raw_state in ("SPAWNING", "RUNNING") and cli._needs_collect(worker, now))
+        needs_collect = needs_collect_by_worker.get(id(worker), False)
         claims_out = []
         for key, claim_id, claim in ctx["claims"]:
-            replay = "verified" if key in replayed else "pending"
-            if replay != "verified":
+            if key in superseded:
+                replay = "superseded"
+            elif key in replayed:
+                replay = "verified"
+            else:
+                replay = "pending"
                 generation = last_complete.seq if last_complete else 0
                 if any(ev.event_type is EventType.CLAIM_VERIFIED and ev.seq > generation
                        and ev.payload.get("claim_id") == claim_id for ev in rev):
                     replay = "failed"
-            evidence = claim.evidence
-            command = evidence.command if evidence is not None else None
+            ev_rec = claim.evidence
+            command = ev_rec.command if ev_rec is not None else None
             claims_out.append({
                 "id": clean(claim_id),
                 "summary": clean(claim.summary),
@@ -256,7 +314,18 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             raw_artifacts = result_payload.get("artifacts") if isinstance(result_payload, dict) else None
             if isinstance(raw_artifacts, list):
                 artifacts = [clean(a) for a in raw_artifacts if isinstance(a, str)]
-        branch_status = _branch_status(project, base_sha, worker, clean) if project is not None else None
+        branch_status = (
+            _branch_status(
+                project, base_sha, worker, clean,
+                toplevel=toplevel,
+                target_branch=target_branch,
+                target_sha=target_sha,
+                branch_tips=branch_tips,
+                skip_status=mission_over,
+                stats_cache=_BRANCH_STATS_CACHE,
+            )
+            if project is not None and toplevel is not None else None
+        )
         work_begin_ts = spawned_at
         work_end_ts: str | None = None
         wait_begin_ts: str | None = None
@@ -306,12 +375,12 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "provider": clean(details.get("provider_family") or details.get("provider") or ""),
             "harness": clean(details.get("harness") or ""),
             "model": clean(details.get("model") or ""),
-            "work_began_s": _sec(start, work_begin_ts),
-            "work_ended_s": _sec(start, work_end_ts),
-            "wait_began_s": _sec(start, wait_begin_ts),
-            "wait_ended_s": _sec(start, wait_end_ts),
-            "work_s": _dur(work_begin_ts, work_end_ts) or 0.0,
-            "wait_s": _dur(wait_begin_ts, wait_end_ts) or 0.0,
+            "work_began_s": _elapsed(start, work_begin_ts),
+            "work_ended_s": _elapsed(start, work_end_ts),
+            "wait_began_s": _elapsed(start, wait_begin_ts),
+            "wait_ended_s": _elapsed(start, wait_end_ts),
+            "work_s": _elapsed(work_begin_ts, work_end_ts) or 0.0,
+            "wait_s": _elapsed(wait_begin_ts, wait_end_ts) or 0.0,
             "summary": clean(summary_raw),
             "verdict": clean(worker.get("result_status", "")),
             "launch": launch,
@@ -342,11 +411,11 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "provider": LEAD_PROVIDERS.get(lead["harness"], ""),
             "harness": lead["harness"],
             "model": lead["model"],
-            "work_began_s": _sec(start, started),
-            "work_ended_s": _sec(start, work_end),
+            "work_began_s": _elapsed(start, started),
+            "work_ended_s": _elapsed(start, work_end),
             "wait_began_s": None,
             "wait_ended_s": None,
-            "work_s": _dur(started, work_end) or 0.0,
+            "work_s": _elapsed(started, work_end) or 0.0,
             "wait_s": 0.0,
             "summary": "",
             "verdict": "",
@@ -450,12 +519,49 @@ def _parse_patch(text: str) -> list[dict[str, Any]]:
     current: dict[str, Any] | None = None
     hunk: dict[str, Any] | None = None
     old_line = new_line = 0
-    for line in text.splitlines():
+    old_rem = new_rem = 0
+    raw_lines = text.split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+    for line in raw_lines:
+        if hunk is not None and (old_rem > 0 or new_rem > 0):
+            if line.startswith("\\"):
+                continue
+            if line.startswith("+"):
+                hunk["lines"].append({"kind": "add", "old": None, "new": new_line, "text": line[1:]})
+                new_line += 1
+                new_rem -= 1
+                current["additions"] += 1
+            elif line.startswith("-"):
+                hunk["lines"].append({"kind": "del", "old": old_line, "new": None, "text": line[1:]})
+                old_line += 1
+                old_rem -= 1
+                current["deletions"] += 1
+            elif line.startswith(" ") or line == "":
+                hunk["lines"].append({
+                    "kind": "context", "old": old_line, "new": new_line,
+                    "text": line[1:] if line.startswith(" ") else "",
+                })
+                old_line += 1
+                new_line += 1
+                old_rem -= 1
+                new_rem -= 1
+            else:
+                hunk["lines"].append({"kind": "context", "old": old_line, "new": new_line, "text": line})
+                old_line += 1
+                new_line += 1
+                old_rem -= 1
+                new_rem -= 1
+            if old_rem <= 0 and new_rem <= 0:
+                hunk = None
+            continue
+        hunk = None
         if line.startswith("diff --git "):
-            current = {"path": None, "old_path": None, "status": "modified", "additions": 0,
-                       "deletions": 0, "binary": False, "hunks": []}
+            current = {
+                "path": None, "old_path": None, "status": "modified",
+                "additions": 0, "deletions": 0, "binary": False, "mode_change": None, "hunks": [],
+            }
             files.append(current)
-            hunk = None
             rest = line[len("diff --git "):]
             if " b/" in rest:
                 current["_header_b"] = rest.split(" b/", 1)[1]
@@ -467,6 +573,14 @@ def _parse_patch(text: str) -> list[dict[str, Any]]:
             continue
         if line.startswith("deleted file mode "):
             current["status"] = "deleted"
+            continue
+        if line.startswith("old mode "):
+            current["_old_mode"] = line[len("old mode "):].strip()
+            continue
+        if line.startswith("new mode "):
+            new_mode = line[len("new mode "):].strip()
+            old_mode = current.pop("_old_mode", None)
+            current["mode_change"] = f"{old_mode} -> {new_mode}" if old_mode else new_mode
             continue
         if line.startswith("rename from "):
             current["old_path"] = line[len("rename from "):]
@@ -486,7 +600,6 @@ def _parse_patch(text: str) -> list[dict[str, Any]]:
                 if current["status"] == "renamed" and current.get("old_path") is None and old is not None:
                     current["old_path"] = old
             current["binary"] = True
-            hunk = None
             continue
         if line.startswith("--- "):
             path = _diff_path(line[4:])
@@ -504,35 +617,91 @@ def _parse_patch(text: str) -> list[dict[str, Any]]:
             match = _HUNK_RE.match(line)
             if match is None:
                 continue
-            hunk = {"header": line, "lines": []}
+            old_line = int(match.group(1))
+            old_rem = int(match.group(2)) if match.group(2) is not None else 1
+            new_line = int(match.group(3))
+            new_rem = int(match.group(4)) if match.group(4) is not None else 1
+            hunk = {"header": line, "lines": [], "_old_start": old_line, "_new_start": new_line}
             current["hunks"].append(hunk)
-            old_line, new_line = int(match.group(1)), int(match.group(2))
+            if old_rem == 0 and new_rem == 0:
+                hunk = None
             continue
-        if hunk is None:
-            continue
-        if line.startswith("\\"):
-            continue
-        if line.startswith("+"):
-            hunk["lines"].append({"kind": "add", "old": None, "new": new_line, "text": line[1:]})
-            new_line += 1
-            current["additions"] += 1
-        elif line.startswith("-"):
-            hunk["lines"].append({"kind": "del", "old": old_line, "new": None, "text": line[1:]})
-            old_line += 1
-            current["deletions"] += 1
-        elif line.startswith(" ") or line == "":
-            hunk["lines"].append({
-                "kind": "context", "old": old_line, "new": new_line,
-                "text": line[1:] if line.startswith(" ") else "",
-            })
-            old_line += 1
-            new_line += 1
     for item in files:
         if item["path"] is None:
             item["path"] = item.get("_header_b") or item.get("_minus") or ""
         item.pop("_header_b", None)
         item.pop("_minus", None)
+        item.pop("_old_mode", None)
     return files
+
+
+def _starts_inside_pem(project: Path, ref: str | None, path: str | None, line_no: int) -> bool:
+    if not ref or not path or line_no <= 1:
+        return False
+    proc = _git_bytes(project, "show", f"{ref}:{path}")
+    if proc is None or proc.returncode != 0:
+        return False
+    prefix = proc.stdout.decode("utf-8", "replace").split("\n")[:line_no - 1]
+    in_pem = False
+    for text in prefix:
+        if PEM_BEGIN_RE.search(text):
+            in_pem = True
+        if PEM_END_RE.search(text):
+            in_pem = False
+    return in_pem
+
+
+def _redact_side(
+    originals: list[str],
+    clean: Any,
+    *,
+    project: Path,
+    ref: str | None,
+    path: str | None,
+    start_line: int,
+    in_pem: bool,
+) -> tuple[list[str], bool]:
+    if not originals:
+        return [], in_pem
+    out = list(originals)
+    joined = "\n".join(originals)
+    cleaned = clean(joined)
+    if cleaned != joined:
+        parts = cleaned.split("\n")
+        if len(parts) != len(originals):
+            out = [REDACTED_SECRET] * len(originals)
+        else:
+            out = parts
+
+    # Handle keys cut by hunk boundaries or the 256 KiB patch cap.
+    has_end = any(PEM_END_RE.search(text) for text in originals)
+    has_begin = any(PEM_BEGIN_RE.search(text) for text in originals)
+    if not in_pem and ((has_end and not has_begin) or any(_BASE64_LINE_RE.match(t.strip()) for t in originals)):
+        if _starts_inside_pem(project, ref, path, start_line):
+            in_pem = True
+    if in_pem:
+        for i, orig in enumerate(originals):
+            out[i] = REDACTED_SECRET
+            if PEM_END_RE.search(orig):
+                in_pem = False
+    elif has_begin and not has_end:
+        seen_begin = False
+        for i, orig in enumerate(originals):
+            if PEM_BEGIN_RE.search(orig):
+                seen_begin = True
+            if seen_begin:
+                out[i] = REDACTED_SECRET
+        in_pem = True
+    else:
+        for i, orig in enumerate(originals):
+            if PEM_BEGIN_RE.search(orig):
+                in_pem = True
+                out[i] = REDACTED_SECRET
+            elif in_pem:
+                out[i] = REDACTED_SECRET
+            if PEM_END_RE.search(orig):
+                in_pem = False
+    return out, in_pem
 
 
 def diff(root: Path, mission: str, role: str) -> dict:
@@ -568,7 +737,9 @@ def diff(root: Path, mission: str, role: str) -> dict:
         raise ValueError("Cannot read this worker branch.")
     patch = _git_bytes(
         project, "-c", "core.quotePath=false", "-c", "color.ui=false", "-c", "diff.external=",
-        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "-U3",
+        "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
+        "--src-prefix=a/", "--dst-prefix=b/", "-U3",
         f"{base_sha}...{branch_ref}", "--",
     )
     if patch is None or patch.returncode != 0:
@@ -581,15 +752,45 @@ def diff(root: Path, mission: str, role: str) -> dict:
         data = cut[:end + 1] if end >= 0 else b""
     files = _parse_patch(data.decode("utf-8", "replace"))
     for item in files:
-        item["path"] = clean(item["path"])
-        item["old_path"] = clean(item["old_path"]) if item["old_path"] else None
+        raw_path = item["path"]
+        raw_old_path = item["old_path"]
+        old_in_pem = False
+        new_in_pem = False
         for hunk in item["hunks"]:
-            hunk["header"] = clean(hunk["header"])
-            for line in hunk["lines"]:
-                line["text"] = clean(line["text"])
+            old_start = hunk.pop("_old_start", 1)
+            new_start = hunk.pop("_new_start", 1)
+            hlines = hunk["lines"]
+            old_indices = [idx for idx, entry in enumerate(hlines) if entry["kind"] in ("context", "del")]
+            new_indices = [idx for idx, entry in enumerate(hlines) if entry["kind"] in ("context", "add")]
+            # Snapshot both sides before either mutates shared context lines.
+            old_originals = [hlines[idx]["text"] for idx in old_indices]
+            new_originals = [hlines[idx]["text"] for idx in new_indices]
+            old_redacted, old_in_pem = _redact_side(
+                old_originals, clean,
+                project=project, ref=base_sha, path=raw_old_path or raw_path,
+                start_line=old_start, in_pem=old_in_pem,
+            )
+            new_redacted, new_in_pem = _redact_side(
+                new_originals, clean,
+                project=project, ref=head_sha, path=raw_path,
+                start_line=new_start, in_pem=new_in_pem,
+            )
+            for idx, orig, new_text in zip(old_indices, old_originals, old_redacted):
+                if new_text != orig:
+                    hlines[idx]["text"] = new_text
+            for idx, orig, new_text in zip(new_indices, new_originals, new_redacted):
+                if new_text != orig:
+                    hlines[idx]["text"] = new_text
+            hunk["header"] = _visible_controls(clean(hunk["header"]))
+            for entry in hlines:
+                entry["text"] = _visible_controls(entry["text"])
+        item["path"] = _visible_controls(clean(raw_path))
+        item["old_path"] = _visible_controls(clean(raw_old_path)) if raw_old_path else None
     stat_proc = _git_proc(
         project, "-c", "core.quotePath=false", "-c", "color.ui=false", "-c", "diff.external=",
-        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--stat",
+        "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
+        "--src-prefix=a/", "--dst-prefix=b/", "--stat",
         f"{base_sha}...{branch_ref}", "--",
     )
     stat = clean(stat_proc.stdout.strip()) if stat_proc is not None and stat_proc.returncode == 0 else ""
@@ -603,6 +804,42 @@ def diff(root: Path, mission: str, role: str) -> dict:
     }
 
 
+def _mission_spellings(root: Path, mission: str | None) -> list[str]:
+    if not isinstance(mission, str) or not mission.strip():
+        return []
+    try:
+        mid = validate_mission_id(mission.strip())
+    except ValueError:
+        return []
+    if not (root / DB_NAME).is_file():
+        return []
+    try:
+        store = LedgerStore(root)
+        events = store.status_events(mid)
+        state = cli.mission_state(events)
+        return cli.held_out_redactions(state, events)
+    except (ValueError, OSError, sqlite3.Error):
+        return []
+
+
+def _clean_post_body(root: Path, mission: str | None, value: Any) -> Any:
+    redacted = cli.redact_data(value)[0]
+    spellings = _mission_spellings(root, mission)
+    if not spellings:
+        return redacted
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, str):
+            return cli.redact_held_out(redact_text(node), spellings)
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        if isinstance(node, dict):
+            return {walk(k) if isinstance(k, str) else k: walk(v) for k, v in node.items()}
+        return node
+
+    return walk(redacted)
+
+
 def _setup(root: Path, mission: str | None, interval: float) -> dict:
     project = project_dir(root)
     top = cli.git_toplevel(root.parent)
@@ -611,12 +848,20 @@ def _setup(root: Path, mission: str | None, interval: float) -> dict:
     dirty = False
     if is_repo:
         branch = _target_branch(project)
-        status = _git_text(project, "status", "--porcelain")
+        status = _git_text(project, "--no-optional-locks", "status", "--porcelain")
         dirty = bool(status) if status is not None else False
+    defaults = BudgetConfig()
     return {
         "project": redact_text(project.name),
         "mission": redact_text(mission or ""),
         "interval": interval,
+        "default_budget": {
+            "max_spawns": defaults.max_spawns,
+            "max_usd": defaults.max_usd,
+            "max_tokens": defaults.max_tokens,
+            "max_waves": defaults.max_waves,
+            "wall_timeout_s": defaults.wall_timeout_s,
+        },
         "is_git_repo": is_repo,
         "branch": redact_text(branch) if branch else None,
         "dirty": dirty,
@@ -636,6 +881,10 @@ class Dashboard(ThreadingHTTPServer):
 
     def mission_lock(self, mission: str) -> threading.Lock:
         with self._locks_guard:
+            if len(self._mission_locks) > 256:
+                for key in list(self._mission_locks):
+                    if key != mission and not self._mission_locks[key].locked():
+                        self._mission_locks.pop(key, None)
             return self._mission_locks.setdefault(mission, threading.Lock())
 
 
@@ -649,7 +898,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle(self):
         try:
             super().handle()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
     def send_body(self, code, data, mime="application/json"):
@@ -664,19 +913,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
 
     def do_GET(self):
         try:
             self.route(post=False)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
     def do_POST(self):
         try:
             self.route(post=True)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
     def _json_body(self) -> dict:
@@ -701,6 +950,7 @@ class Handler(BaseHTTPRequestHandler):
             post and self.headers.get("Origin") != server.origin
         ):
             return self.send_body(403, {"error": "Open the private URL printed by asw watch --web."})
+        post_mission: str | None = None
         try:
             if not post and url.path == "/api/setup":
                 return self.send_body(200, cli.redact_data(_setup(server.root, server.mission, server.interval))[0])
@@ -730,9 +980,13 @@ class Handler(BaseHTTPRequestHandler):
                         code, body = action(server.root, data)
                     finally:
                         server.launch_lock.release()
+                    post_mission = body.get("mission") if isinstance(body, dict) and isinstance(body.get("mission"), str) else None
                 else:
-                    mission = data.get("mission")
-                    lock = server.mission_lock(mission) if isinstance(mission, str) and mission.strip() else None
+                    raw_mission = data.get("mission")
+                    lock = None
+                    if isinstance(raw_mission, str) and raw_mission.strip():
+                        post_mission = validate_mission_id(raw_mission.strip())
+                        lock = server.mission_lock(post_mission)
                     if lock is not None and not lock.acquire(blocking=False):
                         return self.send_body(409, {"error": "Another change is in progress for this mission."})
                     try:
@@ -740,13 +994,15 @@ class Handler(BaseHTTPRequestHandler):
                     finally:
                         if lock is not None:
                             lock.release()
-                return self.send_body(code, cli.redact_data(body)[0])
+                return self.send_body(code, _clean_post_body(server.root, post_mission, body))
             self.send_body(404, {"error": "Unknown route."})
         except ActionError as exc:
-            self.send_body(exc.status, exc.body)
+            body = _clean_post_body(server.root, post_mission, exc.body) if post else exc.body
+            self.send_body(exc.status, body)
         except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, TypeError, AttributeError) as exc:
             message = redact_text(str(exc)) if url.path != "/api/watch" else "Cannot read this mission. Check asw status."
-            self.send_body(400, {"error": message})
+            body = _clean_post_body(server.root, post_mission, {"error": message}) if post else {"error": message}
+            self.send_body(400, body)
 
 
 def serve(root: Path, mission: str | None, interval: float) -> int:

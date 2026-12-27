@@ -494,7 +494,7 @@ class LedgerStore:
             if fingerprint() != before:
                 continue
             return result
-        raise AssertionError("unreachable")
+        raise ValueError("Ledger is busy; try again.")
 
     def recent_missions(self, limit: int = 50) -> list[str]:
         """Newest initialized missions for the dashboard's history picker."""
