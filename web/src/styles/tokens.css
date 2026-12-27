@@ -27,7 +27,9 @@
 
   --border-subtle: #26272c;
   --border-strong: #363840;
+  --border-input: #6e7180;
   --border-review: rgba(212, 242, 104, 0.34);
+  --focus-ring: #d4d6df;
 
   --text-primary: #ececf0;
   --text-secondary: #9c9da7;

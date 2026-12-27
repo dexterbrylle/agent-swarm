@@ -87,7 +87,7 @@ export function DiffDrawer({
           {!loading && !error && diff && (
             <>
               {diff.truncated && (
-                <div className="banner banner-amber" role="status">
+                <div className="banner" role="status">
                   Patch output exceeded 256 KiB and was truncated at a line boundary.
                 </div>
               )}

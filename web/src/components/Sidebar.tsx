@@ -1,5 +1,7 @@
+import { useEffect, useRef, type RefObject } from "react";
 import { formatMissionLabel } from "../format";
 import type { SetupInfo, SidebarSection } from "../types";
+import { useFocusTrap } from "./useFocusTrap";
 
 interface SidebarProps {
   readonly setup: SetupInfo | null;
@@ -13,8 +15,10 @@ interface SidebarProps {
   readonly agentCount: number;
   readonly branchCount: number;
   readonly gatesSummary: string;
+  readonly isMobile: boolean;
   readonly mobileOpen: boolean;
   readonly onCloseMobile: () => void;
+  readonly returnFocusRef?: RefObject<HTMLButtonElement | null>;
 }
 
 const NAV_ITEMS: readonly { readonly id: SidebarSection; readonly label: string }[] = [
@@ -36,9 +40,37 @@ export function Sidebar({
   agentCount,
   branchCount,
   gatesSummary,
+  isMobile,
   mobileOpen,
   onCloseMobile,
+  returnFocusRef,
 }: SidebarProps) {
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const wasMobileOpenRef = useRef(false);
+  const isMobileHidden = isMobile && !mobileOpen;
+
+  useFocusTrap(isMobile && mobileOpen, sidebarRef, onCloseMobile);
+
+  useEffect(() => {
+    const el = sidebarRef.current;
+    if (!el) {
+      return;
+    }
+    el.inert = isMobileHidden;
+    if (isMobileHidden) {
+      el.setAttribute("inert", "");
+    } else {
+      el.removeAttribute("inert");
+    }
+  }, [isMobileHidden]);
+
+  useEffect(() => {
+    if (wasMobileOpenRef.current && !mobileOpen && isMobile) {
+      returnFocusRef?.current?.focus();
+    }
+    wasMobileOpenRef.current = mobileOpen;
+  }, [mobileOpen, isMobile, returnFocusRef]);
+
   function badgeFor(id: SidebarSection): { text: string; amber: boolean } | null {
     switch (id) {
       case "tasks":
@@ -55,6 +87,7 @@ export function Sidebar({
   const missionIds = Array.from(
     new Set([selectedMission, ...history].filter((id) => id.length > 0)),
   );
+  const itemTabIndex = isMobileHidden ? -1 : undefined;
 
   return (
     <>
@@ -65,7 +98,13 @@ export function Sidebar({
           onClick={onCloseMobile}
         />
       )}
-      <aside className={`sidebar${mobileOpen ? " open" : ""}`} aria-label="Workspace navigation">
+      <aside
+        id="workspace-sidebar"
+        ref={sidebarRef}
+        className={`sidebar${mobileOpen ? " open" : ""}`}
+        aria-label="Workspace navigation"
+        aria-hidden={isMobileHidden || undefined}
+      >
         <div className="sidebar-brand">
           <img src="/scout.svg" alt="" width={22} height={22} />
           <div className="sidebar-brand-text">
@@ -87,6 +126,7 @@ export function Sidebar({
                     key={item.id}
                     type="button"
                     className="sidebar-item"
+                    tabIndex={itemTabIndex}
                     aria-current={section === item.id ? "page" : undefined}
                     onClick={() => {
                       onSelectSection(item.id);
@@ -113,6 +153,7 @@ export function Sidebar({
               <button
                 type="button"
                 className="sidebar-item"
+                tabIndex={itemTabIndex}
                 aria-current={selectedMission === "" ? "true" : undefined}
                 onClick={() => {
                   onSelectMission("");
@@ -128,6 +169,7 @@ export function Sidebar({
                     key={id}
                     type="button"
                     className="sidebar-item"
+                    tabIndex={itemTabIndex}
                     title={id}
                     aria-current={isSelected && selectedMission === id ? "true" : undefined}
                     onClick={() => {
@@ -149,10 +191,7 @@ export function Sidebar({
         </div>
 
         <div className="sidebar-footer">
-          <span
-            className={`status-dot${setup?.is_git_repo ? (setup.dirty ? " status-dot-wait" : " status-dot-live") : ""}`}
-            aria-hidden="true"
-          />
+          <span className="status-dot" aria-hidden="true" />
           <span className="sidebar-footer-text mono" title={setup?.branch ?? ""}>
             {setup?.is_git_repo
               ? `${setup.branch ?? "detached"}${setup.dirty ? " (dirty)" : ""}`

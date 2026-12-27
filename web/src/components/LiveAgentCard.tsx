@@ -1,10 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { formatDuration } from "../format";
+import {
+  formatDuration,
+  isConfirmationTargetValid,
+  isLeadStoppable,
+  isWorkerReapable,
+  type ReapLeadTarget,
+  type ReapWorkerTarget,
+} from "../format";
 import type { LeadState, TaskRow, WorkerLegacyRow } from "../types";
 import { ConfirmInline } from "./ConfirmInline";
 
 interface LiveAgentCardProps {
+  readonly missionId: string;
   readonly selectedRole: string | null;
+  readonly outputRole: string | null;
   readonly tasks: readonly TaskRow[];
   readonly workers: readonly WorkerLegacyRow[];
   readonly lead: LeadState | null;
@@ -13,12 +22,19 @@ interface LiveAgentCardProps {
   readonly missionActive: boolean;
   readonly reaping: boolean;
   readonly onSelectRole: (role: string) => void;
-  readonly onReapRole: (role: string, reason: string) => Promise<void>;
-  readonly onStopLead: (reason: string) => Promise<void>;
+  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<void>;
+  readonly onStopLead: (target: ReapLeadTarget, reason: string) => Promise<void>;
+}
+
+interface PausedLogSnapshot {
+  readonly key: string;
+  readonly lines: readonly string[];
 }
 
 export function LiveAgentCard({
+  missionId,
   selectedRole,
+  outputRole,
   tasks,
   workers,
   lead,
@@ -30,20 +46,17 @@ export function LiveAgentCard({
   onReapRole,
   onStopLead,
 }: LiveAgentCardProps) {
-  const [paused, setPaused] = useState(false);
-  const [confirmStop, setConfirmStop] = useState(false);
+  const [pausedSnapshot, setPausedSnapshot] = useState<PausedLogSnapshot | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<ReapWorkerTarget | ReapLeadTarget | null>(null);
   const [stopReason, setStopReason] = useState("");
-  const [frozenOutput, setFrozenOutput] = useState<readonly string[]>(output);
 
   const logRef = useRef<HTMLPreElement | null>(null);
   const stickToBottomRef = useRef(true);
-  const prevRoleRef = useRef<string | null>(selectedRole);
+  const reapTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const restoreReapFocusRef = useRef(false);
 
-  if (prevRoleRef.current !== selectedRole) {
-    prevRoleRef.current = selectedRole;
-  }
-
-  const showingLead = selectedRole === "lead" || (selectedRole === null && lead !== null && workers.length === 0);
+  const showingLead =
+    selectedRole === "lead" || (selectedRole === null && lead !== null && workers.length === 0);
   const selectedTask = !showingLead
     ? tasks.find((t) => t.role !== null && t.role === selectedRole) ??
       tasks.find((t) => t.kind === "worker") ??
@@ -53,22 +66,59 @@ export function LiveAgentCard({
     ? workers.find((w) => w.name === (selectedTask?.role ?? selectedRole)) ?? null
     : null;
 
-  const liveLines = showingLead && lead && output.length === 0 ? lead.output : output;
-  const displayedLines = paused ? frozenOutput : liveLines;
+  const displayedRole = showingLead
+    ? "lead"
+    : selectedTask?.role ?? selectedWorker?.name ?? selectedRole;
+  const targetKey = displayedRole ? `${missionId}\0${displayedRole}` : null;
+
+  const liveLines: readonly string[] | null = showingLead
+    ? lead !== null
+      ? outputRole === "lead" && output.length > 0
+        ? output
+        : lead.output
+      : outputRole === "lead"
+        ? output
+        : null
+    : displayedRole === null
+      ? []
+      : outputRole === displayedRole
+        ? output
+        : null;
+
+  const isPaused = pausedSnapshot !== null && targetKey !== null && pausedSnapshot.key === targetKey;
+  const displayedLines = isPaused ? pausedSnapshot.lines : liveLines;
 
   useEffect(() => {
-    if (!paused) {
-      setFrozenOutput(liveLines);
-    }
-  }, [paused, liveLines]);
+    setPausedSnapshot((prev) => (prev && prev.key === targetKey ? prev : null));
+    stickToBottomRef.current = true;
+  }, [targetKey]);
 
   useEffect(() => {
     const el = logRef.current;
-    if (!el || paused || !stickToBottomRef.current) {
+    if (!el || isPaused || !stickToBottomRef.current) {
       return;
     }
     el.scrollTop = el.scrollHeight;
-  }, [displayedLines, paused]);
+  }, [displayedLines, isPaused]);
+
+  const confirmValid =
+    confirmTarget !== null &&
+    (showingLead ? confirmTarget.kind === "lead" : confirmTarget.kind === "worker") &&
+    isConfirmationTargetValid(confirmTarget, missionId, missionActive, selectedTask, lead);
+
+  useEffect(() => {
+    if (confirmTarget !== null && !confirmValid) {
+      setConfirmTarget(null);
+      setStopReason("");
+    }
+  }, [confirmTarget, confirmValid]);
+
+  useEffect(() => {
+    if (confirmTarget === null && restoreReapFocusRef.current) {
+      restoreReapFocusRef.current = false;
+      reapTriggerRef.current?.focus();
+    }
+  }, [confirmTarget]);
 
   function handleLogScroll() {
     const el = logRef.current;
@@ -89,7 +139,10 @@ export function LiveAgentCard({
 
   const agentSubtitle = showingLead
     ? [lead?.harness, lead?.model].filter(Boolean).join(" · ")
-    : [selectedTask?.provider || selectedTask?.harness || selectedWorker?.harness, selectedTask?.model || selectedWorker?.model]
+    : [
+        selectedTask?.provider || selectedTask?.harness || selectedWorker?.harness,
+        selectedTask?.model || selectedWorker?.model,
+      ]
         .filter(Boolean)
         .join(" · ");
 
@@ -99,11 +152,9 @@ export function LiveAgentCard({
       : "Stopped"
     : selectedTask?.state || selectedWorker?.state || "Idle";
 
-  const canReapSelected =
-    missionActive &&
-    (showingLead
-      ? Boolean(lead?.running)
-      : selectedTask?.role !== null && selectedTask !== null && selectedTask.lane !== "done");
+  const canReapSelected = showingLead
+    ? isLeadStoppable(missionActive, lead)
+    : isWorkerReapable(missionActive, selectedTask);
 
   return (
     <section className="panel" aria-labelledby="live-agent-heading">
@@ -145,7 +196,11 @@ export function LiveAgentCard({
           </div>
         )}
 
-        {agentSubtitle && <p className="text-secondary" style={{ fontSize: "12px" }}>{agentSubtitle}</p>}
+        {agentSubtitle && (
+          <p className="text-secondary" style={{ fontSize: "12px" }}>
+            {agentSubtitle}
+          </p>
+        )}
 
         <div className="agent-meta-grid">
           <div className="agent-meta-item">
@@ -171,16 +226,16 @@ export function LiveAgentCard({
           <div style={{ display: "flex", gap: "6px" }}>
             <button
               type="button"
+              disabled={!isPaused && (liveLines === null || targetKey === null)}
               onClick={() => {
-                if (!paused) {
-                  setFrozenOutput(liveLines);
-                  setPaused(true);
+                if (!isPaused && liveLines !== null && targetKey !== null) {
+                  setPausedSnapshot({ key: targetKey, lines: [...liveLines] });
                 } else {
-                  setPaused(false);
+                  setPausedSnapshot(null);
                 }
               }}
             >
-              {paused ? "Resume log" : "Pause log"}
+              {isPaused ? "Resume log" : "Pause log"}
             </button>
           </div>
         </div>
@@ -192,7 +247,11 @@ export function LiveAgentCard({
           aria-label={`${agentTitle} output`}
           onScroll={handleLogScroll}
         >
-          {displayedLines.length > 0 ? displayedLines.join("\n") : "No output recorded yet."}
+          {displayedLines === null
+            ? `Loading output for ${agentTitle}...`
+            : displayedLines.length > 0
+              ? displayedLines.join("\n")
+              : "No output recorded yet."}
         </pre>
 
         <div style={{ fontSize: "12px" }}>
@@ -200,12 +259,24 @@ export function LiveAgentCard({
           <span>{nextAction || "Waiting for updates"}</span>
         </div>
 
-        {canReapSelected && !confirmStop && (
+        {canReapSelected && !confirmValid && (
           <div>
             <button
+              ref={reapTriggerRef}
               type="button"
               className="btn-danger"
-              onClick={() => setConfirmStop(true)}
+              onClick={() => {
+                if (showingLead) {
+                  setConfirmTarget({ kind: "lead", mission: missionId });
+                } else if (selectedTask?.role) {
+                  setConfirmTarget({
+                    kind: "worker",
+                    mission: missionId,
+                    role: selectedTask.role,
+                    launch: selectedTask.launch,
+                  });
+                }
+              }}
               disabled={reaping}
             >
               {showingLead ? "Stop lead" : "Reap worker"}
@@ -213,29 +284,31 @@ export function LiveAgentCard({
           </div>
         )}
 
-        {confirmStop && (
+        {confirmValid && confirmTarget !== null && (
           <ConfirmInline
             message={
-              showingLead
+              confirmTarget.kind === "lead"
                 ? "Stop the autonomous lead process?"
-                : `Stop and reap worker "${selectedTask?.role ?? ""}"?`
+                : `Stop and reap worker "${confirmTarget.role}"?`
             }
-            confirmLabel={showingLead ? "Confirm stop lead" : "Confirm reap"}
+            confirmLabel={confirmTarget.kind === "lead" ? "Confirm stop lead" : "Confirm reap"}
             busy={reaping}
             busyLabel="Stopping..."
             reason={stopReason}
             onReasonChange={setStopReason}
             onConfirm={async () => {
-              if (showingLead) {
-                await onStopLead(stopReason);
-              } else if (selectedTask?.role) {
-                await onReapRole(selectedTask.role, stopReason);
+              const target = confirmTarget;
+              if (target.kind === "lead") {
+                await onStopLead(target, stopReason);
+              } else {
+                await onReapRole(target, stopReason);
               }
-              setConfirmStop(false);
+              setConfirmTarget(null);
               setStopReason("");
             }}
             onCancel={() => {
-              setConfirmStop(false);
+              restoreReapFocusRef.current = true;
+              setConfirmTarget(null);
               setStopReason("");
             }}
           />

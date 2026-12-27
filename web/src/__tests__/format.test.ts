@@ -1,13 +1,24 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   captureReviewBaseline,
   computeTimelineSpan,
   describeTaskTiming,
   detectReviewChanges,
+  findConflictingClaimEdits,
   formatDuration,
   formatMetricDuration,
+  isConfirmationTargetValid,
+  isMissionActionable,
+  reconcileClaimCommands,
 } from "../format";
-import { makeReviewTaskFixture, makeRunningTaskFixture, makeTodoTaskFixture } from "./fixtures";
+import {
+  makeMissionFixture,
+  makeReviewTaskFixture,
+  makeRunningTaskFixture,
+  makeTodoTaskFixture,
+} from "./fixtures";
 
 describe("timeline span maths", () => {
   it("computes sequential work and wait segments within [0, 100]%", () => {
@@ -108,5 +119,232 @@ describe("changed-claim guard", () => {
     expect(reasons.join(" | ")).toContain("launch");
     expect(reasons.join(" | ")).toContain("HEAD");
     expect(reasons.join(" | ")).toContain("c-auth");
+  });
+
+  it("detects isolated changes to launch, head_sha, command, verdict eligibility, and replay eligibility", () => {
+    const task = makeReviewTaskFixture({
+      claims: [
+        {
+          id: "c-auth",
+          summary: "Pending verified claim",
+          verdict: "VERIFIED",
+          replay: "pending",
+          command: "pytest -q tests/test_auth.py",
+        },
+        {
+          id: "c-inc",
+          summary: "Inconclusive claim with command",
+          verdict: "INCONCLUSIVE",
+          replay: "pending",
+          command: "pytest -q tests/test_extra.py",
+        },
+        {
+          id: "c-done",
+          summary: "Already verified claim",
+          verdict: "VERIFIED",
+          replay: "verified",
+          command: "pytest -q tests/test_done.py",
+        },
+      ],
+    });
+    const baseline = captureReviewBaseline(task, "m-1");
+
+    // Launch alone
+    expect(detectReviewChanges(baseline, { ...task, launch: "launch-002" }, "m-1")).toEqual([
+      "Worker launch updated",
+    ]);
+
+    // HEAD SHA alone
+    expect(
+      detectReviewChanges(
+        baseline,
+        {
+          ...task,
+          branch_status: { ...task.branch_status!, head_sha: "9999999999999999" },
+        },
+        "m-1",
+      ),
+    ).toHaveLength(1);
+
+    // Command alone
+    expect(
+      detectReviewChanges(
+        baseline,
+        {
+          ...task,
+          claims: [
+            { ...task.claims[0]!, command: "pytest -q tests/test_auth.py -k v2" },
+            task.claims[1]!,
+            task.claims[2]!,
+          ],
+        },
+        "m-1",
+      ),
+    ).toEqual(["Command changed for claim c-auth"]);
+
+    // Verdict eligibility change alone (same ID & command)
+    expect(
+      detectReviewChanges(
+        baseline,
+        {
+          ...task,
+          claims: [
+            task.claims[0]!,
+            { ...task.claims[1]!, verdict: "VERIFIED" },
+            task.claims[2]!,
+          ],
+        },
+        "m-1",
+      ),
+    ).toEqual(["Claim c-inc became eligible for replay"]);
+
+    // Replay state eligibility change alone (verified -> pending, same ID & command)
+    expect(
+      detectReviewChanges(
+        baseline,
+        {
+          ...task,
+          claims: [
+            task.claims[0]!,
+            task.claims[1]!,
+            { ...task.claims[2]!, replay: "pending" },
+          ],
+        },
+        "m-1",
+      ),
+    ).toEqual(["Claim c-done became eligible for replay"]);
+  });
+
+  it("preserves edits to unchanged claims and flags conflicts only when an edited claim's recorded command changes", () => {
+    const task = makeReviewTaskFixture({
+      claims: [
+        {
+          id: "c-1",
+          summary: "First",
+          verdict: "VERIFIED",
+          replay: "pending",
+          command: "pytest -q tests/a.py",
+        },
+        {
+          id: "c-2",
+          summary: "Second",
+          verdict: "VERIFIED",
+          replay: "pending",
+          command: "pytest -q tests/b.py",
+        },
+      ],
+    });
+    const baseline = captureReviewBaseline(task, "m-1");
+    const edited = {
+      "c-1": "pytest -q tests/a.py -k custom",
+      "c-2": "pytest -q tests/b.py",
+    };
+
+    // Unrelated update (head_sha + c-2 command changed, c-1 unchanged)
+    const unrelatedUpdate = makeReviewTaskFixture({
+      branch_status: { ...task.branch_status!, head_sha: "2222222222222222" },
+      claims: [
+        task.claims[0]!,
+        { ...task.claims[1]!, command: "pytest -q tests/b_v2.py" },
+      ],
+    });
+    expect(findConflictingClaimEdits(baseline, edited, unrelatedUpdate)).toEqual([]);
+    expect(reconcileClaimCommands(baseline, edited, unrelatedUpdate)).toEqual({
+      "c-1": "pytest -q tests/a.py -k custom",
+      "c-2": "pytest -q tests/b_v2.py",
+    });
+
+    // Conflicting update on edited claim c-1
+    const conflictingUpdate = makeReviewTaskFixture({
+      claims: [
+        { ...task.claims[0]!, command: "pytest -q tests/a_v2.py" },
+        task.claims[1]!,
+      ],
+    });
+    const conflicts = findConflictingClaimEdits(baseline, edited, conflictingUpdate);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]).toMatchObject({
+      id: "c-1",
+      editedCommand: "pytest -q tests/a.py -k custom",
+      recordedCommand: "pytest -q tests/a_v2.py",
+    });
+
+    expect(
+      reconcileClaimCommands(baseline, edited, conflictingUpdate, {
+        "c-1": { choice: "keep-edit", recordedCommand: "pytest -q tests/a_v2.py" },
+      }),
+    ).toEqual({
+      "c-1": "pytest -q tests/a.py -k custom",
+      "c-2": "pytest -q tests/b.py",
+    });
+
+    expect(
+      reconcileClaimCommands(baseline, edited, conflictingUpdate, {
+        "c-1": { choice: "use-updated", recordedCommand: "pytest -q tests/a_v2.py" },
+      }),
+    ).toEqual({
+      "c-1": "pytest -q tests/a_v2.py",
+      "c-2": "pytest -q tests/b.py",
+    });
+  });
+
+  it("enforces snapshot selection match and confirmation target validity", () => {
+    const m1 = makeMissionFixture({ mission_id: "m-1" });
+    expect(isMissionActionable(m1, "m-1", "m-1", false)).toBe(true);
+    expect(isMissionActionable(m1, "m-1", "m-2", false)).toBe(false);
+    expect(isMissionActionable(m1, "m-1", "m-1", true)).toBe(false);
+
+    const task = makeReviewTaskFixture({ launch: "launch-001" });
+    const target = { kind: "worker" as const, mission: "m-1", role: "coder-1", launch: "launch-001" };
+    expect(isConfirmationTargetValid(target, "m-1", true, task, null)).toBe(true);
+    expect(isConfirmationTargetValid(target, "m-1", true, { ...task, launch: "launch-002" }, null)).toBe(false);
+    expect(isConfirmationTargetValid(target, "m-1", true, { ...task, lane: "done" }, null)).toBe(false);
+    expect(isConfirmationTargetValid(target, "m-1", false, task, null)).toBe(false);
+  });
+});
+
+function hexToRelativeLuminance(hex: string): number {
+  const clean = hex.replace(/^#/, "");
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const toLinear = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = hexToRelativeLuminance(hexA);
+  const l2 = hexToRelativeLuminance(hexB);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+describe("design tokens and CSS contrast / focus rules", () => {
+  it("uses a dedicated field border meeting WCAG 2.1 AA 3:1 non-text contrast and neutral focus ring", () => {
+    const tokensCss = fs.readFileSync(path.resolve(__dirname, "../styles/tokens.css"), "utf8");
+    const layoutCss = fs.readFileSync(path.resolve(__dirname, "../styles/layout.css"), "utf8");
+
+    const tokenValue = (name: string): string => {
+      const match = tokensCss.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`));
+      expect(match?.[1], `Expected token ${name} to be a 6-digit hex color`).toBeTruthy();
+      return match![1]!;
+    };
+
+    const borderInput = tokenValue("--border-input");
+    const bgPanel = tokenValue("--bg-panel");
+    const bgReview = tokenValue("--bg-review");
+    const bgInput = tokenValue("--bg-input");
+
+    expect(contrastRatio(borderInput, bgPanel)).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(borderInput, bgReview)).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(borderInput, bgInput)).toBeGreaterThanOrEqual(3);
+
+    expect(layoutCss).toMatch(
+      /input,\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid var\(--border-input\)/,
+    );
+    expect(layoutCss).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus-ring\)/);
+    expect(layoutCss).not.toMatch(/:focus-visible\s*\{[^}]*var\(--lime\)/);
+    expect(layoutCss).toMatch(/@media \(max-width: 960px\)[\s\S]*\.sidebar\s*\{[^}]*visibility:\s*hidden/);
   });
 });

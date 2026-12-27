@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { computeTimelineSpan, describeTaskTiming, formatDuration } from "../format";
+import { computeTimelineSpan, describeTaskTiming, formatDuration, type ReapWorkerTarget } from "../format";
 import type { TaskLane, TaskRow, ViewMode, WorkerOption } from "../types";
 import { InlineReviewCard, type ReviewDraft } from "./InlineReviewCard";
 
 interface TaskTimelineProps {
+  readonly missionId: string;
   readonly tasks: readonly TaskRow[];
   readonly totalSeconds: number;
   readonly viewMode: ViewMode;
@@ -21,8 +22,13 @@ interface TaskTimelineProps {
   readonly onApprove: (task: TaskRow) => void;
   readonly onRequestChanges: (task: TaskRow) => void;
   readonly onViewDiff: (role: string) => void;
-  readonly onReapRole: (role: string, reason: string) => Promise<void>;
-  readonly onResolveChecklist: (itemId: string, why: string, evidence: string) => Promise<void>;
+  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<void>;
+  readonly onResolveChecklist: (
+    missionId: string,
+    itemId: string,
+    why: string,
+    evidence: string,
+  ) => Promise<boolean>;
 }
 
 const LANE_META: readonly { readonly id: TaskLane; readonly label: string }[] = [
@@ -49,6 +55,7 @@ function laneSummary(lane: TaskLane, count: number): string {
 }
 
 export function TaskTimeline({
+  missionId,
   tasks,
   totalSeconds,
   viewMode,
@@ -283,6 +290,7 @@ export function TaskTimeline({
 
                         {isExpanded && draft && (
                           <InlineReviewCard
+                            missionId={missionId}
                             task={task}
                             draft={draft}
                             missionActive={missionActive}
@@ -368,6 +376,7 @@ export function TaskTimeline({
                               }}
                             >
                               <InlineReviewCard
+                                missionId={missionId}
                                 task={task}
                                 draft={draft}
                                 missionActive={missionActive}

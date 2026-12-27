@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ApiError } from "../api";
-import { formatTokens, formatUsd } from "../format";
+import { formatMissionLabel, formatTokens, formatUsd } from "../format";
 import type {
   LeadHarness,
   LeadOption,
@@ -18,7 +18,10 @@ interface NewSwarmDialogProps {
   readonly setup: SetupInfo | null;
   readonly options: readonly WorkerOption[];
   readonly optionsError: string | null;
+  readonly history?: readonly string[];
   readonly onLoadOptions: () => Promise<void>;
+  readonly onRefreshHistory?: () => Promise<readonly string[] | null>;
+  readonly onSelectMission?: (missionId: string) => void;
   readonly onSubmit: (payload: StartRequest) => Promise<StartResponse>;
   readonly onStarted: (response: StartResponse) => void;
   readonly onClose: () => void;
@@ -27,12 +30,27 @@ interface NewSwarmDialogProps {
 interface WorkerDraft {
   readonly key: number;
   readonly role: string;
-  readonly optionIndex: number;
+  readonly optionId: string;
+  readonly selectedProfile: string;
+  readonly selectedProvider: string;
   readonly task: string;
   readonly write: boolean;
 }
 
+interface AmbiguousStartState {
+  readonly errorMessage: string;
+  readonly priorHistory: readonly string[];
+  readonly refreshedHistory: readonly string[] | null;
+  readonly refreshing: boolean;
+  readonly refreshError: string | null;
+  readonly acknowledged: boolean;
+}
+
 const PLAYBOOKS = ["implement", "investigate", "arena", "interrogate"] as const;
+
+function optionIdentity(opt: Pick<WorkerOption, "profile" | "provider">): string {
+  return `${opt.profile}\0${opt.provider}`;
+}
 
 function parseOptionalNumber(raw: string): number | undefined {
   const trimmed = raw.trim();
@@ -83,14 +101,32 @@ function parseLines(raw: string): readonly string[] {
     .filter((line) => line.length > 0);
 }
 
-function defaultOptionIndex(options: readonly WorkerOption[], rowIndex: number): number {
+function defaultWorkerOption(
+  options: readonly WorkerOption[],
+  rowIndex: number,
+): WorkerOption | null {
   const preferredProfile = rowIndex === 0 ? "scout" : "worker";
-  const prefIdx = options.findIndex((o) => o.installed && o.profile === preferredProfile);
-  if (prefIdx >= 0) {
-    return prefIdx;
+  const pref = options.find((o) => o.installed && o.profile === preferredProfile);
+  if (pref) {
+    return pref;
   }
-  const firstInstalled = options.findIndex((o) => o.installed);
-  return firstInstalled >= 0 ? firstInstalled : 0;
+  return options.find((o) => o.installed) ?? null;
+}
+
+function createWorkerDraft(
+  key: number,
+  role: string,
+  opt: WorkerOption | null,
+): WorkerDraft {
+  return {
+    key,
+    role,
+    optionId: opt ? optionIdentity(opt) : "",
+    selectedProfile: opt?.profile ?? "",
+    selectedProvider: opt?.provider ?? "",
+    task: "",
+    write: false,
+  };
 }
 
 export function NewSwarmDialog({
@@ -98,7 +134,10 @@ export function NewSwarmDialog({
   setup,
   options,
   optionsError,
+  history = [],
   onLoadOptions,
+  onRefreshHistory,
+  onSelectMission,
   onSubmit,
   onStarted,
   onClose,
@@ -106,6 +145,7 @@ export function NewSwarmDialog({
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const nextKeyRef = useRef(1);
+  const mountedRef = useRef(true);
 
   const leads: readonly LeadOption[] = setup?.leads ?? [];
   const firstAvailableLead = leads.find((l) => l.available)?.harness ?? null;
@@ -132,6 +172,14 @@ export function NewSwarmDialog({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorDetails, setErrorDetails] = useState<readonly string[]>([]);
+  const [ambiguousStart, setAmbiguousStart] = useState<AmbiguousStartState | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useFocusTrap(open, panelRef, onClose, !submitting);
 
@@ -141,6 +189,7 @@ export function NewSwarmDialog({
     }
     setErrorMsg(null);
     setErrorDetails([]);
+    setAmbiguousStart(null);
     void onLoadOptions();
   }, [open, onLoadOptions]);
 
@@ -168,8 +217,8 @@ export function NewSwarmDialog({
       const k1 = nextKeyRef.current++;
       const k2 = nextKeyRef.current++;
       return [
-        { key: k1, role: "scout", optionIndex: defaultOptionIndex(options, 0), task: "", write: false },
-        { key: k2, role: "worker-1", optionIndex: defaultOptionIndex(options, 1), task: "", write: false },
+        createWorkerDraft(k1, "scout", defaultWorkerOption(options, 0)),
+        createWorkerDraft(k2, "worker-1", defaultWorkerOption(options, 1)),
       ];
     });
   }, [open, options]);
@@ -186,6 +235,83 @@ export function NewSwarmDialog({
   if (budget?.max_waves !== undefined) budgetSummaryParts.push(`Max waves ${budget.max_waves}`);
   if (budget?.wall_timeout_s !== undefined) budgetSummaryParts.push(`Wall timeout ${budget.wall_timeout_s}s`);
 
+  function resetForm() {
+    setObjective("");
+    setDone("");
+    setTestCmd("");
+    setHeldOutText("");
+    setChecksText("");
+    setWorkers([]);
+    setAmbiguousStart(null);
+    setErrorMsg(null);
+    setErrorDetails([]);
+  }
+
+  async function refreshAmbiguousHistory() {
+    if (!onRefreshHistory) {
+      setAmbiguousStart((prev) =>
+        prev
+          ? {
+              ...prev,
+              refreshing: false,
+              refreshedHistory: [...history],
+              refreshError: null,
+            }
+          : null,
+      );
+      return;
+    }
+
+    setAmbiguousStart((prev) =>
+      prev
+        ? {
+            ...prev,
+            refreshing: true,
+            refreshError: null,
+            acknowledged: false,
+          }
+        : null,
+    );
+
+    try {
+      const nextHistory = await onRefreshHistory();
+      if (!mountedRef.current) return;
+      if (nextHistory === null) {
+        setAmbiguousStart((prev) =>
+          prev
+            ? {
+                ...prev,
+                refreshing: false,
+                refreshError: "Could not refresh mission list. Retry before starting again.",
+              }
+            : null,
+        );
+      } else {
+        setAmbiguousStart((prev) =>
+          prev
+            ? {
+                ...prev,
+                refreshing: false,
+                refreshedHistory: nextHistory,
+                refreshError: null,
+              }
+            : null,
+        );
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      setAmbiguousStart((prev) =>
+        prev
+          ? {
+              ...prev,
+              refreshing: false,
+              refreshError: "Could not refresh mission list. Retry before starting again.",
+            }
+          : null,
+      );
+    }
+  }
+
   function addWorkerRow() {
     if (workers.length >= 20) {
       return;
@@ -194,13 +320,7 @@ export function NewSwarmDialog({
     const idx = workers.length;
     setWorkers((prev) => [
       ...prev,
-      {
-        key,
-        role: `worker-${idx + 1}`,
-        optionIndex: defaultOptionIndex(options, idx),
-        task: "",
-        write: false,
-      },
+      createWorkerDraft(key, `worker-${idx + 1}`, defaultWorkerOption(options, idx)),
     ]);
   }
 
@@ -215,8 +335,8 @@ export function NewSwarmDialog({
           return w;
         }
         const merged = { ...w, ...patch };
-        const opt = options[merged.optionIndex];
-        if (opt && !opt.can_write) {
+        const opt = options.find((o) => optionIdentity(o) === merged.optionId) ?? null;
+        if (!opt || !opt.can_write) {
           return { ...merged, write: false };
         }
         return merged;
@@ -224,9 +344,31 @@ export function NewSwarmDialog({
     );
   }
 
+  function selectWorkerOption(key: number, nextOptionId: string) {
+    const opt = options.find((o) => optionIdentity(o) === nextOptionId) ?? null;
+    updateWorkerRow(key, {
+      optionId: opt ? nextOptionId : "",
+      selectedProfile: opt?.profile ?? "",
+      selectedProvider: opt?.provider ?? "",
+    });
+  }
+
+  const allWorkersValid =
+    workers.length > 0 &&
+    workers.every((row) => {
+      const opt = options.find((o) => optionIdentity(o) === row.optionId);
+      return opt !== undefined && opt.installed;
+    });
+
+  const ambiguousBlocksSubmit =
+    ambiguousStart !== null &&
+    (ambiguousStart.refreshing ||
+      ambiguousStart.refreshError !== null ||
+      !ambiguousStart.acknowledged);
+
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (submitting) {
+    if (submitting || ambiguousBlocksSubmit) {
       return;
     }
     setErrorMsg(null);
@@ -271,9 +413,9 @@ export function NewSwarmDialog({
       }
       const workerPlans: StartWorkerPlan[] = [];
       for (const row of workers) {
-        const opt = options[row.optionIndex];
+        const opt = options.find((o) => optionIdentity(o) === row.optionId);
         if (!opt || !opt.installed) {
-          setErrorMsg(`Select an installed profile for worker "${row.role || "unnamed"}".`);
+          setErrorMsg(`Select an available profile for worker "${row.role || "unnamed"}".`);
           return;
         }
         workerPlans.push({
@@ -296,35 +438,52 @@ export function NewSwarmDialog({
       };
     }
 
+    setAmbiguousStart(null);
     setSubmitting(true);
     try {
       const response = await onSubmit(payload);
-      setObjective("");
-      setDone("");
-      setTestCmd("");
-      setHeldOutText("");
-      setChecksText("");
-      setWorkers([]);
+      if (!mountedRef.current) return;
+      resetForm();
       onStarted(response);
       onClose();
     } catch (err) {
+      if (!mountedRef.current) return;
       if (err instanceof ApiError) {
         setErrorMsg(err.message);
         setErrorDetails(err.errors);
-      } else if (err instanceof Error) {
-        setErrorMsg(err.message);
       } else {
-        setErrorMsg("Failed to start swarm.");
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : "No response received from the dashboard server.";
+        setAmbiguousStart({
+          errorMessage: message,
+          priorHistory: [...history],
+          refreshedHistory: onRefreshHistory ? null : [...history],
+          refreshing: Boolean(onRefreshHistory),
+          refreshError: null,
+          acknowledged: false,
+        });
+        if (onRefreshHistory) {
+          void refreshAmbiguousHistory();
+        }
       }
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   }
 
-  const hasInstalledOption = options.some((o) => o.installed);
   const canSubmit =
     !submitting &&
-    (mode === "lead" ? selectedLead !== null : workers.length > 0 && hasInstalledOption);
+    !ambiguousBlocksSubmit &&
+    (mode === "lead" ? selectedLead !== null : allWorkersValid);
+
+  const ambiguousHistoryList = ambiguousStart?.refreshedHistory ?? history;
+  const newlyAppearedMissions = ambiguousStart
+    ? ambiguousHistoryList.filter((id) => !ambiguousStart.priorHistory.includes(id))
+    : [];
 
   return (
     <div
@@ -386,6 +545,81 @@ export function NewSwarmDialog({
 
         <form id="panel-swarm-form" onSubmit={handleSubmit} style={{ display: "contents" }}>
           <div className="modal-body" role="tabpanel" aria-labelledby={mode === "lead" ? "tab-lead" : "tab-wave"}>
+            {ambiguousStart && (
+              <div className="banner banner-amber" role="alert">
+                <div style={{ display: "flex", flexDirection: "column", gap: "8px", width: "100%" }}>
+                  <div>
+                    <strong>The mission may have started.</strong>
+                    <p className="text-secondary" style={{ marginTop: "3px" }}>
+                      No confirmation was received from the server ({ambiguousStart.errorMessage}).
+                      Check the refreshed mission list before trying again so you do not start a
+                      duplicate mission.
+                    </p>
+                  </div>
+
+                  {ambiguousStart.refreshing ? (
+                    <p className="text-secondary">Refreshing mission list...</p>
+                  ) : ambiguousStart.refreshError ? (
+                    <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                      <span className="text-red">{ambiguousStart.refreshError}</span>
+                      <button type="button" onClick={() => void refreshAmbiguousHistory()}>
+                        Refresh mission list
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      {newlyAppearedMissions.length > 0 ? (
+                        <div>
+                          <div style={{ fontWeight: 500, marginBottom: "4px" }}>
+                            New mission found after refresh:
+                          </div>
+                          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                            {newlyAppearedMissions.map((id) => (
+                              <button
+                                key={id}
+                                type="button"
+                                onClick={() => {
+                                  resetForm();
+                                  onSelectMission?.(id);
+                                  onClose();
+                                }}
+                              >
+                                Open {formatMissionLabel(id)} ({id})
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                          <span className="text-secondary">
+                            Mission list refreshed ({ambiguousHistoryList.length}{" "}
+                            {ambiguousHistoryList.length === 1 ? "mission" : "missions"} recorded).
+                          </span>
+                          <button type="button" onClick={() => void refreshAmbiguousHistory()}>
+                            Refresh mission list
+                          </button>
+                        </div>
+                      )}
+
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={ambiguousStart.acknowledged}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setAmbiguousStart((prev) =>
+                              prev ? { ...prev, acknowledged: checked } : null,
+                            );
+                          }}
+                        />
+                        <span>I checked the mission list and confirmed this swarm did not start</span>
+                      </label>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
             {errorMsg && (
               <div className="banner banner-error" role="alert">
                 <div>
@@ -528,10 +762,16 @@ export function NewSwarmDialog({
 
                 <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
                   {workers.map((row, idx) => {
-                    const selectedOption = options[row.optionIndex];
-                    const writeDisabled = submitting || !selectedOption?.can_write;
+                    const selectedOption =
+                      options.find((o) => optionIdentity(o) === row.optionId) ?? null;
+                    const optionUnavailable =
+                      row.optionId !== "" && (!selectedOption || !selectedOption.installed);
+                    const selectValue =
+                      selectedOption && selectedOption.installed ? row.optionId : "";
+                    const writeDisabled =
+                      submitting || !selectedOption?.installed || !selectedOption?.can_write;
                     const writeReason =
-                      selectedOption && !selectedOption.can_write
+                      selectedOption && selectedOption.installed && !selectedOption.can_write
                         ? selectedOption.write_error || "Write access is unavailable for this option."
                         : null;
 
@@ -555,29 +795,35 @@ export function NewSwarmDialog({
                           <label className="form-field">
                             <span>Profile</span>
                             <select
-                              value={row.optionIndex}
+                              value={selectValue}
                               disabled={submitting}
-                              onChange={(e) =>
-                                updateWorkerRow(row.key, { optionIndex: Number(e.target.value) })
-                              }
+                              onChange={(e) => selectWorkerOption(row.key, e.target.value)}
                             >
-                              {options.map((opt, optIdx) => (
-                                <option
-                                  key={`${opt.profile}-${opt.provider}-${optIdx}`}
-                                  value={optIdx}
-                                  disabled={!opt.installed}
-                                >
-                                  {[
-                                    opt.profile,
-                                    opt.provider,
-                                    opt.model,
-                                    opt.effort,
-                                    !opt.installed ? "CLI not installed" : "",
-                                  ]
-                                    .filter(Boolean)
-                                    .join(" · ")}
+                              {selectValue === "" && (
+                                <option value="" disabled>
+                                  Select an available profile...
                                 </option>
-                              ))}
+                              )}
+                              {options.map((opt) => {
+                                const id = optionIdentity(opt);
+                                return (
+                                  <option
+                                    key={id}
+                                    value={id}
+                                    disabled={!opt.installed}
+                                  >
+                                    {[
+                                      opt.profile,
+                                      opt.provider,
+                                      opt.model,
+                                      opt.effort,
+                                      !opt.installed ? "CLI not installed" : "",
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ")}
+                                  </option>
+                                );
+                              })}
                             </select>
                           </label>
 
@@ -590,6 +836,13 @@ export function NewSwarmDialog({
                             Remove
                           </button>
                         </div>
+
+                        {optionUnavailable && (
+                          <p className="text-amber" role="alert" style={{ fontSize: "11px" }}>
+                            Previously selected profile ({row.selectedProfile} ·{" "}
+                            {row.selectedProvider}) is no longer available. Choose another profile.
+                          </p>
+                        )}
 
                         <label className="form-field">
                           <span>Assignment</span>
@@ -607,7 +860,11 @@ export function NewSwarmDialog({
                           <label className="checkbox-row">
                             <input
                               type="checkbox"
-                              checked={selectedOption?.can_write ? row.write : false}
+                              checked={
+                                selectedOption?.installed && selectedOption.can_write
+                                  ? row.write
+                                  : false
+                              }
                               disabled={writeDisabled}
                               onChange={(e) => updateWorkerRow(row.key, { write: e.target.checked })}
                             />

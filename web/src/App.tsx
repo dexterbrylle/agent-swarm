@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   buildPrivateSessionLink,
+  clearSessionToken,
   createApiClient,
   initSessionToken,
   type ApiClient,
@@ -26,7 +27,19 @@ import { Sidebar } from "./components/Sidebar";
 import { TaskTimeline } from "./components/TaskTimeline";
 import { TopBar } from "./components/TopBar";
 import { WaitBreakdownCard } from "./components/WaitBreakdownCard";
-import { buildInitialClaimCommands, captureReviewBaseline } from "./format";
+import {
+  buildInitialClaimCommands,
+  captureReviewBaseline,
+  detectReviewChanges,
+  isConfirmationTargetValid,
+  isMissionActionable,
+  isTaskReviewActionable,
+  reconcileClaimCommands,
+  taskScopeKey,
+  type AbortMissionTarget,
+  type ReapLeadTarget,
+  type ReapWorkerTarget,
+} from "./format";
 import type {
   ConnectionState,
   DiffPayload,
@@ -36,6 +49,7 @@ import type {
   StartResponse,
   TaskRow,
   ViewMode,
+  WatchMission,
   WatchSnapshot,
   WorkerOption,
 } from "./types";
@@ -45,10 +59,17 @@ interface AppProps {
   readonly clientOverride?: ApiClient;
 }
 
-function createInitialDraft(task: TaskRow): ReviewDraft {
+interface SnapshotRecord {
+  readonly snapshot: WatchSnapshot;
+  readonly requestedMission: string;
+  readonly requestedRole: string | null;
+}
+
+function createInitialDraft(task: TaskRow, missionId: string): ReviewDraft {
   return {
-    baseline: captureReviewBaseline(task),
+    baseline: captureReviewBaseline(task, missionId),
     claimCommands: buildInitialClaimCommands(task),
+    conflictResolutions: {},
     why: "",
     feedbackOpen: false,
     feedback: "",
@@ -58,10 +79,25 @@ function createInitialDraft(task: TaskRow): ReviewDraft {
   };
 }
 
+function detectMobileViewport(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  if (typeof window.matchMedia === "function") {
+    return window.matchMedia("(max-width: 960px)").matches;
+  }
+  return window.innerWidth <= 960;
+}
+
+function isAuthExpiredError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 403;
+}
+
 export function App({ initialToken, clientOverride }: AppProps = {}) {
   const [token] = useState<string | null>(() =>
     initialToken !== undefined ? initialToken : initSessionToken(),
   );
+  const [sessionExpired, setSessionExpired] = useState(false);
 
   const client = useMemo<ApiClient | null>(() => {
     if (clientOverride) {
@@ -83,135 +119,264 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
   const [section, setSection] = useState<SidebarSection>("tasks");
   const [viewMode, setViewMode] = useState<ViewMode>("timeline");
   const [search, setSearch] = useState<string>("");
+  const [isMobile, setIsMobile] = useState<boolean>(() => detectMobileViewport());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [snapshot, setSnapshot] = useState<WatchSnapshot | null>(null);
+  const [snapshotRecord, setSnapshotRecord] = useState<SnapshotRecord | null>(null);
   const [connection, setConnection] = useState<ConnectionState>("connecting");
   const [pollError, setPollError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Persistent interactive UI state across polls
-  const [expandedTaskIds, setExpandedTaskIds] = useState<Readonly<Record<string, true>>>({});
-  const [drafts, setDrafts] = useState<Readonly<Record<string, ReviewDraft>>>({});
-  const [busyByTask, setBusyByTask] = useState<
+  // Mission-scoped persistent interactive UI state across polls (keyed by taskScopeKey(missionId, taskId))
+  const [expandedTaskKeys, setExpandedTaskKeys] = useState<Readonly<Record<string, true>>>({});
+  const [draftsByKey, setDraftsByKey] = useState<Readonly<Record<string, ReviewDraft>>>({});
+  const [busyByKey, setBusyByKey] = useState<
     Readonly<Record<string, "approve" | "request-changes" | "reap" | "resolve">>
   >({});
 
   // Diff drawer state
-  const [diffTarget, setDiffTarget] = useState<{ readonly mission: string; readonly role: string } | null>(null);
+  const [diffTarget, setDiffTarget] = useState<{
+    readonly mission: string;
+    readonly role: string;
+  } | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [diffData, setDiffData] = useState<DiffPayload | null>(null);
 
-  // Mission-level actions
+  // Mission-level actions (scoped by mission ID)
   const [newSwarmOpen, setNewSwarmOpen] = useState(false);
-  const [finishing, setFinishing] = useState(false);
-  const [finishError, setFinishError] = useState<{
-    readonly message: string;
-    readonly gates: Readonly<Record<string, unknown>> | null;
-  } | null>(null);
-  const [confirmHeaderAbort, setConfirmHeaderAbort] = useState(false);
+  const [finishingByMission, setFinishingByMission] = useState<Readonly<Record<string, true>>>({});
+  const [finishErrorByMission, setFinishErrorByMission] = useState<
+    Readonly<
+      Record<
+        string,
+        { readonly message: string; readonly gates: Readonly<Record<string, unknown>> | null }
+      >
+    >
+  >({});
+  const [confirmHeaderAbortTarget, setConfirmHeaderAbortTarget] =
+    useState<AbortMissionTarget | null>(null);
   const [headerAbortReason, setHeaderAbortReason] = useState("");
-  const [aborting, setAborting] = useState(false);
-  const [reapingRole, setReapingRole] = useState<string | null>(null);
-  const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [abortingByMission, setAbortingByMission] = useState<Readonly<Record<string, true>>>({});
+  const [reapingByMission, setReapingByMission] = useState<Readonly<Record<string, string>>>({});
+  const [resolvingByMission, setResolvingByMission] = useState<Readonly<Record<string, string>>>({});
 
-  // Refs for race-free, non-overlapping polling
+  // Refs for race-free, non-overlapping polling, mutations, and focus management
   const selectedMissionRef = useRef(selectedMission);
   selectedMissionRef.current = selectedMission;
 
   const selectedRoleRef = useRef(selectedRole);
   selectedRoleRef.current = selectedRole;
 
+  const snapshotRecordRef = useRef(snapshotRecord);
+  snapshotRecordRef.current = snapshotRecord;
+
+  const sessionExpiredRef = useRef(sessionExpired);
+  sessionExpiredRef.current = sessionExpired;
+
   const intervalMsRef = useRef(1500);
   const pollTimerRef = useRef<number | null>(null);
   const inFlightAbortRef = useRef<AbortController | null>(null);
   const pollInFlightRef = useRef(false);
   const pollVersionRef = useRef(0);
+  const diffAbortRef = useRef<AbortController | null>(null);
+  const diffRequestIdRef = useRef(0);
   const mountedRef = useRef(true);
   const activeMutationsRef = useRef<Set<string>>(new Set());
 
-  const loadOptions = useCallback(async () => {
-    if (!client) return;
-    try {
-      const list = await client.getOptions();
-      if (!mountedRef.current) return;
-      setOptions(list);
-      setOptionsError(null);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setOptionsError(err instanceof Error ? err.message : "Could not load worker options.");
-    }
-  }, [client]);
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const headerAbortTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const restoreHeaderAbortFocusRef = useRef(false);
 
-  const pollOnce = useCallback(async (force: boolean = false) => {
-    if (!client || !mountedRef.current) return;
-    if (!force && pollInFlightRef.current) {
+  const expireSession = useCallback(() => {
+    if (sessionExpiredRef.current) {
       return;
     }
-
+    sessionExpiredRef.current = true;
+    setSessionExpired(true);
+    setConnection("disconnected");
+    setNewSwarmOpen(false);
+    setConfirmHeaderAbortTarget(null);
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-
     inFlightAbortRef.current?.abort();
-    const controller = new AbortController();
-    inFlightAbortRef.current = controller;
-    pollInFlightRef.current = true;
+    inFlightAbortRef.current = null;
+    diffRequestIdRef.current += 1;
+    diffAbortRef.current?.abort();
+    diffAbortRef.current = null;
+    setDiffTarget(null);
+    setDiffData(null);
+    setDiffError(null);
+    setDiffLoading(false);
+    clearSessionToken();
+  }, []);
 
-    const version = ++pollVersionRef.current;
-    const requestedMission = selectedMissionRef.current;
-    const requestedRole = selectedRoleRef.current ?? undefined;
-
-    try {
-      const next = await client.getWatch(
-        {
-          ...(requestedMission ? { mission: requestedMission } : {}),
-          ...(requestedRole ? { role: requestedRole } : {}),
-        },
-        controller.signal,
-      );
-
-      if (!mountedRef.current || version !== pollVersionRef.current) {
-        return;
-      }
-      if (requestedMission !== selectedMissionRef.current) {
-        return;
-      }
-
-      setSnapshot(next);
-      setConnection("live");
-      setPollError(null);
-    } catch (err) {
-      if (!mountedRef.current || version !== pollVersionRef.current) {
-        return;
-      }
-      if (err instanceof DOMException && err.name === "AbortError") {
-        return;
-      }
-      setConnection("disconnected");
-      setPollError(err instanceof Error ? err.message : "Connection to dashboard lost.");
-    } finally {
-      if (version === pollVersionRef.current) {
-        pollInFlightRef.current = false;
-      }
-      if (mountedRef.current && version === pollVersionRef.current) {
-        const base = intervalMsRef.current;
-        const delay = document.hidden ? Math.max(base * 4, 8000) : base;
-        pollTimerRef.current = window.setTimeout(() => {
-          void pollOnce(false);
-        }, delay);
-      }
+  const isViewingMission = useCallback((missionId: string): boolean => {
+    if (sessionExpiredRef.current) {
+      return false;
     }
-  }, [client]);
+    const sel = selectedMissionRef.current;
+    if (sel !== "" && sel !== missionId) {
+      return false;
+    }
+    const rec = snapshotRecordRef.current;
+    if (!rec || rec.snapshot.kind !== "mission") {
+      return false;
+    }
+    return rec.requestedMission === sel && rec.snapshot.mission_id === missionId;
+  }, []);
+
+  const getLiveActionableMission = useCallback((targetMission: string): WatchMission | null => {
+    const rec = snapshotRecordRef.current;
+    const liveMission = rec?.snapshot.kind === "mission" ? rec.snapshot : null;
+    if (
+      !liveMission ||
+      liveMission.mission_id !== targetMission ||
+      !isMissionActionable(
+        liveMission,
+        rec?.requestedMission ?? null,
+        selectedMissionRef.current,
+        sessionExpiredRef.current,
+      )
+    ) {
+      return null;
+    }
+    return liveMission;
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const update = () => {
+      const mobile = detectMobileViewport();
+      setIsMobile(mobile);
+      if (!mobile) {
+        setMobileMenuOpen(false);
+      }
+    };
+    update();
+    const mql = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
+    mql?.addEventListener?.("change", update);
+    window.addEventListener("resize", update);
+    return () => {
+      mql?.removeEventListener?.("change", update);
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  const loadOptions = useCallback(async () => {
+    if (!client || sessionExpiredRef.current) return;
+    try {
+      const list = await client.getOptions();
+      if (!mountedRef.current || sessionExpiredRef.current) return;
+      setOptions(list);
+      setOptionsError(null);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (isAuthExpiredError(err)) {
+        expireSession();
+        return;
+      }
+      setOptionsError(err instanceof Error ? err.message : "Could not load worker options.");
+    }
+  }, [client, expireSession]);
+
+  const pollOnce = useCallback(
+    async (force: boolean = false): Promise<readonly string[] | null> => {
+      if (!client || !mountedRef.current || sessionExpiredRef.current) {
+        return null;
+      }
+      if (!force && pollInFlightRef.current) {
+        return null;
+      }
+
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+
+      inFlightAbortRef.current?.abort();
+      const controller = new AbortController();
+      inFlightAbortRef.current = controller;
+      pollInFlightRef.current = true;
+
+      const version = ++pollVersionRef.current;
+      const requestedMission = selectedMissionRef.current;
+      const requestedRole = selectedRoleRef.current ?? null;
+
+      try {
+        const next = await client.getWatch(
+          {
+            ...(requestedMission ? { mission: requestedMission } : {}),
+            ...(requestedRole ? { role: requestedRole } : {}),
+          },
+          controller.signal,
+        );
+
+        if (
+          !mountedRef.current ||
+          sessionExpiredRef.current ||
+          version !== pollVersionRef.current
+        ) {
+          return null;
+        }
+        if (requestedMission !== selectedMissionRef.current) {
+          return null;
+        }
+
+        const nextRecord: SnapshotRecord = {
+          snapshot: next,
+          requestedMission,
+          requestedRole,
+        };
+        snapshotRecordRef.current = nextRecord;
+        setSnapshotRecord(nextRecord);
+        setConnection("live");
+        setPollError(null);
+        return next.history;
+      } catch (err) {
+        if (!mountedRef.current || version !== pollVersionRef.current) {
+          return null;
+        }
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return null;
+        }
+        if (isAuthExpiredError(err)) {
+          expireSession();
+          return null;
+        }
+        setConnection("disconnected");
+        setPollError(err instanceof Error ? err.message : "Connection to dashboard lost.");
+        return null;
+      } finally {
+        if (version === pollVersionRef.current) {
+          pollInFlightRef.current = false;
+        }
+        if (
+          mountedRef.current &&
+          !sessionExpiredRef.current &&
+          version === pollVersionRef.current
+        ) {
+          const base = intervalMsRef.current;
+          const delay = document.hidden ? Math.max(base * 4, 8000) : base;
+          pollTimerRef.current = window.setTimeout(() => {
+            void pollOnce(false);
+          }, delay);
+        }
+      }
+    },
+    [client, expireSession],
+  );
 
   const loadSetupAndStart = useCallback(async () => {
-    if (!client) return;
+    if (!client || sessionExpiredRef.current) return;
     setSetupError(null);
     try {
       const info = await client.getSetup();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || sessionExpiredRef.current) return;
       setSetup(info);
       intervalMsRef.current = Math.max(250, Math.round(info.interval * 1000));
       if (info.mission) {
@@ -222,10 +387,14 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       void pollOnce(true);
     } catch (err) {
       if (!mountedRef.current) return;
+      if (isAuthExpiredError(err)) {
+        expireSession();
+        return;
+      }
       setConnection("disconnected");
       setSetupError(err instanceof Error ? err.message : "Could not connect to dashboard server.");
     }
-  }, [client, loadOptions, pollOnce]);
+  }, [client, expireSession, loadOptions, pollOnce]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -236,13 +405,14 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         window.clearTimeout(pollTimerRef.current);
       }
       inFlightAbortRef.current?.abort();
+      diffAbortRef.current?.abort();
     };
   }, [loadSetupAndStart]);
 
   useEffect(() => {
     if (!client) return;
     function handleVisibility() {
-      if (!document.hidden && setup) {
+      if (!document.hidden && setup && !sessionExpiredRef.current) {
         void pollOnce(false);
       }
     }
@@ -250,25 +420,51 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     return () => document.removeEventListener("visibilitychange", handleVisibility);
   }, [client, setup, pollOnce]);
 
+  const closeDiff = useCallback(() => {
+    diffRequestIdRef.current += 1;
+    diffAbortRef.current?.abort();
+    diffAbortRef.current = null;
+    setDiffTarget(null);
+    setDiffData(null);
+    setDiffError(null);
+    setDiffLoading(false);
+  }, []);
+
   const fetchDiff = useCallback(
     async (missionId: string, role: string) => {
-      if (!client) return;
+      if (!client || sessionExpiredRef.current) return;
+      const reqId = ++diffRequestIdRef.current;
+      diffAbortRef.current?.abort();
+      const controller = new AbortController();
+      diffAbortRef.current = controller;
+
       setDiffLoading(true);
       setDiffError(null);
       try {
-        const data = await client.getDiff({ mission: missionId, role });
-        if (!mountedRef.current) return;
+        const data = await client.getDiff({ mission: missionId, role }, controller.signal);
+        if (!mountedRef.current || sessionExpiredRef.current || reqId !== diffRequestIdRef.current) {
+          return;
+        }
         setDiffData(data);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || reqId !== diffRequestIdRef.current) {
+          return;
+        }
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (isAuthExpiredError(err)) {
+          expireSession();
+          return;
+        }
         setDiffError(err instanceof Error ? err.message : "Failed to load diff.");
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && reqId === diffRequestIdRef.current) {
           setDiffLoading(false);
         }
       }
     },
-    [client],
+    [client, expireSession],
   );
 
   function handleSelectMission(missionId: string) {
@@ -279,13 +475,10 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     selectedRoleRef.current = null;
     setSelectedMission(missionId);
     setSelectedRole(null);
-    setExpandedTaskIds({});
-    setDrafts({});
-    setDiffTarget(null);
-    setDiffData(null);
-    setFinishError(null);
+    closeDiff();
     setNotice(null);
-    setConfirmHeaderAbort(false);
+    setConfirmHeaderAbortTarget(null);
+    setHeaderAbortReason("");
     void pollOnce(true);
   }
 
@@ -295,103 +488,141 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     void pollOnce(true);
   }
 
-  function handleToggleTask(task: TaskRow) {
+  function handleToggleTask(missionId: string, task: TaskRow) {
     if (task.role !== null) {
       selectedRoleRef.current = task.role;
       setSelectedRole(task.role);
       void pollOnce(true);
     }
-    setExpandedTaskIds((prev) => {
-      if (prev[task.id]) {
+    const key = taskScopeKey(missionId, task.id);
+    setExpandedTaskKeys((prev) => {
+      if (prev[key]) {
         const next = { ...prev };
-        delete next[task.id];
+        delete next[key];
         return next;
       }
-      return { ...prev, [task.id]: true };
+      return { ...prev, [key]: true };
     });
-    setDrafts((prev) => {
-      if (prev[task.id]) {
+    setDraftsByKey((prev) => {
+      if (prev[key]) {
         return prev;
       }
-      return { ...prev, [task.id]: createInitialDraft(task) };
+      return { ...prev, [key]: createInitialDraft(task, missionId) };
     });
   }
 
-  function handleUpdateDraft(taskId: string, updater: (prev: ReviewDraft) => ReviewDraft) {
-    setDrafts((prev) => {
-      const current = prev[taskId];
+  function handleUpdateDraft(
+    missionId: string,
+    taskId: string,
+    updater: (prev: ReviewDraft) => ReviewDraft,
+  ) {
+    const key = taskScopeKey(missionId, taskId);
+    setDraftsByKey((prev) => {
+      const current = prev[key];
       if (!current) return prev;
-      return { ...prev, [taskId]: updater(current) };
+      return { ...prev, [key]: updater(current) };
     });
   }
 
-  function handleAcknowledgeChanges(task: TaskRow) {
-    setDrafts((prev) => {
-      const current = prev[task.id];
-      const nextBaseline = captureReviewBaseline(task);
-      const freshCommands = buildInitialClaimCommands(task);
+  function handleAcknowledgeChanges(missionId: string, task: TaskRow) {
+    const key = taskScopeKey(missionId, task.id);
+    setDraftsByKey((prev) => {
+      const current = prev[key];
+      const nextBaseline = captureReviewBaseline(task, missionId);
       if (!current) {
-        return { ...prev, [task.id]: createInitialDraft(task) };
+        return { ...prev, [key]: createInitialDraft(task, missionId) };
       }
+      const nextCommands = reconcileClaimCommands(
+        current.baseline,
+        current.claimCommands,
+        task,
+        current.conflictResolutions,
+      );
       return {
         ...prev,
-        [task.id]: {
+        [key]: {
           ...current,
           baseline: nextBaseline,
-          claimCommands: freshCommands,
+          claimCommands: nextCommands,
+          conflictResolutions: {},
           error: null,
         },
       };
     });
   }
 
-  async function handleApprove(task: TaskRow) {
-    if (!client || !snapshot || snapshot.kind !== "mission" || !task.role || !task.launch) {
+  async function handleApprove(missionId: string, task: TaskRow) {
+    if (!client) return;
+    const liveMission = getLiveActionableMission(missionId);
+    const liveTask = liveMission?.tasks.find((t) => t.id === task.id) ?? null;
+    if (!liveMission || !isTaskReviewActionable(true, liveTask) || !liveTask) {
       return;
     }
-    const lockKey = `task:${task.id}`;
-    if (activeMutationsRef.current.has(lockKey) || busyByTask[task.id]) {
+
+    const scopeKey = taskScopeKey(missionId, task.id);
+    const draft = draftsByKey[scopeKey] ?? createInitialDraft(liveTask, missionId);
+    if (
+      !draft.baseline.role ||
+      !draft.baseline.launch ||
+      detectReviewChanges(draft.baseline, liveTask, missionId).length > 0
+    ) {
+      return;
+    }
+
+    const lockKey = `task:${scopeKey}`;
+    if (activeMutationsRef.current.has(lockKey) || busyByKey[scopeKey]) {
       return;
     }
     activeMutationsRef.current.add(lockKey);
-    const draft = drafts[task.id] ?? createInitialDraft(task);
+
     const claimCommands: Record<string, string> = {};
-    for (const claim of task.claims) {
-      if (claim.verdict === "VERIFIED" && claim.replay !== "verified" && claim.command !== null) {
-        claimCommands[claim.id] = draft.claimCommands[claim.id] ?? claim.command;
-      }
+    for (const [claimId, baselineCmd] of Object.entries(draft.baseline.executableClaims)) {
+      claimCommands[claimId] = draft.claimCommands[claimId] ?? baselineCmd;
     }
 
-    setBusyByTask((prev) => ({ ...prev, [task.id]: "approve" }));
-    handleUpdateDraft(task.id, (prev) => ({ ...prev, error: null }));
+    const role = draft.baseline.role;
+    const launch = draft.baseline.launch;
+    const headSha = draft.baseline.head_sha;
+
+    setBusyByKey((prev) => ({ ...prev, [scopeKey]: "approve" }));
+    handleUpdateDraft(missionId, task.id, (prev) => ({ ...prev, error: null }));
 
     try {
       const res = await client.approveWorker({
-        mission: snapshot.mission_id,
-        role: task.role,
-        launch: task.launch,
-        head_sha: task.branch_status?.head_sha ?? null,
+        mission: missionId,
+        role,
+        launch,
+        head_sha: headSha,
         claim_commands: claimCommands,
         ...(draft.why.trim() ? { why: draft.why.trim() } : {}),
       });
       if (!mountedRef.current) return;
-      const parts = [`Approved ${task.role}.`];
-      if (res.merged_sha) parts.push(`Merged ${res.merged_sha.slice(0, 7)}.`);
-      if (res.verified.length > 0) parts.push(`Verified ${res.verified.length} claim(s).`);
-      if (res.skipped_claims.length > 0) {
-        parts.push(`Skipped ${res.skipped_claims.length} claim(s) without command.`);
-      }
-      setNotice(parts.join(" "));
-      setExpandedTaskIds((prev) => {
+
+      setExpandedTaskKeys((prev) => {
+        if (!prev[scopeKey]) return prev;
         const next = { ...prev };
-        delete next[task.id];
+        delete next[scopeKey];
         return next;
       });
-      await pollOnce(true);
+
+      if (isViewingMission(missionId)) {
+        const parts = [`Approved ${role}.`];
+        if (res.merged_sha) parts.push(`Merged ${res.merged_sha.slice(0, 7)}.`);
+        if (res.verified.length > 0) parts.push(`Verified ${res.verified.length} claim(s).`);
+        if (res.skipped_claims.length > 0) {
+          parts.push(`Skipped ${res.skipped_claims.length} claim(s) without command.`);
+        }
+        setNotice(parts.join(" "));
+        await pollOnce(true);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
+      if (isAuthExpiredError(err)) {
+        expireSession();
+        return;
+      }
       if (err instanceof ApiError) {
-        handleUpdateDraft(task.id, (prev) => ({
+        handleUpdateDraft(missionId, task.id, (prev) => ({
           ...prev,
           error: {
             message: err.message,
@@ -400,7 +631,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
           },
         }));
       } else {
-        handleUpdateDraft(task.id, (prev) => ({
+        handleUpdateDraft(missionId, task.id, (prev) => ({
           ...prev,
           error: {
             message: err instanceof Error ? err.message : "Approval failed.",
@@ -412,58 +643,83 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     } finally {
       activeMutationsRef.current.delete(lockKey);
       if (mountedRef.current) {
-        setBusyByTask((prev) => {
+        setBusyByKey((prev) => {
+          if (!prev[scopeKey]) return prev;
           const next = { ...prev };
-          delete next[task.id];
+          delete next[scopeKey];
           return next;
         });
       }
     }
   }
 
-  async function handleRequestChanges(task: TaskRow) {
-    if (!client || !snapshot || snapshot.kind !== "mission" || !task.role || !task.launch) {
+  async function handleRequestChanges(missionId: string, task: TaskRow) {
+    if (!client) return;
+    const liveMission = getLiveActionableMission(missionId);
+    const liveTask = liveMission?.tasks.find((t) => t.id === task.id) ?? null;
+    if (!liveMission || !isTaskReviewActionable(true, liveTask) || !liveTask) {
       return;
     }
-    const lockKey = `task:${task.id}`;
-    if (activeMutationsRef.current.has(lockKey) || busyByTask[task.id]) {
+
+    const scopeKey = taskScopeKey(missionId, task.id);
+    const draft = draftsByKey[scopeKey];
+    if (
+      !draft ||
+      !draft.feedback.trim() ||
+      !draft.baseline.role ||
+      !draft.baseline.launch ||
+      detectReviewChanges(draft.baseline, liveTask, missionId).length > 0
+    ) {
       return;
     }
-    const draft = drafts[task.id];
-    if (!draft || !draft.feedback.trim()) {
+
+    const lockKey = `task:${scopeKey}`;
+    if (activeMutationsRef.current.has(lockKey) || busyByKey[scopeKey]) {
       return;
     }
     activeMutationsRef.current.add(lockKey);
 
-    setBusyByTask((prev) => ({ ...prev, [task.id]: "request-changes" }));
-    handleUpdateDraft(task.id, (prev) => ({ ...prev, error: null }));
+    const role = draft.baseline.role;
+    const launch = draft.baseline.launch;
+
+    setBusyByKey((prev) => ({ ...prev, [scopeKey]: "request-changes" }));
+    handleUpdateDraft(missionId, task.id, (prev) => ({ ...prev, error: null }));
 
     try {
       const res = await client.requestChanges({
-        mission: snapshot.mission_id,
-        role: task.role,
-        launch: task.launch,
+        mission: missionId,
+        role,
+        launch,
         feedback: draft.feedback.trim(),
         ...(draft.provider ? { provider: draft.provider } : {}),
         ...(draft.profile ? { profile: draft.profile } : {}),
       });
       if (!mountedRef.current) return;
-      setNotice(`Requested changes from ${task.role}. Started revision ${res.role}.`);
-      setExpandedTaskIds((prev) => {
+
+      setExpandedTaskKeys((prev) => {
+        if (!prev[scopeKey]) return prev;
         const next = { ...prev };
-        delete next[task.id];
+        delete next[scopeKey];
         return next;
       });
-      handleUpdateDraft(task.id, (prev) => ({
+      handleUpdateDraft(missionId, task.id, (prev) => ({
         ...prev,
         feedback: "",
         feedbackOpen: false,
         error: null,
       }));
-      await pollOnce(true);
+
+      if (isViewingMission(missionId)) {
+        setNotice(`Requested changes from ${role}. Started revision ${res.role}.`);
+        await pollOnce(true);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
-      handleUpdateDraft(task.id, (prev) => ({
+      if (isAuthExpiredError(err)) {
+        expireSession();
+        return;
+      }
+      handleUpdateDraft(missionId, task.id, (prev) => ({
         ...prev,
         error: {
           message: err instanceof Error ? err.message : "Could not request changes.",
@@ -474,49 +730,77 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     } finally {
       activeMutationsRef.current.delete(lockKey);
       if (mountedRef.current) {
-        setBusyByTask((prev) => {
+        setBusyByKey((prev) => {
+          if (!prev[scopeKey]) return prev;
           const next = { ...prev };
-          delete next[task.id];
+          delete next[scopeKey];
           return next;
         });
       }
     }
   }
 
-  async function handleReapRole(role: string, reason: string) {
-    if (!client || !snapshot || snapshot.kind !== "mission") {
+  async function handleReapRole(target: ReapWorkerTarget, reason: string) {
+    if (!client) return;
+    const liveMission = getLiveActionableMission(target.mission);
+    const liveTask = liveMission?.tasks.find((t) => t.role === target.role) ?? null;
+    if (
+      !liveMission ||
+      !isConfirmationTargetValid(target, liveMission.mission_id, true, liveTask, null)
+    ) {
       return;
     }
-    const lockKey = `reap:${role}`;
-    if (activeMutationsRef.current.has(lockKey) || reapingRole !== null) {
+
+    const lockKey = `reap:${target.mission}:${target.role}`;
+    if (
+      activeMutationsRef.current.has(lockKey) ||
+      reapingByMission[target.mission] !== undefined
+    ) {
       return;
     }
     activeMutationsRef.current.add(lockKey);
-    const matchingTask = snapshot.tasks.find((t) => t.role === role);
-    setReapingRole(role);
-    if (matchingTask) {
-      setBusyByTask((prev) => ({ ...prev, [matchingTask.id]: "reap" }));
+
+    const scopeKey = liveTask ? taskScopeKey(target.mission, liveTask.id) : null;
+    setReapingByMission((prev) => ({ ...prev, [target.mission]: target.role }));
+    if (scopeKey) {
+      setBusyByKey((prev) => ({ ...prev, [scopeKey]: "reap" }));
     }
+
     try {
       await client.reap({
-        mission: snapshot.mission_id,
-        role,
+        mission: target.mission,
+        role: target.role,
+        ...(target.launch ? { launch: target.launch } : {}),
         ...(reason.trim() ? { reason: reason.trim() } : {}),
       });
       if (!mountedRef.current) return;
-      setNotice(`Reaped worker ${role}.`);
-      await pollOnce(true);
+      if (isViewingMission(target.mission)) {
+        setNotice(`Reaped worker ${target.role}.`);
+        await pollOnce(true);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
-      setPollError(err instanceof Error ? err.message : `Failed to reap ${role}.`);
+      if (isAuthExpiredError(err)) {
+        expireSession();
+        return;
+      }
+      if (isViewingMission(target.mission)) {
+        setPollError(err instanceof Error ? err.message : `Failed to reap ${target.role}.`);
+      }
     } finally {
       activeMutationsRef.current.delete(lockKey);
       if (mountedRef.current) {
-        setReapingRole(null);
-        if (matchingTask) {
-          setBusyByTask((prev) => {
+        setReapingByMission((prev) => {
+          if (prev[target.mission] !== target.role) return prev;
+          const next = { ...prev };
+          delete next[target.mission];
+          return next;
+        });
+        if (scopeKey) {
+          setBusyByKey((prev) => {
+            if (!prev[scopeKey]) return prev;
             const next = { ...prev };
-            delete next[matchingTask.id];
+            delete next[scopeKey];
             return next;
           });
         }
@@ -524,143 +808,240 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     }
   }
 
-  async function handleStopLead(reason: string) {
-    if (!client || !snapshot || snapshot.kind !== "mission") {
+  async function handleStopLead(target: ReapLeadTarget, reason: string) {
+    if (!client) return;
+    const liveMission = getLiveActionableMission(target.mission);
+    if (
+      !liveMission ||
+      !isConfirmationTargetValid(target, liveMission.mission_id, true, null, liveMission.lead)
+    ) {
       return;
     }
-    if (activeMutationsRef.current.has("reap:lead") || reapingRole !== null) {
+
+    const lockKey = `reap:${target.mission}:lead`;
+    if (
+      activeMutationsRef.current.has(lockKey) ||
+      reapingByMission[target.mission] !== undefined
+    ) {
       return;
     }
-    activeMutationsRef.current.add("reap:lead");
-    setReapingRole("__lead__");
+    activeMutationsRef.current.add(lockKey);
+    setReapingByMission((prev) => ({ ...prev, [target.mission]: "__lead__" }));
+
     try {
       await client.reap({
-        mission: snapshot.mission_id,
+        mission: target.mission,
         lead: true,
         ...(reason.trim() ? { reason: reason.trim() } : {}),
       });
       if (!mountedRef.current) return;
-      setNotice("Stopped autonomous lead.");
-      await pollOnce(true);
+      if (isViewingMission(target.mission)) {
+        setNotice("Stopped autonomous lead.");
+        await pollOnce(true);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
-      setPollError(err instanceof Error ? err.message : "Failed to stop lead.");
-    } finally {
-      activeMutationsRef.current.delete("reap:lead");
-      if (mountedRef.current) {
-        setReapingRole(null);
+      if (isAuthExpiredError(err)) {
+        expireSession();
+        return;
       }
-    }
-  }
-
-  async function handleAbortMission(reason: string) {
-    if (!client || !snapshot || snapshot.kind !== "mission") {
-      return;
-    }
-    if (activeMutationsRef.current.has("abort") || aborting) {
-      return;
-    }
-    activeMutationsRef.current.add("abort");
-    setAborting(true);
-    try {
-      await client.reap({
-        mission: snapshot.mission_id,
-        abort: true,
-        ...(reason.trim() ? { reason: reason.trim() } : {}),
-      });
-      if (!mountedRef.current) return;
-      setNotice(`Aborted mission ${snapshot.mission_id}.`);
-      setConfirmHeaderAbort(false);
-      setHeaderAbortReason("");
-      await pollOnce(true);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setPollError(err instanceof Error ? err.message : "Failed to abort mission.");
-    } finally {
-      activeMutationsRef.current.delete("abort");
-      if (mountedRef.current) {
-        setAborting(false);
+      if (isViewingMission(target.mission)) {
+        setPollError(err instanceof Error ? err.message : "Failed to stop lead.");
       }
-    }
-  }
-
-  async function handleFinishMission() {
-    if (!client || !snapshot || snapshot.kind !== "mission") {
-      return;
-    }
-    if (activeMutationsRef.current.has("finish") || finishing) {
-      return;
-    }
-    activeMutationsRef.current.add("finish");
-    setFinishing(true);
-    setFinishError(null);
-    try {
-      await client.finishMission(snapshot.mission_id);
-      if (!mountedRef.current) return;
-      setNotice(`Mission ${snapshot.mission_id} finished. All gates passed.`);
-      await pollOnce(true);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      if (err instanceof ApiError) {
-        setFinishError({ message: err.message, gates: err.gates });
-      } else {
-        setFinishError({
-          message: err instanceof Error ? err.message : "Finish mission failed.",
-          gates: null,
-        });
-      }
-    } finally {
-      activeMutationsRef.current.delete("finish");
-      if (mountedRef.current) {
-        setFinishing(false);
-      }
-    }
-  }
-
-  async function handleResolveItem(itemId: string, why: string, evidence: string) {
-    if (!client || !snapshot || snapshot.kind !== "mission") {
-      return;
-    }
-    const lockKey = `resolve:${itemId}`;
-    if (activeMutationsRef.current.has(lockKey) || resolvingId !== null) {
-      return;
-    }
-    activeMutationsRef.current.add(lockKey);
-    setResolvingId(itemId);
-    setBusyByTask((prev) => ({ ...prev, [itemId]: "resolve" }));
-    try {
-      await client.resolveItem({
-        mission: snapshot.mission_id,
-        item_id: itemId,
-        why,
-        ...(evidence ? { evidence } : {}),
-      });
-      if (!mountedRef.current) return;
-      setNotice(`Resolved checklist item ${itemId}.`);
-      await pollOnce(true);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setPollError(err instanceof Error ? err.message : `Failed to resolve ${itemId}.`);
     } finally {
       activeMutationsRef.current.delete(lockKey);
       if (mountedRef.current) {
-        setResolvingId(null);
-        setBusyByTask((prev) => {
+        setReapingByMission((prev) => {
+          if (prev[target.mission] !== "__lead__") return prev;
           const next = { ...prev };
-          delete next[itemId];
+          delete next[target.mission];
           return next;
         });
       }
     }
   }
 
-  function handleOpenDiff(role: string) {
-    if (!snapshot || snapshot.kind !== "mission") {
+  async function handleAbortMission(target: AbortMissionTarget, reason: string) {
+    if (!client) return;
+    const liveMission = getLiveActionableMission(target.mission);
+    if (
+      !liveMission ||
+      !isConfirmationTargetValid(target, liveMission.mission_id, true, null, null)
+    ) {
       return;
     }
-    setDiffTarget({ mission: snapshot.mission_id, role });
+
+    const lockKey = `abort:${target.mission}`;
+    if (activeMutationsRef.current.has(lockKey) || abortingByMission[target.mission]) {
+      return;
+    }
+    activeMutationsRef.current.add(lockKey);
+    setAbortingByMission((prev) => ({ ...prev, [target.mission]: true }));
+
+    try {
+      await client.reap({
+        mission: target.mission,
+        abort: true,
+        ...(reason.trim() ? { reason: reason.trim() } : {}),
+      });
+      if (!mountedRef.current) return;
+      setConfirmHeaderAbortTarget((prev) =>
+        prev && prev.mission === target.mission ? null : prev,
+      );
+      if (isViewingMission(target.mission)) {
+        setHeaderAbortReason("");
+        setNotice(`Aborted mission ${target.mission}.`);
+        await pollOnce(true);
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (isAuthExpiredError(err)) {
+        expireSession();
+        return;
+      }
+      if (isViewingMission(target.mission)) {
+        setPollError(err instanceof Error ? err.message : "Failed to abort mission.");
+      }
+    } finally {
+      activeMutationsRef.current.delete(lockKey);
+      if (mountedRef.current) {
+        setAbortingByMission((prev) => {
+          if (!prev[target.mission]) return prev;
+          const next = { ...prev };
+          delete next[target.mission];
+          return next;
+        });
+      }
+    }
+  }
+
+  async function handleFinishMission(targetMission: string) {
+    if (!client) return;
+    const liveMission = getLiveActionableMission(targetMission);
+    if (!liveMission) {
+      return;
+    }
+
+    const lockKey = `finish:${targetMission}`;
+    if (activeMutationsRef.current.has(lockKey) || finishingByMission[targetMission]) {
+      return;
+    }
+    activeMutationsRef.current.add(lockKey);
+    setFinishingByMission((prev) => ({ ...prev, [targetMission]: true }));
+    setFinishErrorByMission((prev) => {
+      if (!prev[targetMission]) return prev;
+      const next = { ...prev };
+      delete next[targetMission];
+      return next;
+    });
+
+    try {
+      await client.finishMission(targetMission);
+      if (!mountedRef.current) return;
+      if (isViewingMission(targetMission)) {
+        setNotice(`Mission ${targetMission} finished. All gates passed.`);
+        await pollOnce(true);
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (isAuthExpiredError(err)) {
+        expireSession();
+        return;
+      }
+      const nextErr =
+        err instanceof ApiError
+          ? { message: err.message, gates: err.gates }
+          : {
+              message: err instanceof Error ? err.message : "Finish mission failed.",
+              gates: null,
+            };
+      setFinishErrorByMission((prev) => ({ ...prev, [targetMission]: nextErr }));
+    } finally {
+      activeMutationsRef.current.delete(lockKey);
+      if (mountedRef.current) {
+        setFinishingByMission((prev) => {
+          if (!prev[targetMission]) return prev;
+          const next = { ...prev };
+          delete next[targetMission];
+          return next;
+        });
+      }
+    }
+  }
+
+  async function handleResolveItem(
+    missionId: string,
+    itemId: string,
+    why: string,
+    evidence: string,
+  ): Promise<boolean> {
+    if (!client) return false;
+    const liveMission = getLiveActionableMission(missionId);
+    if (!liveMission) {
+      return false;
+    }
+
+    const scopeKey = taskScopeKey(missionId, itemId);
+    const lockKey = `resolve:${scopeKey}`;
+    if (
+      activeMutationsRef.current.has(lockKey) ||
+      resolvingByMission[missionId] !== undefined
+    ) {
+      return false;
+    }
+    activeMutationsRef.current.add(lockKey);
+    setResolvingByMission((prev) => ({ ...prev, [missionId]: itemId }));
+    setBusyByKey((prev) => ({ ...prev, [scopeKey]: "resolve" }));
+
+    try {
+      await client.resolveItem({
+        mission: missionId,
+        item_id: itemId,
+        why,
+        ...(evidence ? { evidence } : {}),
+      });
+      if (!mountedRef.current) return false;
+      if (isViewingMission(missionId)) {
+        setNotice(`Resolved checklist item ${itemId}.`);
+        await pollOnce(true);
+      }
+      return true;
+    } catch (err) {
+      if (!mountedRef.current) return false;
+      if (isAuthExpiredError(err)) {
+        expireSession();
+        return false;
+      }
+      if (isViewingMission(missionId)) {
+        setPollError(err instanceof Error ? err.message : `Failed to resolve ${itemId}.`);
+      }
+      return false;
+    } finally {
+      activeMutationsRef.current.delete(lockKey);
+      if (mountedRef.current) {
+        setResolvingByMission((prev) => {
+          if (prev[missionId] !== itemId) return prev;
+          const next = { ...prev };
+          delete next[missionId];
+          return next;
+        });
+        setBusyByKey((prev) => {
+          if (!prev[scopeKey]) return prev;
+          const next = { ...prev };
+          delete next[scopeKey];
+          return next;
+        });
+      }
+    }
+  }
+
+  function handleOpenDiff(missionId: string, role: string) {
+    if (!isViewingMission(missionId)) {
+      return;
+    }
+    setDiffTarget({ mission: missionId, role });
     setDiffData(null);
-    void fetchDiff(snapshot.mission_id, role);
+    void fetchDiff(missionId, role);
   }
 
   async function handleCopySessionLink(): Promise<boolean> {
@@ -685,9 +1066,9 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     setSelectedMission(response.mission);
     setSelectedRole(null);
     setSection("tasks");
-    setExpandedTaskIds({});
-    setDrafts({});
-    setFinishError(null);
+    closeDiff();
+    setConfirmHeaderAbortTarget(null);
+    setHeaderAbortReason("");
     setNotice(
       response.errors.length > 0
         ? `Started ${response.mission} with warnings: ${response.errors.join("; ")}`
@@ -696,13 +1077,87 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     void pollOnce(true);
   }
 
-  if (!client) {
-    return <NoTokenScreen />;
+  const snapshot = snapshotRecord?.snapshot ?? null;
+  const mission = snapshot?.kind === "mission" ? snapshot : null;
+  const missionId = mission?.mission_id ?? null;
+
+  const missionActive = isMissionActionable(
+    mission,
+    snapshotRecord?.requestedMission ?? null,
+    selectedMission,
+    sessionExpired,
+  );
+
+  const headerAbortValid = isConfirmationTargetValid(
+    confirmHeaderAbortTarget,
+    missionId,
+    missionActive,
+    null,
+    null,
+  );
+
+  useEffect(() => {
+    if (confirmHeaderAbortTarget !== null && !headerAbortValid) {
+      setConfirmHeaderAbortTarget(null);
+      setHeaderAbortReason("");
+    }
+  }, [confirmHeaderAbortTarget, headerAbortValid]);
+
+  useEffect(() => {
+    if (confirmHeaderAbortTarget === null && restoreHeaderAbortFocusRef.current) {
+      restoreHeaderAbortFocusRef.current = false;
+      headerAbortTriggerRef.current?.focus();
+    }
+  }, [confirmHeaderAbortTarget]);
+
+  const missionExpandedTaskIds = useMemo<Readonly<Record<string, true>>>(() => {
+    if (!missionId) return {};
+    const prefix = `${missionId}\0`;
+    const out: Record<string, true> = {};
+    for (const key of Object.keys(expandedTaskKeys)) {
+      if (key.startsWith(prefix)) {
+        out[key.slice(prefix.length)] = true;
+      }
+    }
+    return out;
+  }, [missionId, expandedTaskKeys]);
+
+  const missionDrafts = useMemo<Readonly<Record<string, ReviewDraft>>>(() => {
+    if (!missionId) return {};
+    const prefix = `${missionId}\0`;
+    const out: Record<string, ReviewDraft> = {};
+    for (const [key, value] of Object.entries(draftsByKey)) {
+      if (key.startsWith(prefix)) {
+        out[key.slice(prefix.length)] = value;
+      }
+    }
+    return out;
+  }, [missionId, draftsByKey]);
+
+  const missionBusyByTask = useMemo<
+    Readonly<Record<string, "approve" | "request-changes" | "reap" | "resolve">>
+  >(() => {
+    if (!missionId) return {};
+    const prefix = `${missionId}\0`;
+    const out: Record<string, "approve" | "request-changes" | "reap" | "resolve"> = {};
+    for (const [key, value] of Object.entries(busyByKey)) {
+      if (key.startsWith(prefix)) {
+        out[key.slice(prefix.length)] = value;
+      }
+    }
+    return out;
+  }, [missionId, busyByKey]);
+
+  if (!client || sessionExpired) {
+    return <NoTokenScreen expired={sessionExpired} />;
   }
 
   const history = snapshot ? snapshot.history : [];
-  const mission = snapshot?.kind === "mission" ? snapshot : null;
-  const missionActive = mission !== null && mission.mode === "active" && !mission.aborted;
+  const finishError = missionId ? (finishErrorByMission[missionId] ?? null) : null;
+  const finishingCurrent = missionId !== null && Boolean(finishingByMission[missionId]);
+  const abortingCurrent = missionId !== null && Boolean(abortingByMission[missionId]);
+  const reapingRoleForCurrent = missionId !== null ? (reapingByMission[missionId] ?? null) : null;
+  const resolvingIdForCurrent = missionId !== null ? (resolvingByMission[missionId] ?? null) : null;
 
   const reviewCount = mission ? mission.kpis.waiting_on_you.count : 0;
   const agentCount = mission ? mission.workers.length + (mission.lead ? 1 : 0) : 0;
@@ -710,7 +1165,8 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
   const gatesPassed = mission
     ? mission.gates.filter((g) => g.status.toLowerCase() === "ok").length
     : 0;
-  const gatesSummary = mission && mission.gates.length > 0 ? `${gatesPassed}/${mission.gates.length}` : "";
+  const gatesSummary =
+    mission && mission.gates.length > 0 ? `${gatesPassed}/${mission.gates.length}` : "";
 
   const effectiveSelectedRole = selectedRole ?? mission?.selected ?? null;
 
@@ -722,14 +1178,16 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         onSelectSection={setSection}
         history={history}
         selectedMission={selectedMission}
-        activeMissionId={mission?.mission_id ?? null}
+        activeMissionId={missionId}
         onSelectMission={handleSelectMission}
         reviewCount={reviewCount}
         agentCount={agentCount}
         branchCount={branchCount}
         gatesSummary={gatesSummary}
+        isMobile={isMobile}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
+        returnFocusRef={menuButtonRef}
       />
 
       <div className="workspace-main">
@@ -741,11 +1199,16 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
           onSearchChange={setSearch}
           onCopySessionLink={handleCopySessionLink}
           canFinish={missionActive}
-          finishing={finishing}
-          onFinishMission={handleFinishMission}
+          finishing={finishingCurrent}
+          onFinishMission={() => {
+            if (missionId) {
+              void handleFinishMission(missionId);
+            }
+          }}
           onOpenNewSwarm={() => setNewSwarmOpen(true)}
           mobileMenuOpen={mobileMenuOpen}
           onToggleMobileMenu={() => setMobileMenuOpen((prev) => !prev)}
+          menuButtonRef={menuButtonRef}
         />
 
         <main className="page-body">
@@ -819,7 +1282,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
             />
           )}
 
-          {mission && (
+          {mission && missionId && (
             <>
               <div className="mission-header">
                 <div className="mission-header-main">
@@ -848,13 +1311,16 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                   </div>
                 </div>
 
-                {missionActive && !confirmHeaderAbort && (
+                {missionActive && !headerAbortValid && (
                   <div className="mission-header-actions">
                     <button
+                      ref={headerAbortTriggerRef}
                       type="button"
                       className="btn-ghost"
-                      onClick={() => setConfirmHeaderAbort(true)}
-                      disabled={aborting}
+                      onClick={() =>
+                        setConfirmHeaderAbortTarget({ kind: "abort", mission: missionId })
+                      }
+                      disabled={abortingCurrent}
                     >
                       Abort mission
                     </button>
@@ -862,17 +1328,21 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                 )}
               </div>
 
-              {confirmHeaderAbort && (
+              {headerAbortValid && confirmHeaderAbortTarget !== null && (
                 <ConfirmInline
-                  message={`Abort mission "${mission.mission_id}"? Running workers and any active lead will be stopped.`}
+                  message={`Abort mission "${confirmHeaderAbortTarget.mission}"? Running workers and any active lead will be stopped.`}
                   confirmLabel="Confirm abort"
-                  busy={aborting}
+                  busy={abortingCurrent}
                   busyLabel="Aborting..."
                   reason={headerAbortReason}
                   onReasonChange={setHeaderAbortReason}
-                  onConfirm={() => void handleAbortMission(headerAbortReason)}
+                  onConfirm={() => {
+                    const target = confirmHeaderAbortTarget;
+                    void handleAbortMission(target, headerAbortReason);
+                  }}
                   onCancel={() => {
-                    setConfirmHeaderAbort(false);
+                    restoreHeaderAbortFocusRef.current = true;
+                    setConfirmHeaderAbortTarget(null);
                     setHeaderAbortReason("");
                   }}
                 />
@@ -885,9 +1355,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                 >
                   <div>
                     <strong>
-                      {mission.aborted
-                        ? "This mission was aborted."
-                        : "Mission finished."}
+                      {mission.aborted ? "This mission was aborted." : "Mission finished."}
                     </strong>{" "}
                     <span className="text-secondary">
                       {mission.aborted
@@ -909,41 +1377,48 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                 <div className="cockpit-grid">
                   <div className="cockpit-primary">
                     <TaskTimeline
+                      missionId={missionId}
                       tasks={mission.tasks}
                       totalSeconds={mission.seconds}
                       viewMode={viewMode}
                       onViewModeChange={setViewMode}
                       selectedRole={effectiveSelectedRole}
-                      expandedTaskIds={expandedTaskIds}
-                      drafts={drafts}
-                      busyByTask={busyByTask}
+                      expandedTaskIds={missionExpandedTaskIds}
+                      drafts={missionDrafts}
+                      busyByTask={missionBusyByTask}
                       missionActive={missionActive}
                       options={options}
                       search={search}
-                      onToggleTask={handleToggleTask}
-                      onUpdateDraft={handleUpdateDraft}
-                      onAcknowledgeChanges={handleAcknowledgeChanges}
-                      onApprove={(task) => void handleApprove(task)}
-                      onRequestChanges={(task) => void handleRequestChanges(task)}
-                      onViewDiff={handleOpenDiff}
-                      onReapRole={(role, reason) => handleReapRole(role, reason)}
-                      onResolveChecklist={(id, why, ev) => handleResolveItem(id, why, ev)}
+                      onToggleTask={(task) => handleToggleTask(missionId, task)}
+                      onUpdateDraft={(taskId, updater) =>
+                        handleUpdateDraft(missionId, taskId, updater)
+                      }
+                      onAcknowledgeChanges={(task) => handleAcknowledgeChanges(missionId, task)}
+                      onApprove={(task) => void handleApprove(missionId, task)}
+                      onRequestChanges={(task) => void handleRequestChanges(missionId, task)}
+                      onViewDiff={(role) => handleOpenDiff(missionId, role)}
+                      onReapRole={(target, reason) => handleReapRole(target, reason)}
+                      onResolveChecklist={(mId, id, why, ev) =>
+                        handleResolveItem(mId, id, why, ev)
+                      }
                     />
                   </div>
 
                   <div className="cockpit-rail">
                     <LiveAgentCard
+                      missionId={missionId}
                       selectedRole={effectiveSelectedRole}
+                      outputRole={mission.selected}
                       tasks={mission.tasks}
                       workers={mission.workers}
                       lead={mission.lead}
                       output={mission.output}
                       nextAction={mission.next_action}
                       missionActive={missionActive}
-                      reaping={reapingRole !== null}
+                      reaping={reapingRoleForCurrent !== null}
                       onSelectRole={handleSelectRole}
-                      onReapRole={(role, reason) => handleReapRole(role, reason)}
-                      onStopLead={(reason) => handleStopLead(reason)}
+                      onReapRole={(target, reason) => handleReapRole(target, reason)}
+                      onStopLead={(target, reason) => handleStopLead(target, reason)}
                     />
                     <WaitBreakdownCard rows={mission.wait_by_author} />
                     <ActivityFeedCard
@@ -959,31 +1434,37 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
               {section === "agents" && (
                 <AgentsView
                   mission={mission}
-                  reapingRole={reapingRole}
+                  missionActive={missionActive}
+                  reapingRole={reapingRoleForCurrent}
                   onInspectAgent={(role) => {
                     handleSelectRole(role);
                     setSection("tasks");
                   }}
-                  onViewDiff={handleOpenDiff}
-                  onReapRole={(role, reason) => handleReapRole(role, reason)}
-                  onStopLead={(reason) => handleStopLead(reason)}
+                  onViewDiff={(role) => handleOpenDiff(missionId, role)}
+                  onReapRole={(target, reason) => handleReapRole(target, reason)}
+                  onStopLead={(target, reason) => handleStopLead(target, reason)}
                 />
               )}
 
               {section === "codebase" && (
-                <CodebaseView setup={setup} mission={mission} onViewDiff={handleOpenDiff} />
+                <CodebaseView
+                  setup={setup}
+                  mission={mission}
+                  onViewDiff={(role) => handleOpenDiff(missionId, role)}
+                />
               )}
 
               {section === "gates" && (
                 <GatesView
                   mission={mission}
-                  finishing={finishing}
-                  aborting={aborting}
-                  resolvingId={resolvingId}
+                  missionActive={missionActive}
+                  finishing={finishingCurrent}
+                  aborting={abortingCurrent}
+                  resolvingId={resolvingIdForCurrent}
                   finishError={finishError}
-                  onFinish={() => void handleFinishMission()}
-                  onAbort={(reason) => handleAbortMission(reason)}
-                  onResolveItem={(id, why, ev) => handleResolveItem(id, why, ev)}
+                  onFinish={() => void handleFinishMission(missionId)}
+                  onAbort={(target, reason) => handleAbortMission(target, reason)}
+                  onResolveItem={(mId, id, why, ev) => handleResolveItem(mId, id, why, ev)}
                 />
               )}
             </>
@@ -1002,7 +1483,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
             void fetchDiff(diffTarget.mission, diffTarget.role);
           }
         }}
-        onClose={() => setDiffTarget(null)}
+        onClose={closeDiff}
       />
 
       <NewSwarmDialog
@@ -1010,8 +1491,20 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         setup={setup}
         options={options}
         optionsError={optionsError}
+        history={history}
         onLoadOptions={loadOptions}
-        onSubmit={(payload: StartRequest) => client.startMission(payload)}
+        onRefreshHistory={() => pollOnce(true)}
+        onSelectMission={handleSelectMission}
+        onSubmit={async (payload: StartRequest) => {
+          try {
+            return await client.startMission(payload);
+          } catch (err) {
+            if (isAuthExpiredError(err)) {
+              expireSession();
+            }
+            throw err;
+          }
+        }}
         onStarted={handleMissionStarted}
         onClose={() => setNewSwarmOpen(false)}
       />

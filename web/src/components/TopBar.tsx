@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type RefObject } from "react";
 import type { ConnectionState, SidebarSection } from "../types";
 
 interface TopBarProps {
@@ -14,6 +14,7 @@ interface TopBarProps {
   readonly onOpenNewSwarm: () => void;
   readonly mobileMenuOpen: boolean;
   readonly onToggleMobileMenu: () => void;
+  readonly menuButtonRef?: RefObject<HTMLButtonElement | null>;
 }
 
 const SECTION_LABELS: Readonly<Record<SidebarSection, string>> = {
@@ -36,6 +37,7 @@ export function TopBar({
   onOpenNewSwarm,
   mobileMenuOpen,
   onToggleMobileMenu,
+  menuButtonRef,
 }: TopBarProps) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
 
@@ -63,9 +65,11 @@ export function TopBar({
     <header className="topbar">
       <div className="topbar-left">
         <button
+          ref={menuButtonRef}
           type="button"
           className="menu-toggle"
           aria-expanded={mobileMenuOpen}
+          aria-controls="workspace-sidebar"
           aria-label="Toggle navigation"
           onClick={onToggleMobileMenu}
         >

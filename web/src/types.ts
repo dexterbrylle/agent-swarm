@@ -324,6 +324,7 @@ export interface ResolveRequest {
 export interface ReapRoleRequest {
   readonly mission: string;
   readonly role: string;
+  readonly launch?: string;
   readonly reason?: string;
 }
 

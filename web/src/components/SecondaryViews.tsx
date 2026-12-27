@@ -1,17 +1,41 @@
-import { useState } from "react";
-import { formatDuration, formatMissionLabel, shortSha } from "../format";
+import { useEffect, useRef, useState } from "react";
+import {
+  formatDuration,
+  formatMissionLabel,
+  isConfirmationTargetValid,
+  isLeadStoppable,
+  isWorkerReapable,
+  shortSha,
+  type AbortMissionTarget,
+  type ReapLeadTarget,
+  type ReapWorkerTarget,
+} from "../format";
 import type { SetupInfo, WatchMission } from "../types";
 import { ConfirmInline } from "./ConfirmInline";
 
-export function NoTokenScreen() {
+export function NoTokenScreen({ expired = false }: { readonly expired?: boolean }) {
   return (
     <main className="page-body">
       <section className="state-screen" aria-labelledby="no-token-title">
         <img src="/scout.svg" alt="" className="state-screen-logo" />
-        <h1 id="no-token-title">Open your private session link</h1>
+        <h1 id="no-token-title">
+          {expired
+            ? "Session expired — open your private session link"
+            : "Open your private session link"}
+        </h1>
         <p>
-          This cockpit requires the bearer token from the private URL printed by{" "}
-          <span className="mono">asw watch --web</span>.
+          {expired ? (
+            <>
+              The dashboard rejected the saved session token (for example, after{" "}
+              <span className="mono">asw watch --web</span> restarted). Polling and actions have
+              been stopped.
+            </>
+          ) : (
+            <>
+              This cockpit requires the bearer token from the private URL printed by{" "}
+              <span className="mono">asw watch --web</span>.
+            </>
+          )}
         </p>
         <p className="text-muted">
           Copy the full URL (including the <span className="mono">#token</span> fragment) from your
@@ -121,6 +145,7 @@ export function ErrorStateScreen({
 
 export function AgentsView({
   mission,
+  missionActive,
   reapingRole,
   onInspectAgent,
   onViewDiff,
@@ -128,16 +153,45 @@ export function AgentsView({
   onStopLead,
 }: {
   readonly mission: WatchMission;
+  readonly missionActive: boolean;
   readonly reapingRole: string | null;
   readonly onInspectAgent: (role: string) => void;
   readonly onViewDiff: (role: string) => void;
-  readonly onReapRole: (role: string, reason: string) => Promise<void>;
-  readonly onStopLead: (reason: string) => Promise<void>;
+  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<void>;
+  readonly onStopLead: (target: ReapLeadTarget, reason: string) => Promise<void>;
 }) {
-  const [confirmTarget, setConfirmTarget] = useState<string | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<ReapWorkerTarget | ReapLeadTarget | null>(null);
   const [reason, setReason] = useState("");
+  const lastTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusRef = useRef(false);
+
   const workerTasks = mission.tasks.filter((t) => t.kind === "worker");
-  const missionActive = mission.mode === "active" && !mission.aborted;
+  const matchedTask =
+    confirmTarget?.kind === "worker"
+      ? workerTasks.find((t) => t.role === confirmTarget.role) ?? null
+      : null;
+
+  const confirmValid = isConfirmationTargetValid(
+    confirmTarget,
+    mission.mission_id,
+    missionActive,
+    matchedTask,
+    mission.lead,
+  );
+
+  useEffect(() => {
+    if (confirmTarget !== null && !confirmValid) {
+      setConfirmTarget(null);
+      setReason("");
+    }
+  }, [confirmTarget, confirmValid]);
+
+  useEffect(() => {
+    if (confirmTarget === null && restoreFocusRef.current) {
+      restoreFocusRef.current = false;
+      lastTriggerRef.current?.focus();
+    }
+  }, [confirmTarget]);
 
   return (
     <section className="panel" aria-labelledby="agents-view-heading">
@@ -177,12 +231,15 @@ export function AgentsView({
               <button type="button" onClick={() => onInspectAgent("lead")}>
                 Inspect log
               </button>
-              {missionActive && mission.lead.running && (
+              {isLeadStoppable(missionActive, mission.lead) && (
                 <button
                   type="button"
                   className="btn-danger"
                   disabled={reapingRole !== null}
-                  onClick={() => setConfirmTarget("__lead__")}
+                  onClick={(e) => {
+                    lastTriggerRef.current = e.currentTarget;
+                    setConfirmTarget({ kind: "lead", mission: mission.mission_id });
+                  }}
                 >
                   Stop lead
                 </button>
@@ -190,7 +247,7 @@ export function AgentsView({
             </div>
           </div>
 
-          {confirmTarget === "__lead__" && (
+          {confirmValid && confirmTarget?.kind === "lead" && (
             <ConfirmInline
               message="Stop the autonomous lead process?"
               confirmLabel="Confirm stop lead"
@@ -199,11 +256,13 @@ export function AgentsView({
               reason={reason}
               onReasonChange={setReason}
               onConfirm={async () => {
-                await onStopLead(reason);
+                const target = confirmTarget;
+                await onStopLead(target, reason);
                 setConfirmTarget(null);
                 setReason("");
               }}
               onCancel={() => {
+                restoreFocusRef.current = true;
                 setConfirmTarget(null);
                 setReason("");
               }}
@@ -235,7 +294,11 @@ export function AgentsView({
             ) : (
               workerTasks.map((task) => {
                 const role = task.role ?? task.id;
-                const canReap = missionActive && task.lane !== "done";
+                const canReap = isWorkerReapable(missionActive, task);
+                const confirmingThis =
+                  confirmValid &&
+                  confirmTarget?.kind === "worker" &&
+                  confirmTarget.role === role;
                 return (
                   <tr key={task.id}>
                     <td>
@@ -268,27 +331,38 @@ export function AgentsView({
                             type="button"
                             className="btn-danger"
                             disabled={reapingRole !== null}
-                            onClick={() => setConfirmTarget(role)}
+                            onClick={(e) => {
+                              if (!task.role) return;
+                              lastTriggerRef.current = e.currentTarget;
+                              setConfirmTarget({
+                                kind: "worker",
+                                mission: mission.mission_id,
+                                role: task.role,
+                                launch: task.launch,
+                              });
+                            }}
                           >
                             Reap
                           </button>
                         )}
                       </div>
-                      {confirmTarget === role && (
+                      {confirmingThis && confirmTarget?.kind === "worker" && (
                         <div style={{ marginTop: "8px" }}>
                           <ConfirmInline
-                            message={`Stop and reap worker "${role}"?`}
+                            message={`Stop and reap worker "${confirmTarget.role}"?`}
                             confirmLabel="Confirm reap"
-                            busy={reapingRole === role}
+                            busy={reapingRole === confirmTarget.role}
                             busyLabel="Reaping..."
                             reason={reason}
                             onReasonChange={setReason}
                             onConfirm={async () => {
-                              await onReapRole(role, reason);
+                              const target = confirmTarget;
+                              await onReapRole(target, reason);
                               setConfirmTarget(null);
                               setReason("");
                             }}
                             onCancel={() => {
+                              restoreFocusRef.current = true;
                               setConfirmTarget(null);
                               setReason("");
                             }}
@@ -325,7 +399,7 @@ export function CodebaseView({
           <h2 id="repo-status-heading" className="panel-title">
             Repository
           </h2>
-          <span className={setup?.dirty ? "pill pill-amber" : "pill pill-lime"}>
+          <span className="pill">
             {!setup?.is_git_repo ? "not a git repo" : setup.dirty ? "dirty working tree" : "clean working tree"}
           </span>
         </div>
@@ -384,7 +458,7 @@ export function CodebaseView({
                       <td className="mono">{bs.target_branch || "HEAD"}</td>
                       <td className="mono">{shortSha(bs.head_sha)}</td>
                       <td>
-                        <span className={bs.merged ? "pill pill-lime" : bs.dirty ? "pill pill-amber" : "pill"}>
+                        <span className="pill">
                           {bs.merged ? "merged" : bs.dirty ? "dirty" : "unmerged"}
                         </span>
                       </td>
@@ -417,6 +491,7 @@ const GATE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 
 export function GatesView({
   mission,
+  missionActive,
   finishing,
   aborting,
   resolvingId,
@@ -426,20 +501,48 @@ export function GatesView({
   onResolveItem,
 }: {
   readonly mission: WatchMission;
+  readonly missionActive: boolean;
   readonly finishing: boolean;
   readonly aborting: boolean;
   readonly resolvingId: string | null;
   readonly finishError: { readonly message: string; readonly gates: Readonly<Record<string, unknown>> | null } | null;
   readonly onFinish: () => void;
-  readonly onAbort: (reason: string) => Promise<void>;
-  readonly onResolveItem: (itemId: string, why: string, evidence: string) => Promise<void>;
+  readonly onAbort: (target: AbortMissionTarget, reason: string) => Promise<void>;
+  readonly onResolveItem: (
+    missionId: string,
+    itemId: string,
+    why: string,
+    evidence: string,
+  ) => Promise<boolean>;
 }) {
-  const [confirmAbort, setConfirmAbort] = useState(false);
+  const [confirmAbortTarget, setConfirmAbortTarget] = useState<AbortMissionTarget | null>(null);
   const [abortReason, setAbortReason] = useState("");
   const [draftWhy, setDraftWhy] = useState<Record<string, string>>({});
   const [draftEvidence, setDraftEvidence] = useState<Record<string, string>>({});
+  const abortTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const restoreAbortFocusRef = useRef(false);
 
-  const missionActive = mission.mode === "active" && !mission.aborted;
+  const confirmAbortValid = isConfirmationTargetValid(
+    confirmAbortTarget,
+    mission.mission_id,
+    missionActive,
+    null,
+    null,
+  );
+
+  useEffect(() => {
+    if (confirmAbortTarget !== null && !confirmAbortValid) {
+      setConfirmAbortTarget(null);
+      setAbortReason("");
+    }
+  }, [confirmAbortTarget, confirmAbortValid]);
+
+  useEffect(() => {
+    if (confirmAbortTarget === null && restoreAbortFocusRef.current) {
+      restoreAbortFocusRef.current = false;
+      abortTriggerRef.current?.focus();
+    }
+  }, [confirmAbortTarget]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
@@ -459,9 +562,10 @@ export function GatesView({
                 {finishing ? "Finishing..." : "Finish mission"}
               </button>
               <button
+                ref={abortTriggerRef}
                 type="button"
                 className="btn-danger"
-                onClick={() => setConfirmAbort(true)}
+                onClick={() => setConfirmAbortTarget({ kind: "abort", mission: mission.mission_id })}
                 disabled={finishing || aborting}
               >
                 Abort mission
@@ -484,7 +588,7 @@ export function GatesView({
             </div>
           )}
 
-          {confirmAbort && (
+          {confirmAbortValid && confirmAbortTarget !== null && (
             <ConfirmInline
               message="Abort this mission? Running workers and the lead will be stopped."
               confirmLabel="Confirm abort"
@@ -493,12 +597,14 @@ export function GatesView({
               reason={abortReason}
               onReasonChange={setAbortReason}
               onConfirm={async () => {
-                await onAbort(abortReason);
-                setConfirmAbort(false);
+                const target = confirmAbortTarget;
+                await onAbort(target, abortReason);
+                setConfirmAbortTarget(null);
                 setAbortReason("");
               }}
               onCancel={() => {
-                setConfirmAbort(false);
+                restoreAbortFocusRef.current = true;
+                setConfirmAbortTarget(null);
                 setAbortReason("");
               }}
             />
@@ -559,13 +665,20 @@ export function GatesView({
                 {!item.resolved && missionActive && (
                   <form
                     className="checklist-resolve-form"
-                    onSubmit={(e) => {
+                    onSubmit={async (e) => {
                       e.preventDefault();
                       const why = (draftWhy[item.id] ?? "").trim();
                       if (!why || resolvingId !== null) return;
-                      onResolveItem(item.id, why, (draftEvidence[item.id] ?? "").trim());
-                      setDraftWhy((prev) => ({ ...prev, [item.id]: "" }));
-                      setDraftEvidence((prev) => ({ ...prev, [item.id]: "" }));
+                      const ok = await onResolveItem(
+                        mission.mission_id,
+                        item.id,
+                        why,
+                        (draftEvidence[item.id] ?? "").trim(),
+                      );
+                      if (ok) {
+                        setDraftWhy((prev) => ({ ...prev, [item.id]: "" }));
+                        setDraftEvidence((prev) => ({ ...prev, [item.id]: "" }));
+                      }
                     }}
                   >
                     <input

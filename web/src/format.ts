@@ -1,4 +1,4 @@
-import type { TaskRow } from "./types";
+import type { LeadState, TaskClaim, TaskRow, WatchMission } from "./types";
 
 export function formatDuration(seconds: number | null): string {
   if (seconds === null || !Number.isFinite(seconds)) {
@@ -164,26 +164,52 @@ export function describeTaskTiming(task: TaskRow): string {
   return parts.join(", ");
 }
 
-export interface ReviewBaseline {
-  readonly launch: string | null;
-  readonly head_sha: string | null;
-  readonly claimCommands: Readonly<Record<string, string | null>>;
+export function isClaimReplayEligible(claim: TaskClaim): boolean {
+  return claim.verdict === "VERIFIED" && claim.replay !== "verified" && claim.command !== null;
 }
 
-export function captureReviewBaseline(task: TaskRow): ReviewBaseline {
-  const claimCommands: Record<string, string | null> = {};
+export function buildInitialClaimCommands(task: TaskRow): Record<string, string> {
+  const map: Record<string, string> = {};
   for (const claim of task.claims) {
-    claimCommands[claim.id] = claim.command;
+    if (isClaimReplayEligible(claim) && claim.command !== null) {
+      map[claim.id] = claim.command;
+    }
   }
+  return map;
+}
+
+export interface ReviewBaseline {
+  readonly mission: string;
+  readonly role: string | null;
+  readonly launch: string | null;
+  readonly head_sha: string | null;
+  readonly executableClaims: Readonly<Record<string, string>>;
+}
+
+export function captureReviewBaseline(task: TaskRow, mission: string = ""): ReviewBaseline {
   return {
+    mission,
+    role: task.role,
     launch: task.launch,
     head_sha: task.branch_status?.head_sha ?? null,
-    claimCommands,
+    executableClaims: buildInitialClaimCommands(task),
   };
 }
 
-export function detectReviewChanges(baseline: ReviewBaseline, currentTask: TaskRow): readonly string[] {
+export function detectReviewChanges(
+  baseline: ReviewBaseline,
+  currentTask: TaskRow,
+  currentMission: string = baseline.mission,
+): readonly string[] {
   const reasons: string[] = [];
+
+  if (baseline.mission !== currentMission) {
+    reasons.push("Mission changed");
+  }
+
+  if (baseline.role !== currentTask.role) {
+    reasons.push("Worker role changed");
+  }
 
   if (baseline.launch !== currentTask.launch) {
     reasons.push("Worker launch updated");
@@ -194,34 +220,193 @@ export function detectReviewChanges(baseline: ReviewBaseline, currentTask: TaskR
     reasons.push(`Branch HEAD changed (${shortSha(baseline.head_sha)} to ${shortSha(currentSha)})`);
   }
 
-  const baseIds = Object.keys(baseline.claimCommands);
-  const currentMap = new Map<string, string | null>();
-  for (const claim of currentTask.claims) {
-    currentMap.set(claim.id, claim.command);
-  }
+  const currentExecutable = buildInitialClaimCommands(currentTask);
+  const baseIds = Object.keys(baseline.executableClaims);
 
   for (const id of baseIds) {
-    if (!currentMap.has(id)) {
-      reasons.push(`Claim ${id} was removed`);
-    } else if (baseline.claimCommands[id] !== currentMap.get(id)) {
+    if (!(id in currentExecutable)) {
+      reasons.push(`Claim ${id} is no longer pending replay`);
+    } else if (baseline.executableClaims[id] !== currentExecutable[id]) {
       reasons.push(`Command changed for claim ${id}`);
     }
   }
-  for (const claim of currentTask.claims) {
-    if (!(claim.id in baseline.claimCommands)) {
-      reasons.push(`Claim ${claim.id} was added`);
+
+  for (const id of Object.keys(currentExecutable)) {
+    if (!(id in baseline.executableClaims)) {
+      reasons.push(`Claim ${id} became eligible for replay`);
     }
   }
 
   return reasons;
 }
 
-export function buildInitialClaimCommands(task: TaskRow): Record<string, string> {
-  const map: Record<string, string> = {};
-  for (const claim of task.claims) {
-    if (claim.verdict === "VERIFIED" && claim.replay !== "verified" && claim.command !== null) {
-      map[claim.id] = claim.command;
+export interface ClaimEditConflict {
+  readonly id: string;
+  readonly baselineCommand: string;
+  readonly editedCommand: string;
+  readonly recordedCommand: string;
+}
+
+export type ClaimConflictChoice = "keep-edit" | "use-updated";
+
+export interface ClaimConflictResolution {
+  readonly choice: ClaimConflictChoice;
+  readonly recordedCommand: string;
+}
+
+export function findConflictingClaimEdits(
+  baseline: ReviewBaseline,
+  draftClaimCommands: Readonly<Record<string, string>>,
+  currentTask: TaskRow,
+): readonly ClaimEditConflict[] {
+  const currentExecutable = buildInitialClaimCommands(currentTask);
+  const conflicts: ClaimEditConflict[] = [];
+
+  for (const [id, recordedCommand] of Object.entries(currentExecutable)) {
+    const baselineCommand = baseline.executableClaims[id];
+    if (baselineCommand === undefined || baselineCommand === recordedCommand) {
+      continue;
+    }
+    const editedCommand = draftClaimCommands[id];
+    if (
+      editedCommand !== undefined &&
+      editedCommand !== baselineCommand &&
+      editedCommand !== recordedCommand
+    ) {
+      conflicts.push({ id, baselineCommand, editedCommand, recordedCommand });
     }
   }
-  return map;
+
+  return conflicts;
+}
+
+export function reconcileClaimCommands(
+  baseline: ReviewBaseline,
+  draftClaimCommands: Readonly<Record<string, string>>,
+  currentTask: TaskRow,
+  resolutions: Readonly<Record<string, ClaimConflictResolution>> = {},
+): Record<string, string> {
+  const currentExecutable = buildInitialClaimCommands(currentTask);
+  const next: Record<string, string> = {};
+
+  for (const [id, recordedCommand] of Object.entries(currentExecutable)) {
+    const baselineCommand = baseline.executableClaims[id];
+    const draftValue = draftClaimCommands[id];
+
+    if (baselineCommand === undefined) {
+      next[id] = recordedCommand;
+    } else if (baselineCommand === recordedCommand) {
+      next[id] = draftValue ?? recordedCommand;
+    } else if (
+      draftValue !== undefined &&
+      draftValue !== baselineCommand &&
+      draftValue !== recordedCommand
+    ) {
+      const resolution = resolutions[id];
+      if (
+        resolution !== undefined &&
+        resolution.recordedCommand === recordedCommand &&
+        resolution.choice === "keep-edit"
+      ) {
+        next[id] = draftValue;
+      } else {
+        next[id] = recordedCommand;
+      }
+    } else {
+      next[id] = recordedCommand;
+    }
+  }
+
+  return next;
+}
+
+export interface ReapWorkerTarget {
+  readonly kind: "worker";
+  readonly mission: string;
+  readonly role: string;
+  readonly launch: string | null;
+}
+
+export interface ReapLeadTarget {
+  readonly kind: "lead";
+  readonly mission: string;
+}
+
+export interface AbortMissionTarget {
+  readonly kind: "abort";
+  readonly mission: string;
+}
+
+export type ConfirmationTarget = ReapWorkerTarget | ReapLeadTarget | AbortMissionTarget;
+
+export function taskScopeKey(missionId: string, taskId: string): string {
+  return `${missionId}\0${taskId}`;
+}
+
+export function isMissionActionable(
+  mission: WatchMission | null,
+  requestedMission: string | null,
+  selectedMission: string,
+  sessionExpired: boolean,
+): boolean {
+  if (sessionExpired || !mission) {
+    return false;
+  }
+  if (requestedMission !== selectedMission) {
+    return false;
+  }
+  if (selectedMission !== "" && mission.mission_id !== selectedMission) {
+    return false;
+  }
+  return mission.mode === "active" && !mission.aborted;
+}
+
+export function isTaskReviewActionable(missionActive: boolean, task: TaskRow | null): boolean {
+  return (
+    missionActive &&
+    task !== null &&
+    task.kind === "worker" &&
+    task.role !== null &&
+    task.launch !== null &&
+    task.lane === "review" &&
+    (task.state === "done" || task.state === "completed")
+  );
+}
+
+export function isWorkerReapable(missionActive: boolean, task: TaskRow | null): boolean {
+  return (
+    missionActive &&
+    task !== null &&
+    task.kind === "worker" &&
+    task.role !== null &&
+    task.lane !== "done"
+  );
+}
+
+export function isLeadStoppable(missionActive: boolean, lead: LeadState | null): boolean {
+  return missionActive && lead !== null && lead.running;
+}
+
+export function isConfirmationTargetValid(
+  target: ConfirmationTarget | null,
+  missionId: string | null,
+  missionActive: boolean,
+  task: TaskRow | null,
+  lead: LeadState | null,
+): boolean {
+  if (!target || !missionActive || !missionId || target.mission !== missionId) {
+    return false;
+  }
+  if (target.kind === "abort") {
+    return true;
+  }
+  if (target.kind === "lead") {
+    return isLeadStoppable(missionActive, lead);
+  }
+  return (
+    isWorkerReapable(missionActive, task) &&
+    task !== null &&
+    task.role === target.role &&
+    task.launch === target.launch
+  );
 }

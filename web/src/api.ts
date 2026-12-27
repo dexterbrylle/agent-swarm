@@ -686,6 +686,17 @@ export function initSessionToken(env: TokenEnvironment = window): string | null 
   return null;
 }
 
+export function clearSessionToken(
+  env: Pick<TokenEnvironment, "sessionStorage"> = window,
+): void {
+  try {
+    env.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    env.sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+}
+
 export function buildPrivateSessionLink(
   token: string,
   loc: Pick<Location, "origin" | "pathname"> = window.location,

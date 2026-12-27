@@ -1,3 +1,5 @@
+import { useEffect, useRef } from "react";
+
 interface ConfirmInlineProps {
   readonly message: string;
   readonly confirmLabel: string;
@@ -19,8 +21,26 @@ export function ConfirmInline({
   onConfirm,
   onCancel,
 }: ConfirmInlineProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    containerRef.current?.focus();
+  }, []);
+
   return (
-    <div className="confirm-inline" role="region" aria-label="Confirmation required">
+    <div
+      ref={containerRef}
+      tabIndex={-1}
+      className="confirm-inline"
+      role="region"
+      aria-label="Confirmation required"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !busy) {
+          e.preventDefault();
+          onCancel();
+        }
+      }}
+    >
       <div>{message}</div>
       {onReasonChange !== undefined && (
         <label className="form-field">

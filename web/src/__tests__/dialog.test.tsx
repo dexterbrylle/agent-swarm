@@ -136,4 +136,179 @@ describe("NewSwarmDialog", () => {
       },
     });
   });
+
+  it("tracks wave worker profile by provider/profile identity across option reloads and blocks when unavailable", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn(async () => ({ mission: "web-wave-55556666", errors: [] }));
+    const initialOptions = makeOptionsFixture();
+
+    const { rerender } = render(
+      <NewSwarmDialog
+        open={true}
+        setup={makeSetupFixture()}
+        options={initialOptions}
+        optionsError={null}
+        onLoadOptions={vi.fn(async () => {})}
+        onSubmit={onSubmit}
+        onStarted={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: /custom wave/i }));
+
+    // Reorder options (worker/openai moves to index 0, scout/anthropic to index 1)
+    const reordered = [initialOptions[1]!, initialOptions[0]!, initialOptions[2]!];
+    rerender(
+      <NewSwarmDialog
+        open={true}
+        setup={makeSetupFixture()}
+        options={reordered}
+        optionsError={null}
+        onLoadOptions={vi.fn(async () => {})}
+        onSubmit={onSubmit}
+        onStarted={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await user.type(screen.getByLabelText(/^objective$/i), "Preserve identity");
+    await user.type(screen.getByLabelText(/done predicate/i), "Matches original choices");
+    const assignments = screen.getAllByLabelText(/assignment/i);
+    await user.type(assignments[0]!, "Scout task");
+    await user.type(assignments[1]!, "Worker task");
+
+    // Mark scout/anthropic unavailable (installed: false) -> must warn and block submit
+    const scoutUnavailable = [
+      reordered[0]!,
+      { ...reordered[1]!, installed: false },
+      reordered[2]!,
+    ];
+    rerender(
+      <NewSwarmDialog
+        open={true}
+        setup={makeSetupFixture()}
+        options={scoutUnavailable}
+        optionsError={null}
+        onLoadOptions={vi.fn(async () => {})}
+        onSubmit={onSubmit}
+        onStarted={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText(/previously selected profile \(scout · anthropic\) is no longer available/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /start wave/i })).toBeDisabled();
+
+    // Restore reordered options -> original identities remain selected and submit cleanly
+    rerender(
+      <NewSwarmDialog
+        open={true}
+        setup={makeSetupFixture()}
+        options={reordered}
+        optionsError={null}
+        onLoadOptions={vi.fn(async () => {})}
+        onSubmit={onSubmit}
+        onStarted={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const submitBtn = screen.getByRole("button", { name: /start wave/i });
+    expect(submitBtn).toBeEnabled();
+    await user.click(submitBtn);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit).toHaveBeenCalledWith({
+      mode: "wave",
+      objective: "Preserve identity",
+      done: "Matches original choices",
+      workers: [
+        {
+          role: "scout",
+          task: "Scout task",
+          profile: "scout",
+          provider: "anthropic",
+          write: false,
+        },
+        {
+          role: "worker-1",
+          task: "Worker task",
+          profile: "worker",
+          provider: "openai",
+          write: false,
+        },
+      ],
+    });
+  });
+
+  it("blocks blind retry when Start loses its response until mission history refreshes and user reconciles", async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+    const onSubmit = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new TypeError("Failed to fetch");
+      }
+      return { mission: "web-lead-retry-9999", errors: [] };
+    });
+
+    const refreshDeferred: { resolve: ((history: readonly string[] | null) => void) | null } = {
+      resolve: null,
+    };
+    const onRefreshHistory = vi.fn(
+      () =>
+        new Promise<readonly string[] | null>((resolve) => {
+          refreshDeferred.resolve = resolve;
+        }),
+    );
+    const onSelectMission = vi.fn();
+    const onStarted = vi.fn();
+
+    render(
+      <NewSwarmDialog
+        open={true}
+        setup={makeSetupFixture()}
+        options={makeOptionsFixture()}
+        optionsError={null}
+        history={["web-old-11111111"]}
+        onLoadOptions={vi.fn(async () => {})}
+        onRefreshHistory={onRefreshHistory}
+        onSelectMission={onSelectMission}
+        onSubmit={onSubmit}
+        onStarted={onStarted}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await user.type(screen.getByLabelText(/^objective$/i), "Launch safely");
+    await user.type(screen.getByLabelText(/done predicate/i), "No duplicate missions");
+
+    const startBtn = screen.getByRole("button", { name: /confirm and start lead/i });
+    await user.click(startBtn);
+
+    // Must warn that the mission may have started, trigger refresh, and keep Start disabled
+    expect(await screen.findByText(/the mission may have started/i)).toBeInTheDocument();
+    expect(onRefreshHistory).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/refreshing mission list/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /confirm and start lead/i })).toBeDisabled();
+
+    // Complete refresh with no new mission -> Start STILL disabled until user explicitly confirms
+    refreshDeferred.resolve?.(["web-old-11111111"]);
+    const confirmCheckbox = await screen.findByRole("checkbox", {
+      name: /i checked the mission list and confirmed this swarm did not start/i,
+    });
+    expect(screen.getByRole("button", { name: /confirm and start lead/i })).toBeDisabled();
+
+    // User checks reconciliation confirmation -> Start re-enables and retry works
+    await user.click(confirmCheckbox);
+    const retryBtn = screen.getByRole("button", { name: /confirm and start lead/i });
+    expect(retryBtn).toBeEnabled();
+    await user.click(retryBtn);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    expect(onStarted).toHaveBeenCalledWith({ mission: "web-lead-retry-9999", errors: [] });
+  });
 });

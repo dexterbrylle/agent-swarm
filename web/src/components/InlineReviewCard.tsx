@@ -1,8 +1,15 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   detectReviewChanges,
+  findConflictingClaimEdits,
   formatDuration,
+  isClaimReplayEligible,
+  isConfirmationTargetValid,
+  isTaskReviewActionable,
+  isWorkerReapable,
   shortSha,
+  type ClaimConflictResolution,
+  type ReapWorkerTarget,
   type ReviewBaseline,
 } from "../format";
 import type {
@@ -15,6 +22,7 @@ import { ConfirmInline } from "./ConfirmInline";
 export interface ReviewDraft {
   readonly baseline: ReviewBaseline;
   readonly claimCommands: Readonly<Record<string, string>>;
+  readonly conflictResolutions: Readonly<Record<string, ClaimConflictResolution>>;
   readonly why: string;
   readonly feedbackOpen: boolean;
   readonly feedback: string;
@@ -28,6 +36,7 @@ export interface ReviewDraft {
 }
 
 interface InlineReviewCardProps {
+  readonly missionId: string;
   readonly task: TaskRow;
   readonly draft: ReviewDraft;
   readonly missionActive: boolean;
@@ -38,8 +47,13 @@ interface InlineReviewCardProps {
   readonly onApprove: () => void;
   readonly onRequestChanges: () => void;
   readonly onViewDiff: (role: string) => void;
-  readonly onReapRole: (role: string, reason: string) => Promise<void>;
-  readonly onResolveChecklist: (itemId: string, why: string, evidence: string) => Promise<void>;
+  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<void>;
+  readonly onResolveChecklist: (
+    missionId: string,
+    itemId: string,
+    why: string,
+    evidence: string,
+  ) => Promise<boolean>;
 }
 
 function replayPillClass(replay: string): string {
@@ -53,6 +67,7 @@ function replayPillClass(replay: string): string {
 }
 
 export function InlineReviewCard({
+  missionId,
   task,
   draft,
   missionActive,
@@ -66,29 +81,50 @@ export function InlineReviewCard({
   onReapRole,
   onResolveChecklist,
 }: InlineReviewCardProps) {
-  const [confirmReap, setConfirmReap] = useState(false);
+  const [confirmReapTarget, setConfirmReapTarget] = useState<ReapWorkerTarget | null>(null);
   const [reapReason, setReapReason] = useState("");
   const [resolveWhy, setResolveWhy] = useState("");
   const [resolveEvidence, setResolveEvidence] = useState("");
+  const reapTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const restoreReapFocusRef = useRef(false);
 
-  const changeReasons = detectReviewChanges(draft.baseline, task);
+  const changeReasons = detectReviewChanges(draft.baseline, task, missionId);
   const hasChanges = changeReasons.length > 0;
+  const conflicts = findConflictingClaimEdits(draft.baseline, draft.claimCommands, task);
+  const hasUnresolvedConflicts = conflicts.some((conflict) => {
+    const res = draft.conflictResolutions[conflict.id];
+    return !res || res.recordedCommand !== conflict.recordedCommand;
+  });
 
-  const isCompletedWorker =
-    task.kind === "worker" &&
-    task.role !== null &&
-    task.launch !== null &&
-    task.lane === "review" &&
-    (task.state === "done" || task.state === "completed");
-
-  const canApprove = missionActive && isCompletedWorker;
-  const canRequestChanges = missionActive && isCompletedWorker;
-  const canReap = missionActive && task.kind === "worker" && task.role !== null && task.lane !== "done";
+  const isCompletedWorker = isTaskReviewActionable(missionActive, task);
+  const canApprove = isCompletedWorker;
+  const canRequestChanges = isCompletedWorker;
+  const canReap = isWorkerReapable(missionActive, task);
   const isChecklistTodo = task.kind === "checklist" && task.lane === "todo" && missionActive;
 
-  const pendingCommandClaims = task.claims.filter(
-    (c) => c.verdict === "VERIFIED" && c.replay !== "verified" && c.command !== null,
+  const reapConfirmationValid = isConfirmationTargetValid(
+    confirmReapTarget,
+    missionId,
+    missionActive,
+    task,
+    null,
   );
+
+  useEffect(() => {
+    if (confirmReapTarget !== null && !reapConfirmationValid) {
+      setConfirmReapTarget(null);
+      setReapReason("");
+    }
+  }, [confirmReapTarget, reapConfirmationValid]);
+
+  useEffect(() => {
+    if (confirmReapTarget === null && restoreReapFocusRef.current) {
+      restoreReapFocusRef.current = false;
+      reapTriggerRef.current?.focus();
+    }
+  }, [confirmReapTarget]);
+
+  const pendingCommandClaims = task.claims.filter((c) => isClaimReplayEligible(c));
   const skippedCommandClaims = task.claims.filter(
     (c) => c.verdict === "VERIFIED" && c.replay !== "verified" && c.command === null,
   );
@@ -99,18 +135,83 @@ export function InlineReviewCard({
     <div className="inline-review" data-testid={`review-card-${task.id}`}>
       {hasChanges && (
         <div className="banner banner-amber" role="alert">
-          <div>
+          <div style={{ flex: "1 1 auto" }}>
             <strong>Worker updated while this review card was open.</strong>
             <p className="text-secondary" style={{ marginTop: "3px" }}>
-              Review the updated details before approving:
+              Review the updated details before approving or requesting changes:
             </p>
             <ul className="structured-error-list">
               {changeReasons.map((reason) => (
                 <li key={reason}>{reason}</li>
               ))}
             </ul>
+
+            {conflicts.length > 0 && (
+              <div className="conflict-resolution-list">
+                {conflicts.map((conflict) => {
+                  const res = draft.conflictResolutions[conflict.id];
+                  const activeChoice =
+                    res && res.recordedCommand === conflict.recordedCommand ? res.choice : null;
+                  return (
+                    <div key={conflict.id} className="conflict-resolution-item">
+                      <div>
+                        Your edit for claim <span className="mono">{conflict.id}</span> conflicts
+                        with the updated recorded command:
+                      </div>
+                      <pre className="log-tail" style={{ minHeight: "auto", maxHeight: "96px" }}>
+                        {conflict.recordedCommand}
+                      </pre>
+                      <div className="conflict-resolution-actions">
+                        <button
+                          type="button"
+                          aria-pressed={activeChoice === "keep-edit"}
+                          disabled={anyBusy}
+                          onClick={() =>
+                            onUpdateDraft((prev) => ({
+                              ...prev,
+                              conflictResolutions: {
+                                ...prev.conflictResolutions,
+                                [conflict.id]: {
+                                  choice: "keep-edit",
+                                  recordedCommand: conflict.recordedCommand,
+                                },
+                              },
+                            }))
+                          }
+                        >
+                          Keep my edit ({conflict.id})
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={activeChoice === "use-updated"}
+                          disabled={anyBusy}
+                          onClick={() =>
+                            onUpdateDraft((prev) => ({
+                              ...prev,
+                              conflictResolutions: {
+                                ...prev.conflictResolutions,
+                                [conflict.id]: {
+                                  choice: "use-updated",
+                                  recordedCommand: conflict.recordedCommand,
+                                },
+                              },
+                            }))
+                          }
+                        >
+                          Use updated command ({conflict.id})
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-          <button type="button" onClick={onAcknowledgeChanges} disabled={anyBusy}>
+          <button
+            type="button"
+            onClick={onAcknowledgeChanges}
+            disabled={anyBusy || hasUnresolvedConflicts}
+          >
             Review updated details
           </button>
         </div>
@@ -243,14 +344,16 @@ export function InlineReviewCard({
                   {pendingCommandClaims.map((claim) => {
                     const value = draft.claimCommands[claim.id] ?? claim.command ?? "";
                     const inputId = `cmd-${task.id}-${claim.id}`;
+                    const lineCount = value.split("\n").length;
                     return (
                       <label key={claim.id} htmlFor={inputId} className="command-editor-field">
                         <span>
                           Claim <span className="mono">{claim.id}</span>
                         </span>
-                        <input
+                        <textarea
                           id={inputId}
-                          type="text"
+                          rows={Math.min(8, Math.max(2, lineCount))}
+                          spellCheck={false}
                           value={value}
                           disabled={anyBusy}
                           onChange={(e) => {
@@ -322,11 +425,20 @@ export function InlineReviewCard({
           </button>
         )}
 
-        {canReap && !confirmReap && (
+        {canReap && !reapConfirmationValid && (
           <button
+            ref={reapTriggerRef}
             type="button"
             className="btn-ghost"
-            onClick={() => setConfirmReap(true)}
+            onClick={() => {
+              if (!task.role) return;
+              setConfirmReapTarget({
+                kind: "worker",
+                mission: missionId,
+                role: task.role,
+                launch: task.launch,
+              });
+            }}
             disabled={anyBusy}
           >
             Reap worker
@@ -339,7 +451,7 @@ export function InlineReviewCard({
           className="review-feedback-box"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!draft.feedback.trim() || anyBusy) {
+            if (!draft.feedback.trim() || anyBusy || hasChanges) {
               return;
             }
             onRequestChanges();
@@ -394,7 +506,7 @@ export function InlineReviewCard({
             <button
               type="submit"
               className="btn-neutral-light"
-              disabled={anyBusy || !draft.feedback.trim()}
+              disabled={anyBusy || hasChanges || !draft.feedback.trim()}
             >
               {busyAction === "request-changes" ? "Sending..." : "Send change request"}
             </button>
@@ -402,21 +514,23 @@ export function InlineReviewCard({
         </form>
       )}
 
-      {confirmReap && task.role !== null && (
+      {reapConfirmationValid && confirmReapTarget !== null && (
         <ConfirmInline
-          message={`Stop and reap worker "${task.role}"?`}
+          message={`Stop and reap worker "${confirmReapTarget.role}"?`}
           confirmLabel="Confirm reap"
           busy={busyAction === "reap"}
           busyLabel="Reaping..."
           reason={reapReason}
           onReasonChange={setReapReason}
           onConfirm={async () => {
-            await onReapRole(task.role as string, reapReason);
-            setConfirmReap(false);
+            const target = confirmReapTarget;
+            await onReapRole(target, reapReason);
+            setConfirmReapTarget(null);
             setReapReason("");
           }}
           onCancel={() => {
-            setConfirmReap(false);
+            restoreReapFocusRef.current = true;
+            setConfirmReapTarget(null);
             setReapReason("");
           }}
         />
@@ -425,14 +539,21 @@ export function InlineReviewCard({
       {isChecklistTodo && (
         <form
           className="checklist-resolve-form"
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
             if (!resolveWhy.trim() || anyBusy) {
               return;
             }
-            onResolveChecklist(task.id, resolveWhy.trim(), resolveEvidence.trim());
-            setResolveWhy("");
-            setResolveEvidence("");
+            const ok = await onResolveChecklist(
+              missionId,
+              task.id,
+              resolveWhy.trim(),
+              resolveEvidence.trim(),
+            );
+            if (ok) {
+              setResolveWhy("");
+              setResolveEvidence("");
+            }
           }}
         >
           <input
