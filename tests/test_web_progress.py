@@ -729,6 +729,38 @@ def test_message_verbs_and_final_report_label(tmp_path, monkeypatch):
     assert view["steps"][-1]["detail"] == "Everything green"
 
 
+def test_final_report_with_trailing_text(tmp_path, monkeypatch):
+    root, store = _mission(tmp_path, monkeypatch)
+    token, work_dir, log = _running_worker(root, store)
+    report = {"role": "w", "status": "PASS", "summary": "Everything green", "claims": []}
+    report_text = json.dumps(report)
+    lines = [
+        {"type": "message_end", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": report_text + "\n\nSkipped: real-browser verification."}]}},
+    ]
+    log.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    view = _detail(root)
+    assert view["steps"][-1]["label"] == "Final report: PASS"
+    assert view["steps"][-1]["detail"] == "Everything green"
+
+    fenced = [
+        {"type": "message_end", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "```json\n" + report_text + "\n```\nDone."}]}},
+    ]
+    log.write_text("\n".join(json.dumps(line) for line in fenced) + "\n")
+    view = _detail(root)
+    assert view["steps"][-1]["label"] == "Final report: PASS"
+    assert view["steps"][-1]["detail"] == "Everything green"
+
+    middle = [
+        {"type": "message_end", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "The report JSON is " + report_text}]}},
+    ]
+    log.write_text("\n".join(json.dumps(line) for line in middle) + "\n")
+    view = _detail(root)
+    assert view["steps"][-1]["label"] != "Final report: PASS"
+
+
 def test_watch_first_began_s_is_unchanged_by_respawn(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     times = iter([

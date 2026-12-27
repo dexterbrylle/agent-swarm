@@ -869,10 +869,20 @@ def _final_report(step: Mapping[str, Any]) -> tuple[str, str] | None:
     if step.get("kind") != "message":
         return None
     raw = str(step.get("detail") or step.get("label") or "").strip()
-    if not raw.startswith("{"):
+    candidate = raw
+    if raw.startswith("```"):
+        rest = raw[3:]
+        nl = rest.find("\n")
+        if nl == -1:
+            candidate = rest.lstrip()
+        elif rest[:nl].strip().startswith("{"):
+            candidate = rest
+        else:
+            candidate = rest[nl + 1:].lstrip()
+    if not candidate.startswith("{"):
         return None
     try:
-        record = json.loads(raw, parse_constant=_reject_constant)
+        record, _ = json.JSONDecoder(parse_constant=_reject_constant).raw_decode(candidate)
     except (ValueError, RecursionError, TypeError, OverflowError, MemoryError):
         return None
     if not isinstance(record, dict) or not {"role", "status", "summary", "claims"} <= set(record):
