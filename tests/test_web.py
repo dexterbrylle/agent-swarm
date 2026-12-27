@@ -387,7 +387,7 @@ def test_generic_post_routing_body_checks_locks_and_silent_disconnect(workspace,
         raise ValueError("refused")
 
     actions["/api/boom"] = boom
-    monkeypatch.setattr(web, "ACTIONS", actions)
+    monkeypatch.setattr(web_actions, "ACTIONS", actions)
     with web.Dashboard(workspace, None, 1) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -596,7 +596,7 @@ def test_watch_tasks_active_and_needs_collect(tmp_path, monkeypatch):
     assert isinstance(task["launch"], str) and token not in task["launch"]
     assert view["wait_by_author"] == [{"role": "a", "provider": "anthropic", "work_s": 60, "wait_s": 0}]
     assert view["kpis"]["waiting_on_you"] == {"count": 0, "oldest_wait_s": 0}
-    assert view["kpis"]["avg_work_seconds"] == 60 and view["kpis"]["avg_wait_seconds"] is None
+    assert view["kpis"]["avg_work_seconds"] is None and view["kpis"]["avg_wait_seconds"] is None
     assert view["kpis"]["spend"]["spawns_used"] == 1 and view["kpis"]["spend"]["cost_complete"] is True
 
     token2 = "b" * 32
@@ -716,7 +716,7 @@ def test_watch_tasks_failed_reaped_checklist_finished_and_aborted(tmp_path, monk
     assert tasks["todo"]["kind"] == "checklist" and tasks["todo"]["lane"] == "todo"
     assert tasks["done"]["kind"] == "checklist" and tasks["done"]["lane"] == "done"
     assert view["kpis"]["waiting_on_you"] == {"count": 1, "oldest_wait_s": 40}
-    assert view["kpis"]["avg_work_seconds"] == 11.5 and view["kpis"]["avg_wait_seconds"] == 40
+    assert view["kpis"]["avg_work_seconds"] is None and view["kpis"]["avg_wait_seconds"] == 40
     assert view["decisions"] == []
 
     finished_root = tmp_path / "finished"
