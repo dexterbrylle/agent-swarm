@@ -12,18 +12,14 @@ import shutil
 import signal
 import subprocess
 import sys
-import stat
-import threading
-from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
-from asw import cli, resources, spawn
-from asw.evidence import claim_key, replayed_claims, superseded_claims
-from asw.fsutil import open_private_exclusive, private_mkdir, write_private_text
+from asw import cli, resources, spawn, web_lead
+from asw.evidence import claim_key, evaluate_claims, replayed_claims, superseded_claims
 from asw.logfilter import start_filtered
 from asw.ownership import exclusive
-from asw.policy import build_worker_policy, env_policy_from_config, git_helper_env, worker_env
+from asw.policy import build_worker_policy, git_helper_env
 from asw.redact import (
     REDACTED_SECRET,
     command_has_secret,
@@ -33,14 +29,22 @@ from asw.redact import (
     sensitive_env_values,
 )
 from asw.schema import EventType
-from asw.store import DB_NAME, LedgerStore, utc_now, validate_mission_id, validate_role
-from asw.watch_log import worker_log_mtime
+from asw.store import DB_NAME, LedgerStore, validate_mission_id, validate_role
+from asw.web_lead import (
+    LEAD_PROVIDERS,
+    _lead_identity,
+    _lead_running,
+    _read_lead_json,
+    _start_collector,
+    ensure_collectors,
+    lead_options,
+)
 
-LEAD_PROVIDERS = {"claude": "anthropic", "codex": "openai", "agy": "google", "pi": "pi"}
 _BUDGET_KEYS = ("max_spawns", "max_usd", "max_tokens", "max_waves", "wall_timeout_s")
 _REVISION_RE = re.compile(r"^(.+)-r([2-9]|[1-9]\d+)$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
-_START_SPAWN_TIMEOUT = 240.0
+_START_SPAWN_TIMEOUT = web_lead._START_SPAWN_TIMEOUT
+_VERIFY_PARALLELISM = 4  # matches max_workers=min(4, len(tasks)) in cli.cmd_verify
 _MERGE_TIMEOUT = 600.0
 _IGNORED_CACHE_PARTS = frozenset({
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -132,35 +136,67 @@ def _target_branch(project: Path) -> str | None:
     return current if current else None
 
 
-def _branch_status(project: Path, base_sha: str | None, worker: dict[str, Any], clean: Any) -> dict | None:
+def _branch_status(
+    project: Path,
+    base_sha: str | None,
+    worker: dict[str, Any],
+    clean: Any,
+    *,
+    toplevel: Path | None = None,
+    target_branch: str | None = None,
+    target_sha: str | None = None,
+    branch_tips: dict[str, str] | None = None,
+    skip_status: bool = False,
+    stats_cache: dict[tuple[str, str, str, str], tuple[int, bool, int]] | None = None,
+) -> dict | None:
     details = worker.get("details") if isinstance(worker.get("details"), dict) else {}
     raw_branch = details.get("branch")
     branch_ref = _branch_ref(raw_branch)
     if branch_ref is None:
         return None
     branch = raw_branch.strip()
-    if cli.git_toplevel(project) is None:
-        return None
-    target_branch = _target_branch(project)
+    if toplevel is None:
+        if cli.git_toplevel(project) is None:
+            return None
+    if target_branch is None and target_sha is None:
+        target_branch = _target_branch(project)
     target_ref = f"refs/heads/{target_branch}" if target_branch else "HEAD"
-    head_sha = _git_text(project, "rev-parse", "--verify", "--quiet", f"{branch_ref}^{{commit}}")
+    if branch_tips is not None:
+        head_sha = branch_tips.get(branch_ref)
+        if target_sha is None:
+            target_sha = branch_tips.get(target_ref) if target_branch else _git_text(project, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    else:
+        head_sha = _git_text(project, "rev-parse", "--verify", "--quiet", f"{branch_ref}^{{commit}}")
     ahead, merged, changed = 0, False, 0
     if head_sha:
-        count = _git_text(project, "rev-list", "--count", f"{target_ref}..{branch_ref}")
-        if count and count.isdigit():
-            ahead = int(count)
-        ancestry = _git_proc(project, "merge-base", "--is-ancestor", branch_ref, target_ref)
-        merged = ancestry is not None and ancestry.returncode == 0
-        base_ref = base_sha or target_ref
-        names = _git_text(project, "diff", "--name-only", f"{base_ref}...{branch_ref}", "--")
-        if names is not None:
-            changed = len([line for line in names.splitlines() if line.strip()])
+        base_ref = base_sha or target_sha or target_ref
+        cache_key = None
+        if (stats_cache is not None and target_sha and len(target_sha) == 40
+                and len(head_sha) == 40 and len(base_ref) == 40):
+            cache_key = (str(project), base_ref, target_sha, head_sha)
+        cached = stats_cache.get(cache_key) if cache_key is not None and stats_cache is not None else None
+        if cached is not None:
+            ahead, merged, changed = cached
+        else:
+            count = _git_text(project, "rev-list", "--count", f"{target_sha or target_ref}..{head_sha}")
+            if count and count.isdigit():
+                ahead = int(count)
+            ancestry = _git_proc(project, "merge-base", "--is-ancestor", head_sha, target_sha or target_ref)
+            merged = ancestry is not None and ancestry.returncode == 0
+            names = _git_text(project, "diff", "--name-only", f"{base_ref}...{head_sha}", "--")
+            if names is not None:
+                changed = len([line for line in names.splitlines() if line.strip()])
+            if cache_key is not None and stats_cache is not None:
+                if len(stats_cache) > 512:
+                    stats_cache.clear()
+                stats_cache[cache_key] = (ahead, merged, changed)
     dirty = False
-    work_dir = details.get("work_dir")
-    cwd = Path(work_dir) if isinstance(work_dir, str) and work_dir else project
-    if cwd.is_dir():
-        status = _git_text(cwd, "status", "--porcelain")
-        dirty = bool(status) if status is not None else False
+    if not skip_status:
+        work_dir = details.get("work_dir")
+        cwd = Path(work_dir) if isinstance(work_dir, str) and work_dir else project
+        if cwd.is_dir():
+            status = _git_text(cwd, "--no-optional-locks", "status", "--porcelain")
+            dirty = bool(status) if status is not None else False
     return {
         "branch": clean(branch),
         "target_branch": clean(target_branch) if target_branch else None,
@@ -324,82 +360,11 @@ def _completed_settlement(
     return False, False, settle_ts
 
 
-def _read_lead_json(root: Path, mission: str) -> dict[str, Any] | None:
-    try:
-        with ExitStack() as stack:
-            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            stack.callback(os.close, directory)
-            directory = os.open(mission, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            stack.callback(os.close, directory)
-            fd = os.open("lead.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
-            stack.callback(os.close, fd)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
-                return None
-            data = os.read(fd, 65536)
-    except (OSError, ValueError):
-        return None
-    try:
-        record = json.loads(data.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return None
-    return record if isinstance(record, dict) else None
-
-
-def _lead_identity(record: dict[str, Any]) -> tuple[int, int, str | None, str | None] | None:
-    pid = record.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return None
-    pgid = record.get("pgid", pid)
-    if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 0:
-        pgid = pid
-    token = record.get("token") if isinstance(record.get("token"), str) else None
-    start = record.get("pid_start") or record.get("start_identity") or record.get("start")
-    start = start if isinstance(start, str) and start else None
-    return pid, pgid, start, token
-
-
-def _lead_running(record: dict[str, Any]) -> bool:
-    identity = _lead_identity(record)
-    if identity is None:
-        return False
-    pid, pgid, start, token = identity
-    try:
-        if spawn.group_ownership(pid, pgid, start, token) is spawn.GroupOwnership.OWNED:
-            return True
-    except (OSError, ValueError, RuntimeError):
-        pass
-    if start:
-        info = spawn._process_info(pid)
-        if info is not None and not info[0].startswith("Z") and info[1] == start:
-            try:
-                return os.getpgid(pid) == pgid
-            except OSError:
-                return False
-    return False
-
-
 def _stop_lead(root: Path, mission: str) -> None:
-    record = _read_lead_json(root, mission)
-    if record is None:
-        return
-    identity = _lead_identity(record)
-    if identity is None:
-        return
-    pid, pgid, start, token = identity
     try:
-        owned = spawn.owns_group(pid, pgid, start, token)
-    except spawn._UnknownOwner as exc:
+        web_lead._stop_lead(root, mission)
+    except (spawn._UnknownOwner, RuntimeError) as exc:
         raise ActionError(str(exc), status=409) from exc
-    if not owned:
-        return
-    spawn.kill_process_group(pgid)
-    try:
-        survived = spawn.owns_group(pid, pgid, start, token)
-    except spawn._UnknownOwner as exc:
-        raise ActionError(str(exc), status=409) from exc
-    if survived:
-        raise ActionError(f"Lead process group {pgid} survived SIGKILL.", status=409)
 
 
 def _command_redacted(cmd: str, raw_cmd: str | None, clean: Callable[[Any], str]) -> bool:
@@ -412,13 +377,19 @@ def _command_redacted(cmd: str, raw_cmd: str | None, clean: Callable[[Any], str]
     return False
 
 
-def _verify_timeout(state: Any) -> float:
+def _claim_timeout(state: Any) -> float:
+    """Per-side (base or head) timeout for claim replay: at least 120s, or recorded g3_timeout."""
     raw = state.defaults.get("g3_timeout")
     if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0:
-        g3 = max(120.0, float(raw))
-    else:
-        g3 = 120.0
-    return g3 + 60.0
+        return max(120.0, float(raw))
+    return 120.0
+
+
+def _verify_timeout(state: Any, claim_count: int = 1) -> float:
+    """Outer timeout sized from claim count and ``asw verify`` parallelism so it never fires first."""
+    per_side = _claim_timeout(state)
+    batches = max(1, (max(1, claim_count) + _VERIFY_PARALLELISM - 1) // _VERIFY_PARALLELISM)
+    return batches * 2.0 * per_side + 60.0
 
 
 def _revision_ancestors(events: list[Any], role: str) -> list[str]:
@@ -454,14 +425,6 @@ def _require_active(events: list[Any], state: Any, mission: str) -> None:
         raise ActionError(f"Mission already finished: {mission}", status=409)
 
 
-def _start_collector(root: Path, mission: str, role: str) -> None:
-    collector = subprocess.Popen(
-        _command(root, mission, "collect", role), cwd=project_dir(root), start_new_session=True,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    threading.Thread(target=collector.wait, daemon=True).start()
-
-
 # --- launch options and subprocess runner -----------------------------------
 
 
@@ -494,40 +457,6 @@ def launch_options(root: Path | str) -> list[dict]:
                 "can_write": can_write,
                 "write_error": write_error,
             })
-    return options
-
-
-def lead_options(root: Path | str) -> list[dict]:
-    """The four lead harnesses with what this machine can run headless with a tool allowlist."""
-    config = _config_for(Path(root))
-    roles = config.get("roles", {})
-    lead_role = roles.get("lead", {}) if isinstance(roles, dict) and isinstance(roles.get("lead"), dict) else {}
-    options = []
-    for harness in cli.LEADS:
-        provider = LEAD_PROVIDERS[harness]
-        model, effort = None, lead_role.get("effort")
-        try:
-            provider, model, effort = cli.resolve_role_model("lead", provider, config=config)
-        except (ValueError, KeyError, TypeError):
-            pass
-        installed = bool(shutil.which(harness))
-        if not installed:
-            available, reason = False, f"{harness} is not installed."
-        elif harness == "codex":
-            available, reason = False, "Codex's sandbox denies network to child processes, so it cannot spawn workers."
-        elif harness == "agy":
-            available, reason = False, "agy has no headless tool allowlist flag."
-        else:
-            available, reason = True, ""
-        options.append({
-            "harness": harness,
-            "provider": provider,
-            "model": model or "",
-            "effort": effort or "",
-            "installed": installed,
-            "available": available,
-            "reason": reason,
-        })
     return options
 
 
@@ -685,6 +614,17 @@ def abort_launch(root: Path, mission: str, reason: str) -> None:
         pass
 
 
+def _worker_is_active(root: Path, mission: str, role: str) -> bool:
+    if not (root / DB_NAME).is_file():
+        return False
+    try:
+        events = LedgerStore(root).events(mission)
+        state = cli._known_state(mission, events)
+    except (OSError, ValueError):
+        return False
+    return state.workers.get(role, {}).get("state") in ("SPAWNING", "RUNNING")
+
+
 def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
     base = project_dir(root)
     objective, done, test, held_out, budget_flags = _common_start_inputs(data)
@@ -724,13 +664,9 @@ def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
         raise ValueError("Run the dashboard in a Git repository to use write access.")
     mission = f"web-{cli.mission_slug(objective) or 'mission'}-{secrets.token_hex(4)}"
     validate_mission_id(mission)
-    start_args = [f"--done={done}", "--playbook", "implement" if writing else "investigate", *checks]
-    if test is not None:
-        start_args += [f"--test={test}"]
-    for path in held_out:
-        start_args += [f"--held-out={path}"]
-    start_args += budget_flags
-    start_args += ["--", objective]
+    start_args = web_lead.start_args(
+        done, "implement" if writing else "investigate", checks, test, held_out, budget_flags, objective,
+    )
     try:
         _run(_command(root, mission, "start", *start_args), timeout=_START_SPAWN_TIMEOUT)
     except (ValueError, OSError) as exc:
@@ -752,6 +688,10 @@ def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
             _start_collector(root, mission, role)
         except (ValueError, OSError) as exc:
             errors.append(f"{role}: {redact_text(str(exc))}")
+            # If spawn committed the worker as active before failing/timing out, collect it.
+            if _worker_is_active(root, mission, role):
+                launched += 1
+                _start_collector(root, mission, role)
     if not launched:
         try:
             abort_launch(root, mission, "Every worker failed to start.")
@@ -764,155 +704,21 @@ def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
     return {"mission": mission, "errors": errors}
 
 
-def _lead_prompt(
-    mission: str,
-    objective: str,
-    done: str,
-    playbook: str,
-    checks: list[str],
-    budget: Mapping[str, Any] | None,
-) -> str:
-    lines = [
-        f"You are the lead for agent-swarm mission {mission}.",
-        "The user confirmed this mission and its limits in the dashboard.",
-        "Do not run `asw start` again; the mission is already started and recorded in the ledger.",
-        "",
-        f"Playbook: {playbook}",
-        f"Objective: {objective}",
-        f"Done: {done}",
-    ]
-    if checks:
-        lines.append("Checklist:")
-        lines.extend(f"- {item}" for item in checks)
-    if budget:
-        limits = ", ".join(f"{k}={budget[k]}" for k in _BUDGET_KEYS if k in budget)
-        if limits:
-            lines.append(f"Limits: {limits}")
-    lines.append("")
-    lines.append(f"Use `--mission-id {mission}` when coordinating workers with `asw`.")
-    return "\n".join(lines)
-
-
-def _lead_argv(harness: str, model: str | None, effort: str | None, prompt: str) -> tuple[list[str], bytes | None]:
-    model_effort = spawn.model_effort_flags(harness, model or None, effort or None)
-    if harness == "claude":
-        return ([
-            "claude", "-p", "--output-format", "stream-json", "--verbose",
-            *model_effort,
-            "--tools", "Bash,Read,Grep,Glob",
-            "--allowedTools", "Bash(asw *),Read,Grep,Glob",
-            "--strict-mcp-config", "--disable-slash-commands",
-            "--", prompt,
-        ], None)
-    if harness == "pi":
-        return ([
-            "pi", "-p", "--mode", "json", "--no-session",
-            *model_effort,
-            "--tools", "bash,read,grep,find,ls",
-            "--no-mcp", "--no-skills", "--no-prompt-templates",
-        ], prompt.encode("utf-8"))
-    raise ValueError(f"{harness} cannot run as a headless lead with an explicit tool allowlist.")
-
-
 def _launch_lead(root: Path, data: Mapping[str, Any]) -> dict:
-    base = project_dir(root)
-    objective, done, test, held_out, budget_flags = _common_start_inputs(data)
-    lead = _field(data, "lead")
-    if lead not in cli.LEADS:
-        raise ValueError(f"Unknown lead harness: {lead}")
-    playbook = _field(data, "playbook")
-    if playbook not in cli.PLAYBOOKS:
-        raise ValueError(f"Unknown playbook: {playbook}")
-    checks_raw = data.get("checks", [])
-    if checks_raw is None:
-        checks_raw = []
-    if not isinstance(checks_raw, list) or not all(
-        isinstance(item, str) and item.strip() and "\0" not in item for item in checks_raw
-    ):
-        raise ValueError("checks must be a list of non-empty strings.")
-    checks = [item.strip() for item in checks_raw]
-    for item in checks:
-        refuse_secret("A checklist item", item)
-    options = {opt["harness"]: opt for opt in lead_options(root)}
-    option = options.get(lead)
-    if option is None or not option["available"]:
-        reason = option["reason"] if option and option.get("reason") else f"{lead} is not available."
-        raise ValueError(reason)
-    config = _config_for(root)
-    env_policy = env_policy_from_config(config)
-    model = option.get("model") or None
-    effort = option.get("effort") or None
-    mission = f"web-{cli.mission_slug(objective) or 'mission'}-{secrets.token_hex(4)}"
-    validate_mission_id(mission)
-    prompt = _lead_prompt(mission, objective, done, playbook, checks, data.get("budget"))
-    argv, stdin_bytes = _lead_argv(lead, model, effort, prompt)
-
-    start_args = [f"--done={done}", "--playbook", playbook]
-    for item in checks:
-        start_args.append(f"--check={item}")
-    if test is not None:
-        start_args.append(f"--test={test}")
-    for path in held_out:
-        start_args.append(f"--held-out={path}")
-    start_args += budget_flags
-    start_args += ["--", objective]
-    _run(_command(root, mission, "start", *start_args))
-
-    token = secrets.token_hex(16)
-    mission_dir = root / mission
-    log_path = mission_dir / "logs" / f"lead-{token}.log"
-    lead_json = mission_dir / "lead.json"
-    wrote_lead = False
-    stdin_path = mission_dir / "briefs" / f"lead-{token}.md"
-    stdin_file = None
     try:
-        private_mkdir(log_path.parent)
-        if stdin_bytes is not None:
-            private_mkdir(stdin_path.parent)
-            write_private_text(stdin_path, stdin_bytes.decode("utf-8"), mode=0o600)
-            stdin_file = open(stdin_path, "rb")
-        env = worker_env(lead, env_policy=env_policy)
-
-        def record_lead(started: subprocess.Popen[Any]) -> None:
-            nonlocal wrote_lead
-            info = spawn._process_info(started.pid)
-            record = {
-                "pid": started.pid,
-                "pgid": started.pid,
-                "token": token,
-                "harness": lead,
-                "model": model or "",
-                "started_at": utc_now(),
-                "pid_start": info[1] if info else None,
-            }
-            write_private_text(lead_json, json.dumps(record), mode=0o600)
-            wrote_lead = True
-
-        log_fd = open_private_exclusive(log_path, 0o600)
-        with os.fdopen(log_fd, "wb") as log:
-            start_filtered(
-                argv, secrets=sensitive_env_values(), popen=subprocess.Popen,
-                before_start=record_lead, cwd=base, env=env,
-                stdin=stdin_file or subprocess.DEVNULL, stdout=log, start_new_session=True,
-            )
-    except Exception as exc:
-        reason = redact_text(str(exc)) or type(exc).__name__
-        if wrote_lead:
-            existing = _read_lead_json(root, mission)
-            if existing is not None and existing.get("token") == token:
-                lead_json.unlink(missing_ok=True)
-        try:
-            _run(_command(root, mission, "reap", "--abort", f"--reason=Lead failed to start: {reason}"))
-        except (ValueError, OSError) as abort_exc:
-            raise ActionError(
-                f"Lead failed to start, and rollback failed: {redact_text(str(abort_exc))}",
-                status=400, errors=[reason],
-            ) from abort_exc
-        raise ActionError(f"Lead failed to start: {reason}", status=400, errors=[reason]) from exc
-    finally:
-        if stdin_file is not None:
-            stdin_file.close()
-    return {"mission": mission, "errors": []}
+        return web_lead._launch_lead(
+            root,
+            data,
+            common=_common_start_inputs(data),
+            field_fn=_field,
+            refuse_secret_fn=refuse_secret,
+            command_fn=_command,
+            run_fn=_run,
+            abort_fn=abort_launch,
+            start_filtered_fn=start_filtered,
+        )
+    except RuntimeError as exc:
+        raise ActionError(str(exc), status=400, errors=[redact_text(str(exc))]) from exc
 
 
 def launch(root: Path | str, data: dict) -> dict:
@@ -937,9 +743,6 @@ def _start_action(root: Path, data: dict) -> tuple[int, dict]:
         return exc.status, exc.body
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
         return 400, {"error": redact_text(str(exc))}
-
-
-_DEFAULT_GIT_PROC = _git_proc
 
 
 def _is_ignored_cache(path: str) -> bool:
@@ -1055,8 +858,6 @@ def _run_merge_git(
     project: Path, *args: str, timeout: float = _MERGE_TIMEOUT,
 ) -> tuple[subprocess.CompletedProcess[str] | None, bool]:
     """Run git merge with a generous timeout and graceful SIGTERM before SIGKILL."""
-    if _git_proc is not _DEFAULT_GIT_PROC:
-        return _git_proc(project, *args), False
     try:
         proc = subprocess.Popen(
             ["git", "-C", str(project), *args],
@@ -1096,14 +897,18 @@ def _run_merge_git(
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), False
 
 
-def _restore_merge_files(project: Path, merge_files: set[str]) -> None:
-    """Restore only paths touched by an interrupted merge, leaving unrelated edits untouched."""
-    for path in sorted(merge_files):
-        in_head = _git_proc(project, "cat-file", "-e", f"HEAD:{path}")
-        if in_head is not None and in_head.returncode == 0:
-            _git_proc(project, "checkout", "HEAD", "--", path)
-        else:
-            _git_proc(project, "rm", "-f", "--ignore-unmatch", "--", path)
+def _restore_merge_files(project: Path) -> tuple[bool, list[str]]:
+    """Use ``git reset --merge`` to roll back an interrupted merge without overwriting user edits."""
+    proc = _git_proc(project, "reset", "--merge")
+    if proc is not None and proc.returncode == 0:
+        return True, []
+    detail = (proc.stderr or proc.stdout or "") if proc is not None else ""
+    refused = re.findall(r"Entry '([^']+)' not uptodate", detail)
+    if not refused:
+        staged = (_git_text(project, "diff", "--name-only", "-z", "--cached") or "").split("\0")
+        unstaged = (_git_text(project, "diff", "--name-only", "-z") or "").split("\0")
+        refused = sorted({path for path in (*staged, *unstaged) if path})
+    return False, [redact_text(p) for p in dict.fromkeys(refused)]
 
 
 def _abort_our_merge(
@@ -1113,10 +918,10 @@ def _abort_our_merge(
     *,
     timed_out: bool = False,
     merge_files: set[str] = frozenset(),
-) -> tuple[bool, bool, list[str]]:
+) -> tuple[bool, bool, list[str], list[str]]:
     """Abort only when MERGE_HEAD equals head_sha and HEAD equals pre_merge_head.
 
-    Returns ``(aborted_ours, foreign_merge_present, conflicts)``.
+    Returns ``(aborted_ours, foreign_merge_present, conflicts, refused_files)``.
     """
     merge_head = _git_text(project, "rev-parse", "--verify", "--quiet", "MERGE_HEAD")
     current_head = _git_text(project, "rev-parse", "--verify", "--quiet", "HEAD")
@@ -1128,11 +933,12 @@ def _abort_our_merge(
             ]
             abort_proc = _git_proc(project, "merge", "--abort")
             aborted = abort_proc is not None and abort_proc.returncode == 0
-            return aborted, False, conflicts
-        return False, True, []
+            return aborted, False, conflicts, []
+        return False, True, [], []
     if timed_out and current_head == pre_merge_head and merge_files:
-        _restore_merge_files(project, merge_files)
-    return False, False, []
+        ok, refused = _restore_merge_files(project)
+        return ok, False, [], refused
+    return False, False, [], []
 
 
 def _decision_settlement(ctx: dict[str, Any]) -> tuple[bool, bool]:
@@ -1214,8 +1020,9 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     if role not in state.workers:
         raise ValueError(f"Unknown role: {role}")
     clean, _, _ = _clean_for(state, events)
-    replayed = replayed_claims(events)
-    superseded = superseded_claims(events)
+    evaluated = evaluate_claims(events)
+    replayed = evaluated["replayed_keys"]
+    superseded = evaluated["superseded_keys"]
     ctx = _worker_context(mission, state, events, role)
     if ctx["raw_state"] != "COMPLETED":
         raise ActionError(f"Worker {role} is not completed.", status=409)
@@ -1352,11 +1159,9 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
 
     verified_ids: list[str] = []
     if normalized_commands:
-        timeout = _verify_timeout(state)
         claim_ids_sorted = sorted(normalized_commands)
-        batches = max(1, (len(claim_ids_sorted) + 3) // 4)
-        inner_budget = max(1.0, timeout - min(30.0, timeout * 0.25))
-        claim_timeout = max(0.5, inner_budget / (2.0 * batches))
+        claim_timeout = _claim_timeout(state)
+        timeout = _verify_timeout(state, len(claim_ids_sorted))
         claim_flags = [
             f"--claim={json.dumps({'role': role, 'claim_id': cid, 'command': normalized_commands[cid]})}"
             for cid in claim_ids_sorted
@@ -1466,7 +1271,7 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
                         timeout=_MERGE_TIMEOUT,
                     )
                     if merge_proc is None or merge_proc.returncode != 0:
-                        aborted, foreign, conflicts = _abort_our_merge(
+                        aborted, foreign, conflicts, refused = _abort_our_merge(
                             project, head_sha, pre_merge_head,
                             timed_out=timed_out, merge_files=merge_files,
                         )
@@ -1478,6 +1283,18 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
                                 "conflicts": [],
                             }
                         if timed_out:
+                            if not aborted and refused:
+                                return 409, {
+                                    "error": f"Merge timed out after {_MERGE_TIMEOUT:g}s and could not be rolled "
+                                             f"back safely; local changes were left in place: {', '.join(refused)}.",
+                                    "conflicts": refused,
+                                }
+                            if not aborted and merge_files:
+                                return 409, {
+                                    "error": f"Merge timed out after {_MERGE_TIMEOUT:g}s and rollback failed; "
+                                             "the repository was left in place.",
+                                    "conflicts": [],
+                                }
                             return 409, {
                                 "error": f"Merge timed out after {_MERGE_TIMEOUT:g}s and was rolled back.",
                                 "conflicts": [],
@@ -1507,8 +1324,9 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
 
     events = store.events(mission)
     state = cli._known_state(mission, events)
-    replayed_now = replayed_claims(events)
-    superseded_now = superseded_claims(events)
+    evaluated_now = evaluate_claims(events)
+    replayed_now = evaluated_now["replayed_keys"]
+    superseded_now = evaluated_now["superseded_keys"]
 
     parts = []
     if merged_sha:
@@ -1779,28 +1597,45 @@ def _reap_action(root: Path, data: dict) -> tuple[int, dict]:
         return 200, {"ok": True}
 
     if has_lead:
-        _load_mission(root, mission)
+        _, _, state = _load_mission(root, mission)
         _stop_lead(root, mission)
+        ensure_collectors(root, mission, state, command_fn=_command)
         return 200, {"ok": True}
 
     _, events, state = _load_mission(root, mission)
     _require_active(events, state, mission)
-    _stop_lead(root, mission)
+    lead_error: ActionError | None = None
+    try:
+        _stop_lead(root, mission)
+    except ActionError as exc:
+        lead_error = exc
     abort_reason = reason or "aborted in dashboard"
-    _run(_command(root, mission, "reap", "--abort", f"--reason={abort_reason}"))
-    _run(_command(
-        root, mission, "decide",
-        "--role=lead", "--what=mission aborted", f"--why={abort_reason}",
-        "--evidence=", "--result=aborted",
-    ))
+    abort_launch(root, mission, abort_reason)
+    if lead_error is not None:
+        raise lead_error
     return 200, {"ok": True}
+
+
+def _short_finish_result(body: dict[str, Any], gates: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    short_gates: dict[str, Any] = {}
+    for name, value in gates.items():
+        if isinstance(value, dict):
+            short_gates[name] = {k: v for k, v in value.items() if k != "g3_output"}
+        else:
+            short_gates[name] = value
+    short_body = {
+        k: v for k, v in body.items()
+        if k not in ("g3_output", "gate_results")
+    }
+    short_body["gate_results"] = short_gates
+    return short_body, short_gates
 
 
 def _finish_action(root: Path, data: dict) -> tuple[int, dict]:
     mission = validate_mission_id(_field(data, "mission"))
     _, events, state = _load_mission(root, mission)
     _require_active(events, state, mission)
-    timeout = _verify_timeout(state)
+    timeout = _claim_timeout(state) + 60.0
     defaults = state.defaults if isinstance(state.defaults, dict) else {}
     finish_args = (f"--head={project_dir(root)}",) if (defaults.get("g3_cmd") or defaults.get("held_out_bundle")) else ()
     try:
@@ -1810,11 +1645,16 @@ def _finish_action(root: Path, data: dict) -> tuple[int, dict]:
         )
     except ValueError as exc:
         return 422, {"error": redact_text(str(exc)), "gates": {}}
-    gates = body.get("gate_results") if isinstance(body.get("gate_results"), dict) else {}
+    raw_gates = body.get("gate_results") if isinstance(body.get("gate_results"), dict) else {}
+    short_body, gates = _short_finish_result(body, raw_gates)
     if rc != 0:
         msg = body.get("message") or "One or more finish gates did not pass."
         return 422, {"error": redact_text(str(msg)), "gates": gates}
-    return 200, {"ok": True, "gates": gates, "result": body}
+    try:
+        _stop_lead(root, mission)
+    except ActionError:
+        pass
+    return 200, {"ok": True, "gates": gates, "result": short_body}
 
 
 def _wrap_action(fn: Callable[[Path, dict], tuple[int, dict]]) -> Callable[[Path, dict], tuple[int, dict]]:

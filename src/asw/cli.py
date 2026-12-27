@@ -603,61 +603,61 @@ def cmd_start(args: argparse.Namespace) -> int:
     bundle: OwnedDirectory | None = None
     base: OwnedDirectory | None = None
     try:
-      with _sigterm_as_exit():
-        if args.held_out:
-            if args.bundle_dir is None and root is None:
-                raise ValueError("Give --bundle-dir, or set [runtime].worktree_root")
-            given_bundle = args.bundle_dir or str(root / f"{mission_id}-held-out")
-            if Path(given_bundle).is_symlink():
-                raise ValueError(f"Bundle directory must not be a symlink: {given_bundle}")
-            bundle, pin = _lock_bundle(args.held_out, held_root, Path(given_bundle))
-        if base_dir is not None:
-            resolved_root, base_dir = _checked_base_dir(root, mission_id)  # again: the bundle lock took time
-            with claimed_directory(base_dir) as base:  # the claim keeps another start from filling it too
-                if not _base_is_below(resolved_root, base.path):
-                    raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
-                _git(base_repo, "worktree", "add", "-f", "--detach", str(base_dir), base_sha)
-                if not _base_is_below(resolved_root, base.path):
-                    raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
-                base_identity = _path_identity(base_dir)
+        with _sigterm_as_exit():
+            if args.held_out:
+                if args.bundle_dir is None and root is None:
+                    raise ValueError("Give --bundle-dir, or set [runtime].worktree_root")
+                given_bundle = args.bundle_dir or str(root / f"{mission_id}-held-out")
+                if Path(given_bundle).is_symlink():
+                    raise ValueError(f"Bundle directory must not be a symlink: {given_bundle}")
+                bundle, pin = _lock_bundle(args.held_out, held_root, Path(given_bundle))
+            if base_dir is not None:
+                resolved_root, base_dir = _checked_base_dir(root, mission_id)  # again: the bundle lock took time
+                with claimed_directory(base_dir) as base:  # the claim keeps another start from filling it too
+                    if not _base_is_below(resolved_root, base.path):
+                        raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
+                    _git(base_repo, "worktree", "add", "-f", "--detach", str(base_dir), base_sha)
+                    if not _base_is_below(resolved_root, base.path):
+                        raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
+                    base_identity = _path_identity(base_dir)
 
-        defaults = {
-            "config": config_path,
-            "base_repo": str(base_repo) if base_repo else None,
-            "base_sha": base_sha,
-            "base_dir": str(base_dir) if base_dir else None,
-            "held_out_bundle": str(bundle.path) if bundle else None,
-            "g3_cmd": g3_cmd,
-            "g3_timeout": args.test_timeout,
-            "allowed_prefixes": prefixes,
-            "worktree_root": str(root) if root else None,
-        }
-        plan: dict[str, Any] = {"defaults": defaults}
-        if checklist is not None:
-            plan["checklist"] = checklist
-        if pairs:
-            plan["cross_vendor_pairs"] = pairs
-        if budget:
-            plan["budget"] = budget
-        if pin:
-            plan[BUNDLE_PIN] = pin
-            plan["held_out_bundle_given"] = given_bundle
-        if base_identity is not None:
-            plan["worktree_identities"] = {str(base_dir): base_identity}
-        store = _ensure_squad(squad)
-        with store.transaction() as tx:
-            if tx.events(mission_id):
-                raise ValueError(f"Mission already exists: {mission_id}")
-            tx.append(
-                mission_id,
-                EventType.MISSION_INIT,
-                {
-                    "objective": redact_text(objective),
-                    "done_predicate": redact_text(done),
-                    "playbook": args.playbook,
-                },
-            )
-            tx.append(mission_id, EventType.MISSION_PLAN, plan)
+            defaults = {
+                "config": config_path,
+                "base_repo": str(base_repo) if base_repo else None,
+                "base_sha": base_sha,
+                "base_dir": str(base_dir) if base_dir else None,
+                "held_out_bundle": str(bundle.path) if bundle else None,
+                "g3_cmd": g3_cmd,
+                "g3_timeout": args.test_timeout,
+                "allowed_prefixes": prefixes,
+                "worktree_root": str(root) if root else None,
+            }
+            plan: dict[str, Any] = {"defaults": defaults}
+            if checklist is not None:
+                plan["checklist"] = checklist
+            if pairs:
+                plan["cross_vendor_pairs"] = pairs
+            if budget:
+                plan["budget"] = budget
+            if pin:
+                plan[BUNDLE_PIN] = pin
+                plan["held_out_bundle_given"] = given_bundle
+            if base_identity is not None:
+                plan["worktree_identities"] = {str(base_dir): base_identity}
+            store = _ensure_squad(squad)
+            with store.transaction() as tx:
+                if tx.events(mission_id):
+                    raise ValueError(f"Mission already exists: {mission_id}")
+                tx.append(
+                    mission_id,
+                    EventType.MISSION_INIT,
+                    {
+                        "objective": redact_text(objective),
+                        "done_predicate": redact_text(done),
+                        "playbook": args.playbook,
+                    },
+                )
+                tx.append(mission_id, EventType.MISSION_PLAN, plan)
     except BaseException:
         _roll_back(store, mission_id, bundle, base, base_repo)
         raise
@@ -990,7 +990,6 @@ def cmd_supersede(args: argparse.Namespace) -> int:
         raise ValueError("asw supersede needs a non-empty --why")
     refuse_secret("why", args.why)
     store = LedgerStore(args.squad_dir)
-    payload = {"by": args.by, "why": redact_text(args.why.strip())}
     with store.transaction() as tx:
         events = tx.events(args.mission_id)
         state = _state_in(tx, args.mission_id)
@@ -999,6 +998,8 @@ def cmd_supersede(args: argparse.Namespace) -> int:
         ok, reason = _revision_chain_ok(events, args.role, args.by)
         if not ok:
             raise ValueError(reason)
+        spellings = held_out_redactions(state, events)
+        payload = {"by": args.by, "why": redact_held_out(redact_text(args.why.strip()), spellings)}
         event = tx.append(args.mission_id, EventType.CLAIM_SUPERSEDED, payload, args.role)
         updated = [*events, event]
     retired = sorted(

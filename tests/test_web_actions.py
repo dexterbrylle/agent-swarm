@@ -264,122 +264,6 @@ def test_branch_refs_win_over_tags_and_handle_odd_names(tmp_path, monkeypatch):
     assert (repo / "app.txt").read_text() == "base\nchange\n"
 
 
-# --- /api/start lead mode --------------------------------------------------
-
-
-def test_start_lead_claude_pi_unavailable_and_rollback(tmp_path, monkeypatch):
-    repo, _, _ = _init_repo(tmp_path / "repo")
-    root = repo / ".agent-swarm"
-    home = tmp_path / "home"
-    home.mkdir()
-    bin_dir = tmp_path / "bin"
-    dump = tmp_path / "lead_dump.json"
-    claude_stub = bin_dir / "claude"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    claude_stub.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys, time\n"
-        f"open({str(dump)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'env': dict(os.environ), 'cwd': os.getcwd()}}))\n"
-        "time.sleep(30)\n"
-    )
-    claude_stub.chmod(0o755)
-    _make_stub(bin_dir, "codex", "exit 0\n")
-    _make_stub(bin_dir, "agy", "exit 0\n")
-    pi_dump = tmp_path / "pi_dump.json"
-    pi_stub = bin_dir / "pi"
-    pi_stub.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        f"open({str(pi_dump)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'env': dict(os.environ)}}))\n"
-    )
-    pi_stub.chmod(0o755)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-lead-test-1234567890")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-other-1234567890")
-    monkeypatch.setenv("ASW_SPAWN_TOKEN", "should-not-leak")
-    monkeypatch.setenv("PYTHONPATH", "/should/not/leak")
-
-    for unavailable in ("codex", "agy"):
-        code, body = web_actions.ACTIONS["/api/start"](root, {
-            "mode": "lead", "lead": unavailable, "playbook": "implement",
-            "objective": "o", "done": "d",
-        })
-        assert code == 400 and body["error"]
-    assert not root.exists()
-
-    code, body = web_actions.ACTIONS["/api/start"](root, {
-        "mode": "lead", "lead": "claude", "playbook": "implement",
-        "objective": "Build widget", "done": "Widget works", "checks": ["Tests pass"],
-        "budget": {"max_spawns": 4},
-    })
-    assert code == 201 and body["errors"] == [], body
-    mission = body["mission"]
-    lead_json = root / mission / "lead.json"
-    assert lead_json.is_file()
-    assert stat.S_IMODE(lead_json.stat().st_mode) == 0o600
-    record = json.loads(lead_json.read_text())
-    assert set(record) >= {"pid", "pgid", "token", "harness", "model", "started_at", "pid_start"}
-    assert (root / mission / "logs" / f"lead-{record['token']}.log").is_file()
-    for _ in range(100):
-        if dump.exists():
-            break
-        time.sleep(0.05)
-    assert dump.exists()
-    seen = json.loads(dump.read_text())
-    argv = seen["argv"]
-    assert "--dangerously-skip-permissions" not in argv
-    assert "--allow-dangerously-skip-permissions" not in argv
-    assert "--tools" in argv and "--allowedTools" in argv
-    prompt = argv[-1]
-    assert mission in prompt
-    assert "confirmed this mission and its limits" in prompt
-    assert "Do not run `asw start` again" in prompt
-    assert seen["cwd"] == str(repo.resolve())
-    assert seen["env"].get("ANTHROPIC_API_KEY") == "sk-ant-lead-test-1234567890"
-    assert "OPENAI_API_KEY" not in seen["env"]
-    assert "ASW_SPAWN_TOKEN" not in seen["env"]
-    assert "PYTHONPATH" not in seen["env"]
-
-    view = web.snapshot(root, mission, "lead")
-    assert view["lead"]["running"] is True
-    code, stop_body = web_actions.ACTIONS["/api/reap"](root, {"mission": mission, "lead": True})
-    assert code == 200 and stop_body == {"ok": True}
-    for _ in range(50):
-        if not web.snapshot(root, mission, "lead")["lead"]["running"]:
-            break
-        time.sleep(0.05)
-    assert web.snapshot(root, mission, "lead")["lead"]["running"] is False
-
-    # Pi lead uses explicit --tools allowlist and reads prompt on stdin.
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-test-1234567890")
-    code, body = web_actions.ACTIONS["/api/start"](root, {
-        "mode": "lead", "lead": "pi", "playbook": "investigate",
-        "objective": "Audit repo", "done": "Report ready",
-    })
-    assert code == 201, body
-    for _ in range(100):
-        if pi_dump.exists():
-            break
-        time.sleep(0.05)
-    assert pi_dump.exists()
-    pi_seen = json.loads(pi_dump.read_text())
-    assert "--tools" in pi_seen["argv"] and "--no-mcp" in pi_seen["argv"]
-    assert body["mission"] in pi_seen["stdin"]
-    assert "ANTHROPIC_API_KEY" not in pi_seen["env"]
-
-    # Failing lead aborts mission and removes lead.json / current / base worktree.
-    _make_stub(bin_dir, "claude", "exit 1\n")
-    monkeypatch.setattr(web_actions, "start_filtered",
-                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")))
-    code, body = web_actions.ACTIONS["/api/start"](root, {
-        "mode": "lead", "lead": "claude", "playbook": "implement",
-        "objective": "Will fail", "done": "Never",
-    })
-    assert code == 400 and "boom" in body["error"]
-    assert cli.read_current(root) is None
-
-
 # --- /api/approve ----------------------------------------------------------
 
 
@@ -594,7 +478,7 @@ def test_approve_verify_failure_timeout_and_retry_without_remerge(tmp_path, monk
         "head_sha": ctx["head_sha"], "claim_commands": {"c1": "grep -q change app.txt"},
     })
     assert code == 422 and "timed out" in body["error"]
-    assert seen_timeouts == [210.0]
+    assert seen_timeouts == [360.0]
     assert (repo / "app.txt").read_text() == "base\n"
 
     # Claim changed during verify -> 409 without merging
@@ -988,16 +872,16 @@ def test_approve_does_not_abort_foreign_merge_and_uses_repo_lock(tmp_path, monke
         assert code == 409 and "another merge" in body["error"].lower()
 
     # Start a conflicting foreign user merge just before approve's merge call.
-    real_git_proc = web_actions._git_proc
+    real_run_merge_git = web_actions._run_merge_git
     injected = {"done": False}
 
-    def inject_foreign_merge(cwd, *args):
+    def inject_foreign_merge(project, *args, timeout=web_actions._MERGE_TIMEOUT):
         if args and args[0] == "merge" and not injected["done"]:
             injected["done"] = True
-            real_git_proc(repo, "merge", "--no-edit", foreign_sha)
-        return real_git_proc(cwd, *args)
+            web_actions._git_proc(repo, "merge", "--no-edit", foreign_sha)
+        return real_run_merge_git(project, *args, timeout=timeout)
 
-    monkeypatch.setattr(web_actions, "_git_proc", inject_foreign_merge)
+    monkeypatch.setattr(web_actions, "_run_merge_git", inject_foreign_merge)
     code, body = web_actions.ACTIONS["/api/approve"](root, {
         "mission": "m1", "role": "worker", "launch": ctx["launch"],
         "head_sha": ctx["head_sha"], "claim_commands": {},
@@ -1136,7 +1020,7 @@ def test_verify_sigterm_kills_replay_orphans_and_scales_timeouts(tmp_path, monke
     ctx = _make_completed_mission(tmp_path, monkeypatch, claims=claims, g3_timeout=120.0)
     root = ctx["root"]
 
-    # Check inner claim timeout scales for 2 batches x 2 sides inside outer timeout (180s).
+    # Check each claim side gets max(120, g3_timeout) and outer timeout covers all batches.
     captured_argv = []
 
     def fake_run_json(argv, timeout=60):
@@ -1152,7 +1036,8 @@ def test_verify_sigterm_kills_replay_orphans_and_scales_timeouts(tmp_path, monke
     assert code == 200, body
     argv, outer_timeout = captured_argv[0]
     inner_timeout = float(argv[argv.index("--timeout") + 1])
-    assert outer_timeout == 180.0
+    assert inner_timeout == 120.0
+    assert outer_timeout == 540.0
     assert 2 * 2 * inner_timeout < outer_timeout
 
     # Real SIGTERM test: replay fails fast on base and spawns a tagged sleeper on head.
@@ -1453,4 +1338,121 @@ def test_deleted_merged_branch_approve_and_request_changes(tmp_path, monkeypatch
         "head_sha": None, "claim_commands": {},
     })
     assert code == 409 and "asw decide" in body["error"]
+
+
+def test_wave_spawn_error_after_active_still_starts_collector(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo, _, _ = _init_repo(tmp_path / "repo")
+    root = repo / ".agent-swarm"
+    bin_dir = tmp_path / "bin"
+    _worker_stub(bin_dir, "claude")
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
+
+    real_run = web_actions._run
+    collected = []
+    monkeypatch.setattr(web_actions, "_start_collector", lambda r, m, role: collected.append((m, role)))
+
+    def fail_after_spawning(argv, timeout=60):
+        if argv[3] == "spawn":
+            mid = argv[argv.index("--mission-id") + 1]
+            LedgerStore(root).append(mid, EventType.WORKER_SPAWNING, {"spawn_token": "a" * 32}, "first")
+            raise ValueError("asw spawn timed out after 240s; the process group was stopped.")
+        return real_run(argv, timeout=timeout)
+
+    monkeypatch.setattr(web_actions, "_run", fail_after_spawning)
+    result = web_actions.launch(root, {
+        "objective": "timeout active",
+        "done": "done",
+        "workers": [{"role": "first", "task": "do work", "profile": "scout", "provider": "anthropic", "write": False}],
+    })
+    mission = result["mission"]
+    assert collected == [(mission, "first")]
+    assert any("timed out" in err for err in result["errors"])
+    events = LedgerStore(root).events(mission)
+    assert cli.mission_state(events).workers["first"]["state"] == "SPAWNING"
+    assert not web_actions._is_aborted(events)[0]
+
+
+def test_kill_active_replays_does_not_deadlock_when_sigterm_hits_active_lock():
+    script = (
+        "import os, signal\n"
+        "from asw import verify\n"
+        "verify.reset_replay_cancel()\n"
+        "def handler(signum, _frame):\n"
+        "    verify.kill_active_replays()\n"
+        "    raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM, handler)\n"
+        "with verify._ACTIVE_LOCK:\n"
+        "    os.kill(os.getpid(), signal.SIGTERM)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    done = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=5)
+    assert done.returncode == 0, done.stderr
+
+
+def test_restore_merge_files_uses_reset_merge_and_preserves_user_edits(tmp_path, monkeypatch):
+    # Case 1: clean staged merge changes (modified + added) are safely rolled back.
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    ctx = _make_completed_mission(clean_dir, monkeypatch, claims=[])
+    repo = ctx["repo"]
+    work_dir = ctx["work_dir"]
+    (work_dir / "added.txt").write_text("from worker\n")
+    _git(work_dir, "add", "added.txt")
+    _git(work_dir, "commit", "-q", "-m", "add file")
+    worker_sha = _git(work_dir, "rev-parse", "HEAD")
+
+    _git(repo, "read-tree", "-m", "-u", "HEAD", worker_sha)
+    assert (repo / "added.txt").exists() and (repo / "app.txt").read_text() == "base\nchange\n"
+    ok, refused = web_actions._restore_merge_files(repo)
+    assert ok is True and refused == []
+    assert (repo / "app.txt").read_text() == "base\n"
+    assert not (repo / "added.txt").exists()
+
+    # Case 2: user edit in a merge file makes git reset --merge refuse and leave everything in place.
+    dirty_dir = tmp_path / "dirty"
+    dirty_dir.mkdir()
+    ctx2 = _make_completed_mission(dirty_dir, monkeypatch, claims=[])
+    repo2 = ctx2["repo"]
+    root2 = ctx2["root"]
+
+    def fake_timeout_with_user_edit(project, *args, timeout=web_actions._MERGE_TIMEOUT):
+        _git(project, "read-tree", "-m", "-u", "HEAD", ctx2["head_sha"])
+        (project / "app.txt").write_text("USER SAVED EDIT\n")
+        return None, True
+
+    monkeypatch.setattr(web_actions, "_run_merge_git", fake_timeout_with_user_edit)
+    code, body = web_actions.ACTIONS["/api/approve"](root2, {
+        "mission": "m1", "role": "worker", "launch": ctx2["launch"],
+        "head_sha": ctx2["head_sha"], "claim_commands": {},
+    })
+    assert code == 409
+    assert "app.txt" in body["error"]
+    assert "could not be rolled back" in body["error"].lower()
+    assert "was rolled back" not in body["error"].lower()
+    assert "app.txt" in body["conflicts"]
+    assert (repo2 / "app.txt").read_text() == "USER SAVED EDIT\n"
+
+
+def test_approve_timeout_scales_with_g3_timeout_and_claim_count(tmp_path, monkeypatch):
+    claims = [
+        {"claim_id": f"c{i}", "summary": f"claim {i}", "verdict": "VERIFIED",
+         "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0}}
+        for i in range(5)
+    ]
+    ctx = _make_completed_mission(tmp_path, monkeypatch, claims=claims, g3_timeout=300.0)
+    captured = []
+    monkeypatch.setattr(web_actions, "_run_json", lambda argv, timeout=60: (captured.append((argv, timeout)), (0, {"ok": True, "results": []}))[1])
+    code, body = web_actions.ACTIONS["/api/approve"](ctx["root"], {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"],
+        "claim_commands": {f"c{i}": "true" for i in range(5)},
+    })
+    assert code == 200, body
+    argv, outer = captured[0]
+    inner = float(argv[argv.index("--timeout") + 1])
+    assert inner == 300.0
+    assert outer == 1260.0
 

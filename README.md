@@ -80,7 +80,7 @@ Run `asw watch --web` in the project you want to work on. From this checkout, us
 
 ![Worker timeline and activity during an offline test run](site/web-dashboard.png)
 
-Choose **New swarm** to start either an **Autonomous lead** or a **Custom wave**. Both modes accept a done predicate, optional test command, held-out paths, and spend/spawn/token/wave/wall-clock budgets. Autonomous lead launches a headless lead CLI with an explicit tool allowlist and shows why any unavailable CLI is disabled. Custom wave lets you assign 1 to 20 workers with per-worker edit access in separate Git worktrees (disabled with a reason when write access is not configured). Normal provider charges apply.
+Choose **New swarm** to start either an **Autonomous lead** or a **Custom wave**. Both modes accept a done predicate, optional test command, held-out paths, and spend/spawn/token/wave/wall-clock budgets. Autonomous lead launches a headless lead CLI with an explicit tool allowlist (currently `claude` and `pi`; unavailable CLIs are disabled with a reason). The lead handles one round of work: it may run `spawn`, `collect`, `status`, `decide`, `resolve`, and `reap --role` for that mission only, and may not start, amend, merge, verify, finish, abort, or write a summary page, nor pass `--command-json`, `--allow-provider-env`, `--config`, `--work-dir`, or another `--squad-dir`. It ends its turn once only user approvals remain. A hook (Claude) or extension (Pi) enforces that command filter to limit mistakes; it is not a sandbox. Custom wave lets you assign 1 to 20 workers with per-worker edit access in separate Git worktrees (disabled with a reason when write access is not configured). Normal provider charges apply.
 
 The cockpit tracks waiting reviews, average work time, average review wait, and spend against budget. **Where each task waits** plots agent work and human review wait on a shared timeline across collapsible **Review**, **In progress**, **To do**, and **Done** lanes, with a **Board** switch and sidebar views for **Tasks**, **Agents**, **Codebase** (branch status and diffs), **Gates**, and mission history.
 
@@ -108,12 +108,13 @@ Use `NO_COLOR=1 ASW_NO_ANIM=1 asw watch` for a static, color-free layout or `asw
 
 ## Commands
 
-`asw` has thirteen commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `finish`, `status`, `watch`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
+`asw` has fourteen commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `supersede`, `finish`, `status`, `watch`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
 
 ```bash
 asw start --amend --check write-docs --max-usd 5   # add checklist rows (same id: update), tighten budgets
 asw start --amend --replace-checklist --check docs  # replace the whole checklist
 asw resolve write-docs --why "README updated" --evidence "commit abc123"   # a manual row needs a reason
+asw supersede coder --by coder-r2 --why "revision approved"   # retire replaced worker claims from G2/G4
 asw collect coder --no-block
 asw status [--events | --watch | --write-resume]
 asw reap --role coder

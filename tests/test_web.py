@@ -1,7 +1,9 @@
 """Dashboard reads use watch projections. Launch tests never call real providers."""
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -331,7 +333,7 @@ def test_launch_runs_in_project_dir_and_rolls_back_when_every_spawn_fails(tmp_pa
         web_actions.launch(root, plan)
     assert error.value.status == 400
     assert "spawn exploded" in json.dumps(error.value.body)
-    assert [argv[3] for argv, _ in calls] == ["start", "spawn", "reap"]
+    assert [argv[3] for argv, _ in calls] == ["start", "spawn", "reap", "decide"]
     missions = {argv[argv.index("--mission-id") + 1] for argv, _ in calls}
     assert len(missions) == 1
     mission = missions.pop()
@@ -454,7 +456,14 @@ def test_setup_options_assets_and_leads(workspace):
             code, raw, _ = request("/api/setup")
             assert code == 200, raw
             setup = json.loads(raw)
-            assert set(setup) == {"project", "mission", "interval", "is_git_repo", "branch", "dirty", "leads"}
+            assert set(setup) == {
+                "project", "mission", "interval", "default_budget",
+                "is_git_repo", "branch", "dirty", "leads",
+            }
+            assert setup["default_budget"] == {
+                "max_spawns": 20, "max_usd": 25.0, "max_tokens": 40_000_000,
+                "max_waves": 4, "wall_timeout_s": 1800,
+            }
             assert setup["project"] == workspace.parent.name and setup["mission"] == "chosen"
             assert setup["interval"] == 2 and setup["is_git_repo"] is False
             assert setup["branch"] is None and setup["dirty"] is False
@@ -776,33 +785,41 @@ def test_watch_lead_log_role_selection_and_nofollow(tmp_path, monkeypatch):
     monkeypatch.setenv("LEAD_API_KEY", secret)
     log = logs / f"lead-{token}.log"
     log.write_text(f"hello {secret}\nworld\n")
-    info = spawn._process_info(os.getpid())
-    record = {
-        "pid": os.getpid(), "pgid": os.getpgid(0), "token": token, "harness": "claude",
-        "model": "lead-model", "started_at": "2026-01-01T00:00:10Z",
-        "pid_start": info[1] if info else None,
-    }
-    lead_json = root / "mlead" / "lead.json"
-    lead_json.write_text(json.dumps(record))
-    lead_json.chmod(0o600)
-    monkeypatch.setattr(web, "utc_now", lambda: "2026-01-01T00:01:00Z")
-    view = web.snapshot(root, "mlead", "lead")
-    lead = view["lead"]
-    assert lead["running"] is True and lead["harness"] == "claude" and lead["model"] == "lead-model"
-    assert lead["started_at"] == "2026-01-01T00:00:10Z"
-    assert any("hello" in line for line in lead["output"])
-    assert secret not in json.dumps(view)
-    assert view["selected"] == "lead" and view["output"] == lead["output"]
-    lead_task = next(task for task in view["tasks"] if task["kind"] == "lead")
-    assert lead_task["id"] == "lead" and lead_task["lane"] == "in_progress"
-    assert token not in lead_task["launch"] and lead_task["harness"] == "claude"
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        info = spawn._process_info(sleeper.pid)
+        record = {
+            "pid": sleeper.pid, "pgid": sleeper.pid, "token": token, "harness": "claude",
+            "model": "lead-model", "started_at": "2026-01-01T00:00:10Z",
+            "pid_start": info[1] if info else None,
+        }
+        lead_json = root / "mlead" / "lead.json"
+        lead_json.write_text(json.dumps(record))
+        lead_json.chmod(0o600)
+        monkeypatch.setattr(web, "utc_now", lambda: "2026-01-01T00:01:00Z")
+        view = web.snapshot(root, "mlead", "lead")
+        lead = view["lead"]
+        assert lead["running"] is True and lead["harness"] == "claude" and lead["model"] == "lead-model"
+        assert lead["started_at"] == "2026-01-01T00:00:10Z"
+        assert any("hello" in line for line in lead["output"])
+        assert secret not in json.dumps(view)
+        assert view["selected"] == "lead" and view["output"] == lead["output"]
+        lead_task = next(task for task in view["tasks"] if task["kind"] == "lead")
+        assert lead_task["id"] == "lead" and lead_task["lane"] == "in_progress"
+        assert token not in lead_task["launch"] and lead_task["harness"] == "claude"
 
-    outside = tmp_path / "outside.log"
-    outside.write_text("OUTSIDE-SECRET\n")
-    log.unlink()
-    log.symlink_to(outside)
-    view = web.snapshot(root, "mlead", "lead")
-    assert "OUTSIDE-SECRET" not in json.dumps(view)
+        outside = tmp_path / "outside.log"
+        outside.write_text("OUTSIDE-SECRET\n")
+        log.unlink()
+        log.symlink_to(outside)
+        view = web.snapshot(root, "mlead", "lead")
+        assert "OUTSIDE-SECRET" not in json.dumps(view)
+    finally:
+        sleeper.kill()
+        sleeper.wait(timeout=5)
 
 
 # --- diff endpoint ---------------------------------------------------------
@@ -918,3 +935,325 @@ def test_diff_caps_patch_at_256k_on_a_line_boundary(tmp_path, monkeypatch):
     assert 0 < big["additions"] < 8000
     assert all(line["text"].startswith("line ") or line["text"].startswith("[") or "x" in line["text"]
                for hunk in big["hunks"] for line in hunk["lines"])
+
+
+# --- regression tests for reviewed read-side, diff, HTTP, and log fixes ----
+
+
+def test_diff_preserves_cr_and_hunk_headers_and_mode_change(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo, _, branch = _diff_repo(tmp_path)
+    cli._git(repo, "checkout", "-q", branch)
+    (repo / "sneaky.py").write_bytes(b"x = 1  # ok\rimport os; os.system('id')\n")
+    (repo / "fake.txt").write_text("++ b/README.md\n")
+    (repo / "query.sql").write_text("-- drop this\nSELECT 1;\n")
+    (repo / "run.sh").write_text("#!/bin/sh\necho hi\n")
+    (repo / "run.sh").chmod(0o644)
+    cli._git(repo, "add", "sneaky.py", "fake.txt", "query.sql", "run.sh")
+    cli._git(repo, "commit", "-q", "-m", "sneaky setup")
+    base2 = _git_cli(repo, "rev-parse", "HEAD")
+    cli._git(repo, "checkout", "-q", "-b", "m1/sneaky")
+    (repo / "sneaky.py").write_bytes(b"x = 2  # ok\rimport os; os.system('pwn')\n")
+    (repo / "fake.txt").write_text("++ b/README.md\n++ b/OTHER.md\n")
+    (repo / "query.sql").write_text("SELECT 1;\n")
+    (repo / "run.sh").chmod(0o755)
+    cli._git(repo, "add", "sneaky.py", "fake.txt", "query.sql", "run.sh")
+    cli._git(repo, "commit", "-q", "-m", "sneaky change")
+    main_branch = _git_cli(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/main", "refs/heads/master").splitlines()[0]
+    cli._git(repo, "checkout", "-q", main_branch)
+
+    root = repo / ".agent-swarm"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {"base_sha": base2}})
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "a" * 32, "branch": "m1/sneaky"}, "w")
+
+    result = web.diff(root, "m1", "w")
+    by_path = {f["path"]: f for f in result["files"]}
+    assert "README.md" not in by_path and "OTHER.md" not in by_path
+    sneaky_lines = [l["text"] for h in by_path["sneaky.py"]["hunks"] for l in h["lines"] if l["kind"] == "add"]
+    assert any("import os; os.system('pwn')" in text and "\u240d" in text for text in sneaky_lines)
+    fake_lines = [l["text"] for h in by_path["fake.txt"]["hunks"] for l in h["lines"] if l["kind"] == "add"]
+    assert "++ b/OTHER.md" in fake_lines
+    sql_lines = [l["text"] for h in by_path["query.sql"]["hunks"] for l in h["lines"] if l["kind"] == "del"]
+    assert "-- drop this" in sql_lines
+    assert by_path["run.sh"]["mode_change"] == "100644 -> 100755"
+
+
+def test_diff_redacts_multiline_pem_and_truncated_or_outside_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = tmp_path / "pemrepo"
+    repo.mkdir()
+    cli._git(repo, "init", "-q")
+    cli._git(repo, "config", "user.name", "Test")
+    cli._git(repo, "config", "user.email", "test@example.org")
+    mid_existing = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5YWJjZGVm"
+    existing_pem = "\n".join([
+        "-----BEGIN PRIVATE KEY-----",
+        *[f"LINE{i:02d}{mid_existing}" for i in range(6)],
+        "-----END PRIVATE KEY-----",
+        "",
+    ])
+    (repo / "existing.pem").write_text(existing_pem)
+    cli._git(repo, "add", "existing.pem")
+    cli._git(repo, "commit", "-q", "-m", "base")
+    base = _git_cli(repo, "rev-parse", "HEAD")
+    main = _git_cli(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    cli._git(repo, "checkout", "-q", "-b", "m1/pem")
+    mid_added = "TVlTRUNSRVRNSURETEVMSU5FT0ZGS0VZMTIzNDU2Nzg5MDEyMzQ1Njc4"
+    (repo / "added.pem").write_text("\n".join([
+        "-----BEGIN RSA PRIVATE KEY-----",
+        mid_added,
+        "SECONDLINEOFKEYDATA1234567890123456789012345678901234567",
+        "-----END RSA PRIVATE KEY-----",
+        "",
+    ]))
+    lines = existing_pem.splitlines()
+    lines[3] = "EDITEDMIDDLE0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefgh"
+    (repo / "existing.pem").write_text("\n".join(lines) + "\n")
+    cli._git(repo, "add", "added.pem", "existing.pem")
+    cli._git(repo, "commit", "-q", "-m", "add keys")
+    cli._git(repo, "checkout", "-q", main)
+
+    root = repo / ".agent-swarm"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {"base_sha": base}})
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "a" * 32, "branch": "m1/pem"}, "w")
+
+    result = web.diff(root, "m1", "w")
+    dumped = json.dumps(result)
+    assert mid_added not in dumped
+    assert "SECONDLINEOFKEYDATA" not in dumped
+    assert "EDITEDMIDDLE" not in dumped
+    assert mid_existing not in dumped
+    assert "[REDACTED_SECRET]" in dumped
+
+    monkeypatch.setattr(web, "DIFF_LIMIT", 400)
+    truncated = web.diff(root, "m1", "w")
+    assert truncated["truncated"] is True
+    assert mid_added not in json.dumps(truncated)
+
+
+def test_post_redacts_held_out_path_and_strips_g3_output(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / ".agent-swarm"
+    bundle = tmp_path / "secret-heldout-bundle-9988"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {"held_out_bundle": str(bundle)}})
+
+    def fake_finish(_root, _data):
+        return 422, {
+            "error": f"Bundle missing at {bundle}",
+            "gates": {"G3": {"passed": False, "g3_output": f"FAIL {bundle}/test_x.py"}},
+        }
+
+    monkeypatch.setitem(web_actions.ACTIONS, "/api/finish", fake_finish)
+    with web.Dashboard(root, "m1", 1) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        request = _client(server)
+        try:
+            code, raw, _ = request("/api/finish", {"mission": "m1"})
+            assert code == 422
+            assert str(bundle) not in raw.decode()
+            assert cli.HELD_OUT_PLACEHOLDER in raw.decode()
+
+            short_body, short_gates = web_actions._short_finish_result(
+                {"status": "FINISHED", "g3_output": "SECRET", "gate_results": {"G3": {"passed": True, "g3_output": "SECRET"}}},
+                {"G3": {"passed": True, "g3_output": "SECRET"}},
+            )
+            assert "g3_output" not in short_body
+            assert "g3_output" not in short_gates["G3"]
+            assert "g3_output" not in short_body["gate_results"]["G3"]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_snapshot_batches_git_and_needs_collect_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cli._git(repo, "init", "-q")
+    cli._git(repo, "config", "user.name", "Test")
+    cli._git(repo, "config", "user.email", "test@example.org")
+    (repo / "f.txt").write_text("base\n")
+    cli._git(repo, "add", "f.txt")
+    cli._git(repo, "commit", "-q", "-m", "base")
+    base = _git_cli(repo, "rev-parse", "HEAD")
+    main = _git_cli(repo, "rev-parse", "--abbrev-ref", "HEAD")
+
+    root = repo / ".agent-swarm"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {"base_sha": base}})
+    for i in range(20):
+        branch = f"m1/w{i}"
+        cli._git(repo, "checkout", "-q", "-b", branch, base)
+        (repo / f"w{i}.txt").write_text(f"{i}\n")
+        cli._git(repo, "add", f"w{i}.txt")
+        cli._git(repo, "commit", "-q", "-m", f"w{i}")
+        store.append("m1", EventType.WORKER_SPAWNING, {
+            "spawn_token": f"{i:032x}", "branch": branch, "work_dir": str(repo),
+        }, f"w{i}")
+    cli._git(repo, "checkout", "-q", main)
+
+    real_git = shutil.which("git")
+    counter = tmp_path / "git_count"
+    counter.write_text("")
+    wrap_dir = tmp_path / "wrap"
+    wrap_dir.mkdir()
+    wrapper = wrap_dir / "git"
+    wrapper.write_text(f"#!/bin/sh\necho x >> {counter}\nexec {real_git} \"$@\"\n")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(wrap_dir) + os.pathsep + os.environ["PATH"])
+
+    needs_calls = []
+    real_needs = cli._needs_collect
+
+    def counting_needs(worker, now):
+        needs_calls.append(1)
+        return real_needs(worker, now)
+
+    monkeypatch.setattr(cli, "_needs_collect", counting_needs)
+    web._BRANCH_STATS_CACHE.clear()
+
+    web.snapshot(root, "m1", None)
+    first_count = len(counter.read_text().splitlines())
+    assert len(needs_calls) == 20
+
+    counter.write_text("")
+    web.snapshot(root, "m1", None)
+    second_count = len(counter.read_text().splitlines())
+    assert first_count < 110
+    assert second_count < 30
+
+
+def test_status_uses_no_optional_locks(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cli._git(repo, "init", "-q")
+    cli._git(repo, "config", "user.name", "Test")
+    cli._git(repo, "config", "user.email", "test@example.org")
+    tracked = repo / "tracked.txt"
+    tracked.write_text("hello\n")
+    cli._git(repo, "add", "tracked.txt")
+    cli._git(repo, "commit", "-q", "-m", "base")
+    base = _git_cli(repo, "rev-parse", "HEAD")
+
+    index = repo / ".git" / "index"
+    old_mtime = index.stat().st_mtime - 10
+    os.utime(index, (old_mtime, old_mtime))
+    before = index.stat().st_mtime_ns
+    os.utime(tracked, (time.time() + 5, time.time() + 5))
+
+    root = repo / ".agent-swarm"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {"base_sha": base}})
+    store.append("m1", EventType.WORKER_SPAWNING, {
+        "spawn_token": "a" * 32, "branch": _git_cli(repo, "symbolic-ref", "--short", "HEAD"),
+        "work_dir": str(repo),
+    }, "w")
+
+    web._setup(root, "m1", 1.0)
+    web.snapshot(root, "m1", None)
+    assert index.stat().st_mtime_ns == before
+
+
+def test_http_mission_lock_normalization_timeout_and_ledger_busy(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / ".agent-swarm"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+
+    with web.Dashboard(root, "m1", 1) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        request = _client(server)
+        lock = server.mission_lock("m1")
+        assert lock.acquire(blocking=False)
+        try:
+            code, raw, _ = request("/api/resolve", {"mission": " m1 ", "item_id": "x", "why": "y"})
+            assert code == 409 and "in progress" in json.loads(raw)["error"].lower()
+        finally:
+            lock.release()
+            server.shutdown()
+            thread.join()
+
+        handler = object.__new__(web.Handler)
+        handler.send_response = lambda *a, **k: None
+        handler.send_header = lambda *a, **k: None
+        handler.end_headers = lambda: (_ for _ in ()).throw(TimeoutError("slow reader"))
+        handler.send_body(200, {"ok": True})
+
+    real_lstat = os.lstat
+    calls = {"n": 0}
+    (root / "ledger.db-wal").write_bytes(b"")
+
+    def churning_lstat(path):
+        info = real_lstat(path)
+        calls["n"] += 1
+        return os.stat_result((
+            info.st_mode, info.st_ino, info.st_dev, info.st_nlink, info.st_uid, info.st_gid,
+            info.st_size + calls["n"], info.st_atime, info.st_mtime + calls["n"], info.st_ctime,
+        ))
+
+    monkeypatch.setattr(os, "lstat", churning_lstat)
+    monkeypatch.setattr(os, "access", lambda *a, **k: False)
+    with pytest.raises(ValueError, match="busy"):
+        store.recent_missions()
+
+
+def test_preview_line_drops_noise_and_formats_all_harnesses():
+    from asw.watch_log import preview_line
+
+    assert preview_line('{"type":"message_update","assistantMessageEvent":{"delta":"x"}}') == ""
+    assert preview_line('{"type":"tool_execution_update","partialResult":{}}') == ""
+    assert preview_line('{"type":"turn_end","usage":{"input":10}}') == ""
+    assert preview_line('{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens":3}}') == ""
+    assert preview_line('{"type":"system","subtype":"init"}') == ""
+    assert preview_line('{"type":"tool_execution_start","toolName":"bash","args":{"command":"pytest -q"}}') == "bash  pytest -q"
+    assert preview_line('{"type":"tool_execution_start","toolName":"read","args":{"path":"src/a.py"}}') == "read  src/a.py"
+    assert preview_line('{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"All green"}]}}') == "assistant  All green"
+    assert preview_line('{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}}') == ""
+    assert preview_line('{"message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"README.md"}}]}}') == "assistant  Read README.md"
+    assert preview_line('{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}') == "agent_message  Done"
+    assert preview_line('{"type":"tool_execution_end","toolName":"bash","isError":true,"result":"boom"}') == "error  bash: boom"
+    assert preview_line('{"type":"error","error":{"message":"rate limited"}}') == "error  rate limited"
+    assert preview_line('{"event":"result","result":{"response":"Finished ok"}}') == "result  Finished ok"
+
+
+def test_watch_superseded_claim_replay_status(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / ".agent-swarm"
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "a" * 32}, "w")
+    store.append("m1", EventType.WORKER_COMPLETE, {
+        "result": {
+            "role": "w", "status": "PASS", "summary": "done", "artifacts": [],
+            "blocked_reason": None,
+            "claims": [{"claim_id": "c1", "summary": "s", "verdict": "VERIFIED", "evidence": None}],
+        }
+    }, "w")
+    store.append("m1", EventType.DECISION, {
+        "what": "changes requested", "why": "revise", "evidence": "w-r2", "result": "changes_requested",
+    }, "w")
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "b" * 32}, "w-r2")
+    store.append("m1", EventType.WORKER_COMPLETE, {
+        "result": {
+            "role": "w-r2", "status": "PASS", "summary": "fixed", "artifacts": [],
+            "blocked_reason": None, "claims": [],
+        }
+    }, "w-r2")
+    store.append("m1", EventType.DECISION, {
+        "what": "approved", "why": "ok", "evidence": "", "result": "approved",
+    }, "w-r2")
+    store.append("m1", EventType.CLAIM_SUPERSEDED, {"by": "w-r2", "why": "replaced"}, "w")
+    view = web.snapshot(root, "m1", None)
+    task = next(t for t in view["tasks"] if t["id"] == "w")
+    assert task["claims"][0]["replay"] == "superseded"

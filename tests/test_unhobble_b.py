@@ -24,8 +24,8 @@ from asw.spawn import mission_state
 from asw.store import LedgerStore
 
 REPO = Path(__file__).resolve().parents[1]
-VISIBLE = ["start", "spawn", "collect", "verify", "resolve", "finish", "status", "decide", "reap", "doctor",
-           "audit", "install-skills"]
+VISIBLE = ["start", "spawn", "collect", "verify", "resolve", "supersede", "finish", "status", "decide",
+           "reap", "doctor", "audit", "install-skills"]
 REMOVED = ["init", "plan", "bundle", "wait", "complete", "fail", "checklist", "log"]
 
 CONFIG = """\
