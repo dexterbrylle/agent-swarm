@@ -165,7 +165,21 @@ export function describeTaskTiming(task: TaskRow): string {
 }
 
 export function isClaimReplayEligible(claim: TaskClaim): boolean {
-  return claim.verdict === "VERIFIED" && claim.replay !== "verified" && claim.command !== null;
+  return (
+    claim.verdict === "VERIFIED" &&
+    claim.replay !== "verified" &&
+    claim.replay !== "superseded" &&
+    claim.command !== null
+  );
+}
+
+export function isClaimMissingCommand(claim: TaskClaim): boolean {
+  return (
+    claim.verdict === "VERIFIED" &&
+    claim.replay !== "verified" &&
+    claim.replay !== "superseded" &&
+    claim.command === null
+  );
 }
 
 export function buildInitialClaimCommands(task: TaskRow): Record<string, string> {
@@ -183,6 +197,7 @@ export interface ReviewBaseline {
   readonly role: string | null;
   readonly launch: string | null;
   readonly head_sha: string | null;
+  readonly target_branch: string | null;
   readonly executableClaims: Readonly<Record<string, string>>;
 }
 
@@ -192,6 +207,7 @@ export function captureReviewBaseline(task: TaskRow, mission: string = ""): Revi
     role: task.role,
     launch: task.launch,
     head_sha: task.branch_status?.head_sha ?? null,
+    target_branch: task.branch_status?.target_branch || null,
     executableClaims: buildInitialClaimCommands(task),
   };
 }
@@ -218,6 +234,13 @@ export function detectReviewChanges(
   const currentSha = currentTask.branch_status?.head_sha ?? null;
   if (baseline.head_sha !== currentSha) {
     reasons.push(`Branch HEAD changed (${shortSha(baseline.head_sha)} to ${shortSha(currentSha)})`);
+  }
+
+  const currentTargetBranch = currentTask.branch_status?.target_branch || null;
+  if (baseline.target_branch !== currentTargetBranch) {
+    reasons.push(
+      `Target branch changed (${baseline.target_branch ?? "none"} to ${currentTargetBranch ?? "none"})`,
+    );
   }
 
   const currentExecutable = buildInitialClaimCommands(currentTask);
@@ -373,13 +396,22 @@ export function isTaskReviewActionable(missionActive: boolean, task: TaskRow | n
   );
 }
 
+export function isWorkerCompleted(task: TaskRow | null): boolean {
+  if (!task || task.kind !== "worker") {
+    return false;
+  }
+  const state = task.state.toLowerCase();
+  return state === "done" || state === "completed";
+}
+
 export function isWorkerReapable(missionActive: boolean, task: TaskRow | null): boolean {
   return (
     missionActive &&
     task !== null &&
     task.kind === "worker" &&
     task.role !== null &&
-    task.lane !== "done"
+    task.lane !== "done" &&
+    !isWorkerCompleted(task)
   );
 }
 

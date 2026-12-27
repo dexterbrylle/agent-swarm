@@ -3,6 +3,7 @@ import {
   detectReviewChanges,
   findConflictingClaimEdits,
   formatDuration,
+  isClaimMissingCommand,
   isClaimReplayEligible,
   isConfirmationTargetValid,
   isTaskReviewActionable,
@@ -62,6 +63,9 @@ function replayPillClass(replay: string): string {
   }
   if (replay === "failed") {
     return "pill pill-red";
+  }
+  if (replay === "superseded") {
+    return "pill";
   }
   return "pill pill-amber";
 }
@@ -125,9 +129,7 @@ export function InlineReviewCard({
   }, [confirmReapTarget]);
 
   const pendingCommandClaims = task.claims.filter((c) => isClaimReplayEligible(c));
-  const skippedCommandClaims = task.claims.filter(
-    (c) => c.verdict === "VERIFIED" && c.replay !== "verified" && c.command === null,
-  );
+  const skippedCommandClaims = task.claims.filter((c) => isClaimMissingCommand(c));
 
   const anyBusy = busyAction !== null;
 
@@ -267,9 +269,9 @@ export function InlineReviewCard({
                     </div>
                   </div>
                   {claim.summary && <p className="text-secondary">{claim.summary}</p>}
-                  {claim.command === null && claim.verdict === "VERIFIED" && claim.replay !== "verified" && (
+                  {isClaimMissingCommand(claim) && (
                     <p className="text-muted" style={{ fontSize: "11px" }}>
-                      No replay command recorded (will be skipped on approve).
+                      No replay command recorded. Approve skips it and it will block the finish gate.
                     </p>
                   )}
                 </li>
@@ -340,48 +342,68 @@ export function InlineReviewCard({
             <div>
               <h3 className="review-section-label">Commands Approve will run</h3>
               {pendingCommandClaims.length > 0 ? (
-                <div className="command-editor-list">
-                  {pendingCommandClaims.map((claim) => {
-                    const value = draft.claimCommands[claim.id] ?? claim.command ?? "";
-                    const inputId = `cmd-${task.id}-${claim.id}`;
-                    const lineCount = value.split("\n").length;
-                    return (
-                      <label key={claim.id} htmlFor={inputId} className="command-editor-field">
-                        <span>
-                          Claim <span className="mono">{claim.id}</span>
-                        </span>
-                        <textarea
-                          id={inputId}
-                          rows={Math.min(8, Math.max(2, lineCount))}
-                          spellCheck={false}
-                          value={value}
-                          disabled={anyBusy}
-                          onChange={(e) => {
-                            const nextVal = e.target.value;
-                            onUpdateDraft((prev) => ({
-                              ...prev,
-                              claimCommands: {
-                                ...prev.claimCommands,
-                                [claim.id]: nextVal,
-                              },
-                            }));
-                          }}
-                        />
-                      </label>
-                    );
-                  })}
-                </div>
+                <>
+                  <div className="command-editor-list">
+                    {pendingCommandClaims.map((claim) => {
+                      const value = draft.claimCommands[claim.id] ?? claim.command ?? "";
+                      const inputId = `cmd-${task.id}-${claim.id}`;
+                      const lineCount = value.split("\n").length;
+                      return (
+                        <label key={claim.id} htmlFor={inputId} className="command-editor-field">
+                          <span>
+                            Claim <span className="mono">{claim.id}</span>
+                          </span>
+                          <textarea
+                            id={inputId}
+                            rows={Math.min(8, Math.max(2, lineCount))}
+                            spellCheck={false}
+                            value={value}
+                            disabled={anyBusy}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              onUpdateDraft((prev) => ({
+                                ...prev,
+                                claimCommands: {
+                                  ...prev.claimCommands,
+                                  [claim.id]: nextVal,
+                                },
+                              }));
+                            }}
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <p className="unsandboxed-note">
+                    Replay commands run unsandboxed on this computer. Review every command before approving.
+                  </p>
+                </>
               ) : (
                 <p className="text-secondary" style={{ fontSize: "12px" }}>
                   No pending replay commands.
-                  {skippedCommandClaims.length > 0
-                    ? ` ${skippedCommandClaims.length} verified claim(s) have no command and will be skipped.`
-                    : ""}
                 </p>
               )}
-              <p className="unsandboxed-note">
-                Replay commands run unsandboxed on this computer. Review every command before approving.
-              </p>
+              {skippedCommandClaims.length > 0 && (
+                <div className="banner banner-neutral" role="note" style={{ marginTop: "8px" }}>
+                  <div>
+                    <strong>
+                      {skippedCommandClaims.length === 1
+                        ? "1 verified claim has no replay command."
+                        : `${skippedCommandClaims.length} verified claims have no replay command.`}
+                    </strong>
+                    <p className="text-secondary" style={{ marginTop: "3px" }}>
+                      Approve will skip{" "}
+                      {skippedCommandClaims.map((claim, idx) => (
+                        <span key={claim.id}>
+                          {idx > 0 ? ", " : ""}
+                          <span className="mono">{claim.id}</span>
+                        </span>
+                      ))}
+                      , which will block the finish gate until verified or superseded.
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

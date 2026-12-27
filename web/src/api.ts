@@ -5,6 +5,7 @@ import type {
   ChecklistItem,
   ClaimReplayState,
   DecisionEntry,
+  DefaultBudget,
   DiffFile,
   DiffFileStatus,
   DiffHunk,
@@ -44,7 +45,7 @@ const LEGACY_TOKEN_KEY = "session";
 const LEAD_HARNESSES: ReadonlySet<string> = new Set(["claude", "codex", "agy", "pi"]);
 const TASK_KINDS: ReadonlySet<string> = new Set(["worker", "lead", "checklist"]);
 const TASK_LANES: ReadonlySet<string> = new Set(["review", "in_progress", "todo", "done"]);
-const CLAIM_REPLAYS: ReadonlySet<string> = new Set(["verified", "failed", "pending"]);
+const CLAIM_REPLAYS: ReadonlySet<string> = new Set(["verified", "failed", "pending", "superseded"]);
 const DIFF_STATUSES: ReadonlySet<string> = new Set(["added", "modified", "deleted", "renamed"]);
 const DIFF_LINE_KINDS: ReadonlySet<string> = new Set(["context", "add", "del"]);
 
@@ -203,8 +204,20 @@ function expectDiffLineKind(value: unknown, path: string): DiffLineKind {
   return str as DiffLineKind;
 }
 
+function parseDefaultBudget(raw: unknown): DefaultBudget {
+  const obj = expectRecord(raw, "setup.default_budget");
+  return {
+    max_spawns: expectNumber(obj.max_spawns, "setup.default_budget.max_spawns"),
+    max_usd: expectNumber(obj.max_usd, "setup.default_budget.max_usd"),
+    max_tokens: expectNumber(obj.max_tokens, "setup.default_budget.max_tokens"),
+    max_waves: expectNumber(obj.max_waves, "setup.default_budget.max_waves"),
+    wall_timeout_s: expectNumber(obj.wall_timeout_s, "setup.default_budget.wall_timeout_s"),
+  };
+}
+
 export function parseSetup(raw: unknown): SetupInfo {
   const obj = expectRecord(raw, "setup");
+  const default_budget = parseDefaultBudget(obj.default_budget);
   const leadsRaw = expectArray(obj.leads, "setup.leads");
   const leads: LeadOption[] = leadsRaw.map((entry, idx) => {
     const item = expectRecord(entry, `setup.leads[${idx}]`);
@@ -223,6 +236,7 @@ export function parseSetup(raw: unknown): SetupInfo {
     project: expectString(obj.project, "setup.project"),
     mission: expectStringOrEmpty(obj.mission, "setup.mission"),
     interval: expectNumber(obj.interval, "setup.interval"),
+    default_budget,
     is_git_repo: expectBoolean(obj.is_git_repo, "setup.is_git_repo"),
     branch: expectNullableString(obj.branch, "setup.branch"),
     dirty: expectBoolean(obj.dirty, "setup.dirty"),
@@ -511,6 +525,7 @@ function parseDiffFile(raw: unknown, path: string): DiffFile {
     additions: expectNumber(obj.additions, `${path}.additions`),
     deletions: expectNumber(obj.deletions, `${path}.deletions`),
     binary: expectBoolean(obj.binary, `${path}.binary`),
+    mode_change: expectNullableString(obj.mode_change, `${path}.mode_change`),
     hunks: expectArray(obj.hunks, `${path}.hunks`).map((h, idx) => parseDiffHunk(h, `${path}.hunks[${idx}]`)),
   };
 }

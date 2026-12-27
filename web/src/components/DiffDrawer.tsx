@@ -106,11 +106,16 @@ export function DiffDrawer({
                 diff.files.map((file) => (
                   <article key={`${file.status}:${file.path}`} className="diff-file-card">
                     <div className="diff-file-head">
-                      <span className="mono">
-                        {file.old_path && file.old_path !== file.path
-                          ? `${file.old_path} -> ${file.path}`
-                          : file.path}
-                      </span>
+                      <div className="diff-file-name">
+                        <span className="mono">
+                          {file.old_path && file.old_path !== file.path
+                            ? `${file.old_path} -> ${file.path}`
+                            : file.path}
+                        </span>
+                        {file.mode_change && (
+                          <span className="pill mono">{file.mode_change}</span>
+                        )}
+                      </div>
                       <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
                         <span className="pill">{file.status}</span>
                         <span className="mono text-lime">+{file.additions}</span>

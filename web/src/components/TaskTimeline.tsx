@@ -54,6 +54,17 @@ function laneSummary(lane: TaskLane, count: number): string {
   return `${count} settled`;
 }
 
+function verdictBadgeClass(verdict: string): string {
+  const upper = verdict.toUpperCase();
+  if (upper === "PASS") {
+    return "pill pill-lime";
+  }
+  if (upper === "BLOCKED" || upper === "ISSUES") {
+    return "pill pill-red";
+  }
+  return "pill";
+}
+
 export function TaskTimeline({
   missionId,
   tasks,
@@ -185,7 +196,22 @@ export function TaskTimeline({
                   onClick={() => toggleLane(id)}
                 >
                   <span className="lane-header-left">
-                    <span aria-hidden="true">{isCollapsed ? "+" : "-"}</span>
+                    <svg
+                      className={`lane-chevron${isCollapsed ? " lane-chevron-collapsed" : ""}`}
+                      width="12"
+                      height="12"
+                      viewBox="0 0 12 12"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M3 4.5L6 7.5L9 4.5"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
                     <span>{label}</span>
                     <span className="lane-count">{laneTasks.length}</span>
                   </span>
@@ -230,10 +256,17 @@ export function TaskTimeline({
                           onClick={() => onToggleTask(task)}
                         >
                           <span className="row-title-col">
-                            <span className="row-title">{task.title}</span>
+                            <span className="row-title-head">
+                              <span className="row-title">{task.title}</span>
+                              {task.lane === "review" && task.verdict && (
+                                <span className={`verdict-badge ${verdictBadgeClass(task.verdict)}`}>
+                                  {task.verdict}
+                                </span>
+                              )}
+                            </span>
                             <span className="row-sub">
                               {task.state || label}
-                              {task.verdict ? ` · ${task.verdict}` : ""}
+                              {task.lane !== "review" && task.verdict ? ` · ${task.verdict}` : ""}
                               {" · "}
                               {timingText}
                             </span>
@@ -347,7 +380,14 @@ export function TaskTimeline({
                             aria-expanded={isExpanded}
                             onClick={() => onToggleTask(task)}
                           >
-                            <span style={{ fontWeight: 500 }}>{task.title}</span>
+                            <span className="board-card-head">
+                              <span className="board-card-title">{task.title}</span>
+                              {id === "review" && task.verdict && (
+                                <span className={`verdict-badge ${verdictBadgeClass(task.verdict)}`}>
+                                  {task.verdict}
+                                </span>
+                              )}
+                            </span>
                             <span className="text-secondary" style={{ fontSize: "12px" }}>
                               {task.role ?? "checklist"}
                               {task.provider ? ` · ${task.provider}` : ""}

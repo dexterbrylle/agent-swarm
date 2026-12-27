@@ -13,6 +13,13 @@ export function makeSetupFixture(overrides: Partial<SetupInfo> = {}): SetupInfo 
     project: "agent-swarm",
     mission: "",
     interval: 60,
+    default_budget: {
+      max_spawns: 20,
+      max_usd: 25,
+      max_tokens: 40_000_000,
+      max_waves: 4,
+      wall_timeout_s: 1800,
+    },
     is_git_repo: true,
     branch: "main",
     dirty: false,
@@ -329,6 +336,7 @@ export function makeDiffFixture(overrides: Partial<DiffPayload> = {}): DiffPaylo
         additions: 2,
         deletions: 1,
         binary: false,
+        mode_change: null,
         hunks: [
           {
             header: "@@ -10,3 +10,4 @@ def save_token():",

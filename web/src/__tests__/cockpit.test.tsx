@@ -11,6 +11,7 @@ import {
   makeMissionFixture,
   makeOptionsFixture,
   makeReviewTaskFixture,
+  makeRunningTaskFixture,
   makeSetupFixture,
 } from "./fixtures";
 
@@ -257,6 +258,7 @@ describe("Cockpit screens and interactions", () => {
       role: "coder-1",
       launch: "launch-001",
       head_sha: "abcdef1234567890",
+      target_branch: "main",
       claim_commands: { "c-auth": "pytest -q -k race" },
     });
 
@@ -477,6 +479,11 @@ describe("Cockpit screens and interactions", () => {
     const user = userEvent.setup();
     const reap = vi.fn(async () => ({ ok: true as const }));
     let currentSnapshot = makeMissionFixture({
+      selected: "scout-1",
+      tasks: [
+        makeReviewTaskFixture(),
+        makeRunningTaskFixture({ id: "scout-1", role: "scout-1", launch: "launch-002" }),
+      ],
       lead: {
         running: false,
         harness: "claude",
@@ -496,25 +503,25 @@ describe("Cockpit screens and interactions", () => {
 
     render(<App initialToken="tok" clientOverride={client} />);
 
-    // Open Reap for coder-1 (launch-001) in LiveAgentCard
-    const liveCard = (await screen.findByRole("heading", { name: /^coder-1$/i })).closest("section")!;
+    // Open Reap for running scout-1 (launch-002) in LiveAgentCard
+    const liveCard = (await screen.findByRole("heading", { name: /^scout-1$/i })).closest("section")!;
     await user.click(within(liveCard).getByRole("button", { name: /reap worker/i }));
-    expect(within(liveCard).getByText(/stop and reap worker "coder-1"/i)).toBeInTheDocument();
+    expect(within(liveCard).getByText(/stop and reap worker "scout-1"/i)).toBeInTheDocument();
 
-    // Switching role to scout-1 must cancel the confirmation instead of retargeting scout-1
-    await user.click(within(liveCard).getByRole("button", { name: /^scout-1$/i }));
+    // Switching role to coder-1 must cancel the confirmation instead of retargeting coder-1
+    await user.click(within(liveCard).getByRole("button", { name: /^coder-1$/i }));
     expect(within(liveCard).queryByRole("button", { name: /confirm reap/i })).not.toBeInTheDocument();
 
-    // Switch back to coder-1, open Reap, then poll replaces launch-001 with launch-002
-    await user.click(within(liveCard).getByRole("button", { name: /^coder-1$/i }));
+    // Switch back to scout-1, open Reap, then poll replaces launch-002 with launch-003
+    await user.click(within(liveCard).getByRole("button", { name: /^scout-1$/i }));
     await user.click(within(liveCard).getByRole("button", { name: /reap worker/i }));
     expect(within(liveCard).getByRole("button", { name: /confirm reap/i })).toBeInTheDocument();
 
     currentSnapshot = {
       ...currentSnapshot,
       tasks: [
-        makeReviewTaskFixture({ launch: "launch-002" }),
-        ...currentSnapshot.tasks.slice(1),
+        makeReviewTaskFixture(),
+        makeRunningTaskFixture({ id: "scout-1", role: "scout-1", launch: "launch-003" }),
       ],
     };
     act(() => {
@@ -525,14 +532,14 @@ describe("Cockpit screens and interactions", () => {
       expect(within(liveCard).queryByRole("button", { name: /confirm reap/i })).not.toBeInTheDocument();
     });
 
-    // Opening Reap again on launch-002 and confirming posts exact captured launch
+    // Opening Reap again on launch-003 and confirming posts exact captured launch
     await user.click(within(liveCard).getByRole("button", { name: /reap worker/i }));
     await user.click(within(liveCard).getByRole("button", { name: /confirm reap/i }));
     await waitFor(() => {
       expect(reap).toHaveBeenCalledWith({
         mission: "web-fix-token-race-1a2b3c4d",
-        role: "coder-1",
-        launch: "launch-002",
+        role: "scout-1",
+        launch: "launch-003",
       });
     });
   });
@@ -788,7 +795,7 @@ describe("Cockpit screens and interactions", () => {
 
   it("closes open Abort and Reap confirmations when mission finishes or worker becomes ineligible (inactive-confirmations)", async () => {
     const user = userEvent.setup();
-    let currentSnapshot = makeMissionFixture();
+    let currentSnapshot = makeMissionFixture({ selected: "scout-1" });
     const client = createMockClient({
       getSetup: vi.fn(async () => makeSetupFixture({ interval: 60 })),
       getWatch: vi.fn(async () => currentSnapshot),
@@ -796,25 +803,27 @@ describe("Cockpit screens and interactions", () => {
 
     render(<App initialToken="tok" clientOverride={client} />);
 
-    // Open Header Abort, InlineReviewCard Reap, and LiveAgentCard Reap
+    // Open Header Abort, LiveAgentCard Reap, and InlineReviewCard Reap for running scout-1
     await user.click(await screen.findByRole("button", { name: /abort mission/i }));
     expect(screen.getByRole("button", { name: /confirm abort/i })).toBeInTheDocument();
 
-    const liveCard = screen.getByRole("heading", { name: /^coder-1$/i }).closest("section")!;
+    const liveCard = screen.getByRole("heading", { name: /^scout-1$/i }).closest("section")!;
     await user.click(within(liveCard).getByRole("button", { name: /reap worker/i }));
     expect(within(liveCard).getByRole("button", { name: /confirm reap/i })).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /fix token race in session store/i }));
-    const card = await screen.findByTestId("review-card-coder-1");
+    await user.click(screen.getByRole("button", { name: /audit middleware headers/i }));
+    const card = await screen.findByTestId("review-card-scout-1");
     await user.click(within(card).getByRole("button", { name: /reap worker/i }));
     expect(within(card).getByRole("button", { name: /confirm reap/i })).toBeInTheDocument();
 
     // Poll marks mission aborted and worker done -> all confirmations disappear
     currentSnapshot = makeMissionFixture({
       aborted: true,
+      selected: "scout-1",
       tasks: [
         makeReviewTaskFixture({ lane: "done", approved: true }),
-        ...currentSnapshot.tasks.slice(1),
+        makeRunningTaskFixture({ lane: "done", state: "done" }),
+        ...currentSnapshot.tasks.slice(2),
       ],
     });
     act(() => {
@@ -1159,5 +1168,277 @@ describe("Cockpit screens and interactions", () => {
     await user.click(screen.getByRole("button", { name: /view diff/i }));
     const truncatedNotice = await screen.findByText(/truncated at a line boundary/i);
     expect(truncatedNotice.className).toBe("banner");
+  });
+
+  it("blocks Approve on target_branch change while open and sends updated target_branch after acknowledgement", async () => {
+    const user = userEvent.setup();
+    const approveWorker = vi.fn(async () => ({
+      ok: true as const,
+      merged_sha: "abc1234",
+      verified: ["c-auth"],
+      skipped_claims: ["c-doc"],
+      resolved: ["coder-1"],
+    }));
+    let currentSnapshot = makeMissionFixture();
+    const client = createMockClient({
+      getSetup: vi.fn(async () => makeSetupFixture({ interval: 60 })),
+      getWatch: vi.fn(async () => currentSnapshot),
+      approveWorker,
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+    expect(within(card).getByRole("button", { name: /^approve$/i })).toBeEnabled();
+
+    // Target branch changes while the review card is open
+    currentSnapshot = makeMissionFixture({
+      tasks: [
+        makeReviewTaskFixture({
+          branch_status: {
+            ...makeReviewTaskFixture().branch_status!,
+            target_branch: "release/2.0",
+          },
+        }),
+        ...currentSnapshot.tasks.slice(1),
+      ],
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    expect(
+      await within(card).findByText(/target branch changed \(main to release\/2\.0\)/i),
+    ).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: /^approve$/i })).toBeDisabled();
+
+    // Acknowledge and approve -> sends the updated target_branch
+    await user.click(within(card).getByRole("button", { name: /review updated details/i }));
+    await user.click(within(card).getByRole("button", { name: /^approve$/i }));
+    await waitFor(() => {
+      expect(approveWorker).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target_branch: "release/2.0",
+        }),
+      );
+    });
+  });
+
+  it("renders superseded claims with neutral badge, no command field, and never sends them on Approve", async () => {
+    const user = userEvent.setup();
+    const approveWorker = vi.fn(async () => ({
+      ok: true as const,
+      merged_sha: "abc1234",
+      verified: ["c-active"],
+      skipped_claims: [],
+      resolved: ["coder-1"],
+    }));
+    const client = createMockClient({
+      getWatch: vi.fn(async () =>
+        makeMissionFixture({
+          tasks: [
+            makeReviewTaskFixture({
+              claims: [
+                {
+                  id: "c-active",
+                  summary: "Active claim",
+                  verdict: "VERIFIED",
+                  replay: "pending",
+                  command: "pytest -q tests/test_active.py",
+                },
+                {
+                  id: "c-sup-cmd",
+                  summary: "Superseded claim with command",
+                  verdict: "VERIFIED",
+                  replay: "superseded",
+                  command: "pytest -q tests/test_old.py",
+                },
+                {
+                  id: "c-sup-null",
+                  summary: "Superseded claim without command",
+                  verdict: "VERIFIED",
+                  replay: "superseded",
+                  command: null,
+                },
+              ],
+            }),
+          ],
+        }),
+      ),
+      approveWorker,
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+
+    // Neutral pill badge for superseded replay
+    const supersededBadges = within(card).getAllByText(/replay: superseded/i);
+    expect(supersededBadges).toHaveLength(2);
+    for (const badge of supersededBadges) {
+      expect(badge.className).toBe("pill");
+    }
+
+    // No command editor field for superseded claims, and not warned as commandless finish-gate blocker
+    expect(within(card).queryByLabelText(/claim c-sup-cmd/i)).not.toBeInTheDocument();
+    expect(within(card).queryByLabelText(/claim c-sup-null/i)).not.toBeInTheDocument();
+    expect(within(card).queryByText(/will block the finish gate/i)).not.toBeInTheDocument();
+
+    // Approve sends only c-active
+    await user.click(within(card).getByRole("button", { name: /^approve$/i }));
+    await waitFor(() => {
+      expect(approveWorker).toHaveBeenCalledWith(
+        expect.objectContaining({
+          claim_commands: { "c-active": "pytest -q tests/test_active.py" },
+        }),
+      );
+    });
+  });
+
+  it("warns about commandless VERIFIED claims by name and hides unsandboxed warning when no commands exist", async () => {
+    const user = userEvent.setup();
+    const client = createMockClient({
+      getWatch: vi.fn(async () =>
+        makeMissionFixture({
+          tasks: [
+            makeReviewTaskFixture({
+              claims: [
+                {
+                  id: "c-manual-1",
+                  summary: "Checked by eye",
+                  verdict: "VERIFIED",
+                  replay: "pending",
+                  command: null,
+                },
+                {
+                  id: "c-manual-2",
+                  summary: "Also no command",
+                  verdict: "VERIFIED",
+                  replay: "pending",
+                  command: null,
+                },
+              ],
+            }),
+          ],
+        }),
+      ),
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+
+    // Unsandboxed warning must NOT appear when there are no commands to run
+    expect(within(card).queryByText(/run unsandboxed on this computer/i)).not.toBeInTheDocument();
+
+    // Card explicitly names the commandless claims and warns that Approve skips them and blocks finish gate
+    const warning = within(card).getByRole("note");
+    expect(warning.className).not.toContain("banner-amber");
+    expect(warning.textContent).toContain("c-manual-1");
+    expect(warning.textContent).toContain("c-manual-2");
+    expect(warning.textContent).toMatch(/block the finish gate/i);
+  });
+
+  it("displays diff mode_change beside file name, review verdict badges, SVG lane chevrons, clamped summaries, and hides Reap for completed workers", async () => {
+    const user = userEvent.setup();
+    const longSummary =
+      "Verified commit 0123456789abcdef0123456789abcdef01234567 after fixing concurrency race and regenerating all bundle assets cleanly across all checks.";
+    const blockedTask = makeReviewTaskFixture({
+      id: "blocked-worker",
+      role: "blocked-worker",
+      title: "Migrate schema safely",
+      verdict: "BLOCKED",
+      summary: longSummary,
+    });
+    const issuesTask = makeReviewTaskFixture({
+      id: "issues-worker",
+      role: "issues-worker",
+      title: "Verify edge retries",
+      verdict: "ISSUES",
+      summary: "Found flaky retry path.",
+    });
+    const runningTask = makeRunningTaskFixture({
+      id: "scout-1",
+      role: "scout-1",
+      summary: "Inspecting endpoints.",
+    });
+
+    const client = createMockClient({
+      getWatch: vi.fn(async () =>
+        makeMissionFixture({
+          selected: "blocked-worker",
+          tasks: [blockedTask, issuesTask, runningTask],
+        }),
+      ),
+      getDiff: vi.fn(async () =>
+        makeDiffFixture({
+          role: "blocked-worker",
+          files: [
+            {
+              ...makeDiffFixture().files[0]!,
+              path: "scripts/deploy.sh",
+              mode_change: "100644 -> 100755",
+            },
+          ],
+        }),
+      ),
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+
+    // 1. Lane header uses inline SVG chevron (not bare "-") and toggles collapsed class
+    const reviewLaneBtn = await screen.findByRole("button", { name: /^review.*waiting on you/i });
+    const chevronSvg = reviewLaneBtn.querySelector("svg.lane-chevron");
+    expect(chevronSvg).not.toBeNull();
+    expect(chevronSvg?.getAttribute("class")).not.toContain("lane-chevron-collapsed");
+    expect(reviewLaneBtn.textContent).not.toContain("-");
+    await user.click(reviewLaneBtn);
+    expect(reviewLaneBtn.querySelector("svg.lane-chevron")?.getAttribute("class")).toContain(
+      "lane-chevron-collapsed",
+    );
+    await user.click(reviewLaneBtn);
+
+    // 2. Review rows display verdict badges distinguishing BLOCKED and ISSUES (Timeline + Board)
+    const blockedRow = screen.getByRole("button", { name: /migrate schema safely/i });
+    const blockedBadge = within(blockedRow).getByText("BLOCKED");
+    expect(blockedBadge.className).toContain("pill-red");
+
+    const issuesRow = screen.getByRole("button", { name: /verify edge retries/i });
+    const issuesBadge = within(issuesRow).getByText("ISSUES");
+    expect(issuesBadge.className).toContain("pill-red");
+
+    await user.click(screen.getByRole("button", { name: /^board$/i }));
+    const boardRegion = screen.getByRole("region", { name: /task board/i });
+    expect(within(boardRegion).getByText("BLOCKED").className).toContain("pill-red");
+    expect(within(boardRegion).getByText("ISSUES").className).toContain("pill-red");
+    await user.click(screen.getByRole("button", { name: /^timeline$/i }));
+
+    // 3. Right rail shows "Result" for finished worker with clamped text + Show more toggle
+    const liveCard = screen.getByRole("heading", { name: /^blocked-worker$/i }).closest("section")!;
+    expect(within(liveCard).getByText("Result")).toBeInTheDocument();
+    expect(within(liveCard).queryByText("Current step")).not.toBeInTheDocument();
+    const showMoreBtn = within(liveCard).getByRole("button", { name: /show more/i });
+    await user.click(showMoreBtn);
+    expect(within(liveCard).getByRole("button", { name: /show less/i })).toBeInTheDocument();
+    // Completed worker does not offer Reap
+    expect(within(liveCard).queryByRole("button", { name: /reap/i })).not.toBeInTheDocument();
+
+    // 4. Diff drawer shows mode_change beside file name
+    await user.click(screen.getByRole("button", { name: /migrate schema safely/i }));
+    const reviewCard = await screen.findByTestId("review-card-blocked-worker");
+    await user.click(within(reviewCard).getByRole("button", { name: /view diff/i }));
+    const drawer = await screen.findByRole("dialog", { name: /diff for blocked-worker/i });
+    expect(await within(drawer).findByText("scripts/deploy.sh")).toBeInTheDocument();
+    expect(within(drawer).getByText("100644 -> 100755")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // 5. Agents table clamps summary with Show more and omits Reap for completed workers while keeping Reap for running workers
+    await user.click(screen.getByRole("button", { name: /^agents/i }));
+    const blockedTableRow = screen.getByText("blocked-worker").closest("tr")!;
+    expect(within(blockedTableRow).getByRole("button", { name: /show more/i })).toBeInTheDocument();
+    expect(within(blockedTableRow).queryByRole("button", { name: /^reap$/i })).not.toBeInTheDocument();
+
+    const scoutTableRow = screen.getByText("scout-1").closest("tr")!;
+    expect(within(scoutTableRow).getByRole("button", { name: /^reap$/i })).toBeInTheDocument();
   });
 });

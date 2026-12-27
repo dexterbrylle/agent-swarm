@@ -9,6 +9,7 @@ import {
 } from "../format";
 import type { LeadState, TaskRow, WorkerLegacyRow } from "../types";
 import { ConfirmInline } from "./ConfirmInline";
+import { ExpandableText } from "./ExpandableText";
 
 interface LiveAgentCardProps {
   readonly missionId: string;
@@ -156,6 +157,21 @@ export function LiveAgentCard({
     ? isLeadStoppable(missionActive, lead)
     : isWorkerReapable(missionActive, selectedTask);
 
+  const isFinishedWorker =
+    !showingLead &&
+    !isRunning &&
+    (selectedTask !== null
+      ? selectedTask.lane === "review" || selectedTask.lane === "done"
+      : selectedWorker !== null);
+
+  const stepSummary =
+    selectedTask?.summary ||
+    (!showingLead && selectedWorker?.summary
+      ? selectedWorker.summary
+      : showingLead
+        ? "Coordinating mission"
+        : agentState);
+
   return (
     <section className="panel" aria-labelledby="live-agent-heading">
       <div className="panel-header">
@@ -204,8 +220,14 @@ export function LiveAgentCard({
 
         <div className="agent-meta-grid">
           <div className="agent-meta-item">
-            <span className="agent-meta-label">Current step</span>
-            <span>{selectedTask?.summary || (showingLead ? "Coordinating mission" : agentState)}</span>
+            <span className="agent-meta-label">
+              {isFinishedWorker ? "Result" : "Current step"}
+            </span>
+            <ExpandableText
+              text={stepSummary}
+              lines={3}
+              resetKey={targetKey ?? ""}
+            />
           </div>
           <div className="agent-meta-item">
             <span className="agent-meta-label">

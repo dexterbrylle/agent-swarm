@@ -103,6 +103,13 @@ describe("boundary parsing", () => {
   it("parses valid setup, options, watch variants, diff, and action responses", () => {
     const setup = parseSetup(makeSetupFixture());
     expect(setup.project).toBe("agent-swarm");
+    expect(setup.default_budget).toEqual({
+      max_spawns: 20,
+      max_usd: 25,
+      max_tokens: 40_000_000,
+      max_waves: 4,
+      wall_timeout_s: 1800,
+    });
     expect(setup.leads).toHaveLength(4);
 
     const options = parseOptions(makeOptionsFixture());
@@ -136,8 +143,42 @@ describe("boundary parsing", () => {
       expect(parsedMission.gates[0]).toEqual({ id: "G1", status: "BLOCK" });
     }
 
-    const diff = parseDiff(makeDiffFixture());
+    const diff = parseDiff(
+      makeDiffFixture({
+        files: [
+          {
+            ...makeDiffFixture().files[0]!,
+            mode_change: "100644 -> 100755",
+          },
+        ],
+      }),
+    );
+    expect(diff.files[0]?.mode_change).toBe("100644 -> 100755");
     expect(diff.files[0]?.hunks[0]?.lines).toHaveLength(4);
+
+    // Superseded claim replay state is accepted
+    const supersededMission = {
+      ...rawMission,
+      tasks: [
+        {
+          ...fixture.tasks[0]!,
+          claims: [
+            {
+              id: "c-old",
+              summary: "Retired by revision",
+              verdict: "VERIFIED",
+              replay: "superseded",
+              command: "pytest -q",
+            },
+          ],
+        },
+      ],
+    };
+    const parsedSuperseded = parseWatchSnapshot(supersededMission);
+    expect(parsedSuperseded.kind).toBe("mission");
+    if (parsedSuperseded.kind === "mission") {
+      expect(parsedSuperseded.tasks[0]?.claims[0]?.replay).toBe("superseded");
+    }
 
     expect(parseStartResponse({ mission: "m-1", errors: [] })).toEqual({
       mission: "m-1",
@@ -163,6 +204,12 @@ describe("boundary parsing", () => {
 
   it("rejects malformed data with ApiParseError", () => {
     expect(() => parseSetup(null)).toThrow(ApiParseError);
+    expect(() =>
+      parseSetup({
+        ...makeSetupFixture(),
+        default_budget: undefined,
+      }),
+    ).toThrow(ApiParseError);
     expect(() =>
       parseSetup({
         ...makeSetupFixture(),
@@ -199,11 +246,17 @@ describe("boundary parsing", () => {
     };
     expect(() => parseWatchSnapshot(badSeconds)).toThrow(ApiParseError);
 
-    // Bad diff status
+    // Bad diff status & mode_change
     expect(() =>
       parseDiff({
         ...makeDiffFixture(),
         files: [{ ...makeDiffFixture().files[0], status: "copied" }],
+      }),
+    ).toThrow(ApiParseError);
+    expect(() =>
+      parseDiff({
+        ...makeDiffFixture(),
+        files: [{ ...makeDiffFixture().files[0], mode_change: 755 }],
       }),
     ).toThrow(ApiParseError);
   });
@@ -227,6 +280,7 @@ describe("boundary parsing", () => {
         role: "coder-1",
         launch: "l-1",
         head_sha: "abc",
+        target_branch: "main",
         claim_commands: { "c-auth": "pytest -q" },
       }),
     ).rejects.toSatisfy((err: unknown) => {

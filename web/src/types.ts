@@ -10,10 +10,19 @@ export interface LeadOption {
   readonly reason: string;
 }
 
+export interface DefaultBudget {
+  readonly max_spawns: number;
+  readonly max_usd: number;
+  readonly max_tokens: number;
+  readonly max_waves: number;
+  readonly wall_timeout_s: number;
+}
+
 export interface SetupInfo {
   readonly project: string;
   readonly mission: string;
   readonly interval: number;
+  readonly default_budget: DefaultBudget;
   readonly is_git_repo: boolean;
   readonly branch: string | null;
   readonly dirty: boolean;
@@ -33,7 +42,7 @@ export interface WorkerOption {
 
 export type TaskKind = "worker" | "lead" | "checklist";
 export type TaskLane = "review" | "in_progress" | "todo" | "done";
-export type ClaimReplayState = "verified" | "failed" | "pending";
+export type ClaimReplayState = "verified" | "failed" | "pending" | "superseded";
 
 export interface TaskClaim {
   readonly id: string;
@@ -228,6 +237,7 @@ export interface DiffFile {
   readonly additions: number;
   readonly deletions: number;
   readonly binary: boolean;
+  readonly mode_change: string | null;
   readonly hunks: readonly DiffHunk[];
 }
 
@@ -288,6 +298,7 @@ export interface ApproveRequest {
   readonly role: string;
   readonly launch: string;
   readonly head_sha: string | null;
+  readonly target_branch?: string | null;
   readonly claim_commands: Readonly<Record<string, string>>;
   readonly why?: string;
 }

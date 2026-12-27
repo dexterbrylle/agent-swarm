@@ -24,15 +24,30 @@ describe("NewSwarmDialog", () => {
       />,
     );
 
-    // Lead tab is active by default
-    expect(screen.getByText(/launching confirms this mission/i)).toBeInTheDocument();
+    // Lead tab is active by default, shows real default_budget limits in confirmation and placeholders (no amber)
+    const confirmHeading = screen.getByText(/launching confirms this mission/i);
+    expect(confirmHeading).toBeInTheDocument();
+    const confirmBanner = confirmHeading.closest(".banner")!;
+    expect(confirmBanner.className).not.toContain("banner-amber");
+    expect(confirmBanner.textContent).not.toMatch(/default mission limits apply/i);
+    expect(confirmBanner.textContent).toContain("Max spend $25.00");
+    expect(confirmBanner.textContent).toContain("Max tokens 40.0M");
+    expect(confirmBanner.textContent).toContain("Max spawns 20");
+    expect(confirmBanner.textContent).toContain("Max waves 4");
+    expect(confirmBanner.textContent).toContain("Wall timeout 1800s");
 
-    // Unavailable codex CLI is disabled and shows its reason
+    expect(screen.getByLabelText(/max usd/i)).toHaveAttribute("placeholder", "25");
+    expect(screen.getByLabelText(/max tokens/i)).toHaveAttribute("placeholder", "40000000");
+    expect(screen.getByLabelText(/max spawns/i)).toHaveAttribute("placeholder", "20");
+    expect(screen.getByLabelText(/max waves/i)).toHaveAttribute("placeholder", "4");
+    expect(screen.getByLabelText(/wall timeout/i)).toHaveAttribute("placeholder", "1800");
+
+    // Unavailable codex CLI is disabled and shows its reason in neutral (non-amber) style
     const codexBtn = screen.getByRole("button", { name: /codex/i });
     expect(codexBtn).toBeDisabled();
-    expect(
-      screen.getByText(/codex sandbox denies network to child processes/i),
-    ).toBeInTheDocument();
+    const codexReason = screen.getByText(/codex sandbox denies network to child processes/i);
+    expect(codexReason).toBeInTheDocument();
+    expect(codexReason.className).not.toContain("text-amber");
 
     // Switch to pi lead
     await user.click(screen.getByRole("button", { name: /\bpi\b/i }));
@@ -46,9 +61,12 @@ describe("NewSwarmDialog", () => {
     await user.type(screen.getByLabelText(/max usd/i), "12.5");
     await user.type(screen.getByLabelText(/max spawns/i), "6");
 
-    // Confirmation notice reflects entered budget
-    expect(screen.getByText(/max spend \$12\.50/i)).toBeInTheDocument();
-    expect(screen.getByText(/max spawns 6/i)).toBeInTheDocument();
+    // Confirmation notice reflects entered overrides while keeping remaining defaults
+    expect(confirmBanner.textContent).toContain("Max spend $12.50");
+    expect(confirmBanner.textContent).toContain("Max tokens 40.0M");
+    expect(confirmBanner.textContent).toContain("Max spawns 6");
+    expect(confirmBanner.textContent).toContain("Max waves 4");
+    expect(confirmBanner.textContent).toContain("Wall timeout 1800s");
 
     await user.click(screen.getByRole("button", { name: /confirm and start lead/i }));
 
@@ -89,8 +107,21 @@ describe("NewSwarmDialog", () => {
 
     await user.click(screen.getByRole("tab", { name: /custom wave/i }));
 
+    // Wave tab also shows real default_budget placeholders and confirmation text (non-amber)
+    const waveConfirmBanner = screen.getByText(/launching confirms this mission/i).closest(".banner")!;
+    expect(waveConfirmBanner.className).not.toContain("banner-amber");
+    expect(waveConfirmBanner.textContent).not.toMatch(/default mission limits apply/i);
+    expect(waveConfirmBanner.textContent).toContain("Max spend $25.00");
+    expect(waveConfirmBanner.textContent).toContain("Max tokens 40.0M");
+    expect(waveConfirmBanner.textContent).toContain("Max spawns 20");
+    expect(waveConfirmBanner.textContent).toContain("Max waves 4");
+    expect(waveConfirmBanner.textContent).toContain("Wall timeout 1800s");
+    expect(screen.getByLabelText(/max usd/i)).toHaveAttribute("placeholder", "25");
+
     // First worker defaults to scout (can_write: false), second defaults to worker (can_write: true)
-    expect(screen.getByText("Profile scout is read-only.")).toBeInTheDocument();
+    const writeNote = screen.getByText("Profile scout is read-only.");
+    expect(writeNote).toBeInTheDocument();
+    expect(writeNote.className).not.toContain("text-amber");
     const checkboxes = screen.getAllByRole("checkbox", {
       name: /allow edit access in a separate git worktree/i,
     });
@@ -197,9 +228,11 @@ describe("NewSwarmDialog", () => {
       />,
     );
 
-    expect(
-      screen.getByText(/previously selected profile \(scout · anthropic\) is no longer available/i),
-    ).toBeInTheDocument();
+    const unavailableNote = screen.getByText(
+      /previously selected profile \(scout · anthropic\) is no longer available/i,
+    );
+    expect(unavailableNote).toBeInTheDocument();
+    expect(unavailableNote.className).not.toContain("text-amber");
     expect(screen.getByRole("button", { name: /start wave/i })).toBeDisabled();
 
     // Restore reordered options -> original identities remain selected and submit cleanly

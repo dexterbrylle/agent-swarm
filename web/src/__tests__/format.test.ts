@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  buildInitialClaimCommands,
   captureReviewBaseline,
   computeTimelineSpan,
   describeTaskTiming,
@@ -9,8 +10,11 @@ import {
   findConflictingClaimEdits,
   formatDuration,
   formatMetricDuration,
+  isClaimMissingCommand,
+  isClaimReplayEligible,
   isConfirmationTargetValid,
   isMissionActionable,
+  isWorkerReapable,
   reconcileClaimCommands,
 } from "../format";
 import {
@@ -198,6 +202,50 @@ describe("changed-claim guard", () => {
       ),
     ).toEqual(["Claim c-inc became eligible for replay"]);
 
+    // Target branch change alone
+    expect(
+      detectReviewChanges(
+        baseline,
+        {
+          ...task,
+          branch_status: { ...task.branch_status!, target_branch: "release/v2" },
+        },
+        "m-1",
+      ),
+    ).toEqual(["Target branch changed (main to release/v2)"]);
+
+    // Superseded claim is neither replay-eligible nor missing-command, and never included in initial commands
+    const supersededWithCmd = {
+      id: "c-sup-cmd",
+      summary: "Superseded claim with command",
+      verdict: "VERIFIED",
+      replay: "superseded" as const,
+      command: "pytest -q tests/old.py",
+    };
+    const supersededNoCmd = {
+      id: "c-sup-nocmd",
+      summary: "Superseded claim without command",
+      verdict: "VERIFIED",
+      replay: "superseded" as const,
+      command: null,
+    };
+    const commandlessPending = {
+      id: "c-nocmd",
+      summary: "Pending verified claim without command",
+      verdict: "VERIFIED",
+      replay: "pending" as const,
+      command: null,
+    };
+    expect(isClaimReplayEligible(supersededWithCmd)).toBe(false);
+    expect(isClaimMissingCommand(supersededWithCmd)).toBe(false);
+    expect(isClaimMissingCommand(supersededNoCmd)).toBe(false);
+    expect(isClaimMissingCommand(commandlessPending)).toBe(true);
+    expect(
+      buildInitialClaimCommands(
+        makeReviewTaskFixture({ claims: [supersededWithCmd, supersededNoCmd, commandlessPending] }),
+      ),
+    ).toEqual({});
+
     // Replay state eligibility change alone (verified -> pending, same ID & command)
     expect(
       detectReviewChanges(
@@ -294,12 +342,18 @@ describe("changed-claim guard", () => {
     expect(isMissionActionable(m1, "m-1", "m-2", false)).toBe(false);
     expect(isMissionActionable(m1, "m-1", "m-1", true)).toBe(false);
 
-    const task = makeReviewTaskFixture({ launch: "launch-001" });
+    const runningTask = makeRunningTaskFixture({ id: "coder-1", role: "coder-1", launch: "launch-001" });
+    const completedTask = makeReviewTaskFixture({ launch: "launch-001", state: "done" });
+    expect(isWorkerReapable(true, runningTask)).toBe(true);
+    expect(isWorkerReapable(true, completedTask)).toBe(false);
+    expect(isWorkerReapable(true, makeReviewTaskFixture({ state: "completed" }))).toBe(false);
+
     const target = { kind: "worker" as const, mission: "m-1", role: "coder-1", launch: "launch-001" };
-    expect(isConfirmationTargetValid(target, "m-1", true, task, null)).toBe(true);
-    expect(isConfirmationTargetValid(target, "m-1", true, { ...task, launch: "launch-002" }, null)).toBe(false);
-    expect(isConfirmationTargetValid(target, "m-1", true, { ...task, lane: "done" }, null)).toBe(false);
-    expect(isConfirmationTargetValid(target, "m-1", false, task, null)).toBe(false);
+    expect(isConfirmationTargetValid(target, "m-1", true, runningTask, null)).toBe(true);
+    expect(isConfirmationTargetValid(target, "m-1", true, { ...runningTask, launch: "launch-002" }, null)).toBe(false);
+    expect(isConfirmationTargetValid(target, "m-1", true, completedTask, null)).toBe(false);
+    expect(isConfirmationTargetValid(target, "m-1", true, { ...runningTask, lane: "done" }, null)).toBe(false);
+    expect(isConfirmationTargetValid(target, "m-1", false, runningTask, null)).toBe(false);
   });
 });
 
@@ -346,5 +400,14 @@ describe("design tokens and CSS contrast / focus rules", () => {
     expect(layoutCss).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus-ring\)/);
     expect(layoutCss).not.toMatch(/:focus-visible\s*\{[^}]*var\(--lime\)/);
     expect(layoutCss).toMatch(/@media \(max-width: 960px\)[\s\S]*\.sidebar\s*\{[^}]*visibility:\s*hidden/);
+    // Board cards left-align children inside flex column button
+    expect(layoutCss).toMatch(/\.board-card\s*\{[^}]*align-items:\s*flex-start/);
+    expect(layoutCss).toMatch(/\.board-card\s*\{[^}]*text-align:\s*left/);
+    // Unsandboxed note does not use amber (amber is only for waiting on a person)
+    expect(layoutCss).not.toMatch(/\.unsandboxed-note\s*\{[^}]*var\(--amber\)/);
+    // 390px (<= 440px) keeps metrics strip in two columns instead of collapsing to one column
+    expect(layoutCss).not.toMatch(/@media \(max-width: 440px\)\s*\{[\s\S]*\.metrics-strip\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+    // Clamped text breaks long words like SHAs
+    expect(layoutCss).toMatch(/\.clamp-text\s*\{[^}]*overflow-wrap:\s*anywhere/);
   });
 });

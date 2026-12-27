@@ -583,6 +583,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     const role = draft.baseline.role;
     const launch = draft.baseline.launch;
     const headSha = draft.baseline.head_sha;
+    const targetBranch = draft.baseline.target_branch;
 
     setBusyByKey((prev) => ({ ...prev, [scopeKey]: "approve" }));
     handleUpdateDraft(missionId, task.id, (prev) => ({ ...prev, error: null }));
@@ -593,6 +594,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         role,
         launch,
         head_sha: headSha,
+        target_branch: targetBranch,
         claim_commands: claimCommands,
         ...(draft.why.trim() ? { why: draft.why.trim() } : {}),
       });

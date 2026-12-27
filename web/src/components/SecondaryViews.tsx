@@ -12,6 +12,7 @@ import {
 } from "../format";
 import type { SetupInfo, WatchMission } from "../types";
 import { ConfirmInline } from "./ConfirmInline";
+import { ExpandableText } from "./ExpandableText";
 
 export function NoTokenScreen({ expired = false }: { readonly expired?: boolean }) {
   return (
@@ -304,9 +305,12 @@ export function AgentsView({
                     <td>
                       <strong>{role}</strong>
                       {task.summary && (
-                        <div className="text-secondary" style={{ maxWidth: "320px" }}>
-                          {task.summary}
-                        </div>
+                        <ExpandableText
+                          text={task.summary}
+                          lines={2}
+                          resetKey={`${mission.mission_id}\0${task.id}`}
+                          className="text-secondary agent-table-summary"
+                        />
                       )}
                     </td>
                     <td>{task.state || task.lane}</td>

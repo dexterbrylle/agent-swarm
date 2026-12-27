@@ -227,13 +227,20 @@ export function NewSwarmDialog({
     return null;
   }
 
+  const defaultBudget = setup?.default_budget ?? null;
   const budget = buildBudget({ maxUsd, maxTokens, maxSpawns, maxWaves, wallTimeout });
+  const effectiveMaxUsd = budget?.max_usd ?? defaultBudget?.max_usd;
+  const effectiveMaxTokens = budget?.max_tokens ?? defaultBudget?.max_tokens;
+  const effectiveMaxSpawns = budget?.max_spawns ?? defaultBudget?.max_spawns;
+  const effectiveMaxWaves = budget?.max_waves ?? defaultBudget?.max_waves;
+  const effectiveWallTimeout = budget?.wall_timeout_s ?? defaultBudget?.wall_timeout_s;
+
   const budgetSummaryParts: string[] = [];
-  if (budget?.max_usd !== undefined) budgetSummaryParts.push(`Max spend ${formatUsd(budget.max_usd)}`);
-  if (budget?.max_tokens !== undefined) budgetSummaryParts.push(`Max tokens ${formatTokens(budget.max_tokens)}`);
-  if (budget?.max_spawns !== undefined) budgetSummaryParts.push(`Max spawns ${budget.max_spawns}`);
-  if (budget?.max_waves !== undefined) budgetSummaryParts.push(`Max waves ${budget.max_waves}`);
-  if (budget?.wall_timeout_s !== undefined) budgetSummaryParts.push(`Wall timeout ${budget.wall_timeout_s}s`);
+  if (effectiveMaxUsd !== undefined) budgetSummaryParts.push(`Max spend ${formatUsd(effectiveMaxUsd)}`);
+  if (effectiveMaxTokens !== undefined) budgetSummaryParts.push(`Max tokens ${formatTokens(effectiveMaxTokens)}`);
+  if (effectiveMaxSpawns !== undefined) budgetSummaryParts.push(`Max spawns ${effectiveMaxSpawns}`);
+  if (effectiveMaxWaves !== undefined) budgetSummaryParts.push(`Max waves ${effectiveMaxWaves}`);
+  if (effectiveWallTimeout !== undefined) budgetSummaryParts.push(`Wall timeout ${effectiveWallTimeout}s`);
 
   function resetForm() {
     setObjective("");
@@ -690,7 +697,7 @@ export function NewSwarmDialog({
                             {lead.effort ? ` · ${lead.effort}` : ""}
                           </span>
                           {!lead.available && (
-                            <span className="text-amber" style={{ fontSize: "11px" }}>
+                            <span className="note-neutral" style={{ fontSize: "11px" }}>
                               {lead.reason || "Unavailable"}
                             </span>
                           )}
@@ -726,18 +733,6 @@ export function NewSwarmDialog({
                       placeholder="One check per line"
                     />
                   </label>
-                </div>
-
-                <div className="banner banner-amber" role="note">
-                  <div>
-                    <strong>Launching confirms this mission.</strong>
-                    <p className="text-secondary" style={{ marginTop: "3px" }}>
-                      The autonomous lead runs headless with an explicit tool allowlist using your local CLI accounts.{" "}
-                      {budgetSummaryParts.length > 0
-                        ? `Budget: ${budgetSummaryParts.join(" · ")}.`
-                        : "Budget: default mission limits apply."}
-                    </p>
-                  </div>
                 </div>
               </>
             ) : (
@@ -838,7 +833,7 @@ export function NewSwarmDialog({
                         </div>
 
                         {optionUnavailable && (
-                          <p className="text-amber" role="alert" style={{ fontSize: "11px" }}>
+                          <p className="note-neutral" role="alert" style={{ fontSize: "11px" }}>
                             Previously selected profile ({row.selectedProfile} ·{" "}
                             {row.selectedProvider}) is no longer available. Choose another profile.
                           </p>
@@ -871,7 +866,7 @@ export function NewSwarmDialog({
                             <span>Allow edit access in a separate Git worktree</span>
                           </label>
                           {writeReason && (
-                            <p className="text-amber" style={{ fontSize: "11px", marginTop: "3px" }}>
+                            <p className="note-neutral" style={{ fontSize: "11px", marginTop: "3px" }}>
                               {writeReason}
                             </p>
                           )}
@@ -923,7 +918,7 @@ export function NewSwarmDialog({
                     disabled={submitting}
                     value={maxUsd}
                     onChange={(e) => setMaxUsd(e.target.value)}
-                    placeholder="10"
+                    placeholder={defaultBudget ? String(defaultBudget.max_usd) : ""}
                   />
                 </label>
 
@@ -936,7 +931,7 @@ export function NewSwarmDialog({
                     disabled={submitting}
                     value={maxTokens}
                     onChange={(e) => setMaxTokens(e.target.value)}
-                    placeholder="500000"
+                    placeholder={defaultBudget ? String(defaultBudget.max_tokens) : ""}
                   />
                 </label>
 
@@ -949,7 +944,7 @@ export function NewSwarmDialog({
                     disabled={submitting}
                     value={maxSpawns}
                     onChange={(e) => setMaxSpawns(e.target.value)}
-                    placeholder="8"
+                    placeholder={defaultBudget ? String(defaultBudget.max_spawns) : ""}
                   />
                 </label>
 
@@ -962,7 +957,7 @@ export function NewSwarmDialog({
                     disabled={submitting}
                     value={maxWaves}
                     onChange={(e) => setMaxWaves(e.target.value)}
-                    placeholder="3"
+                    placeholder={defaultBudget ? String(defaultBudget.max_waves) : ""}
                   />
                 </label>
 
@@ -975,9 +970,23 @@ export function NewSwarmDialog({
                     disabled={submitting}
                     value={wallTimeout}
                     onChange={(e) => setWallTimeout(e.target.value)}
-                    placeholder="1800"
+                    placeholder={defaultBudget ? String(defaultBudget.wall_timeout_s) : ""}
                   />
                 </label>
+              </div>
+            </div>
+
+            <div className="banner banner-neutral" role="note">
+              <div>
+                <strong>Launching confirms this mission.</strong>
+                <p className="text-secondary" style={{ marginTop: "3px" }}>
+                  {mode === "lead"
+                    ? "The autonomous lead runs headless with an explicit tool allowlist using your local CLI accounts."
+                    : "Workers launch immediately using your local CLI accounts."}{" "}
+                  {budgetSummaryParts.length > 0
+                    ? `Budget: ${budgetSummaryParts.join(" · ")}.`
+                    : "Budget limits will load once setup completes."}
+                </p>
               </div>
             </div>
           </div>
