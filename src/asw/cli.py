@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any, ContextManager, Iterable, Mapping
 
 from asw import herdr, resources, schema
-from asw.evidence import ClaimLedger, claim_coverage, claim_generations, event_time, replayed_claims
+from asw.evidence import ClaimLedger, claim_coverage, claim_generations, event_time, replayed_claims, superseded_claims
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.audit import DEFAULT_ABANDONED_HOURS, DEFAULT_STALE_HOURS, LIST_CAP, audit_ledger
 from asw.fsutil import fix_permissions, ledger_path, private_mkdir, scan_permissions, write_private_text
@@ -107,9 +108,11 @@ from asw.verify import (
     bundle_digest,
     evaluate_all_gates,
     git_head,
+    kill_active_replays,
     publish_held_out_bundle,
     replay_claims_parallel,
     replay_code_evidence,
+    reset_replay_cancel,
     run_clean_base_g3,
     verify_query_evidence,
 )
@@ -478,6 +481,23 @@ def _resolve_mission_config(
     return config_path, config, env_policy_from_config(config)
 
 
+@contextmanager
+def _sigterm_as_exit(on_signal: Any = None):
+    """Turn SIGTERM into SystemExit so finally/rollback blocks clean up child worktrees and replays."""
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _handler(signum: int, _frame: Any) -> None:
+        if on_signal is not None:
+            on_signal()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _roll_back(store: LedgerStore | None, mission_id: str, bundle: OwnedDirectory | None,
                base: OwnedDirectory | None, base_repo: Path | None) -> None:
     """Take back what a failed ``start`` made. Nothing recorded in the ledger is touched, whatever was raised:
@@ -583,6 +603,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     bundle: OwnedDirectory | None = None
     base: OwnedDirectory | None = None
     try:
+      with _sigterm_as_exit():
         if args.held_out:
             if args.bundle_dir is None and root is None:
                 raise ValueError("Give --bundle-dir, or set [runtime].worktree_root")
@@ -918,6 +939,79 @@ def _fail_payload(store: LedgerStore, mission_id: str, role: str, reason: str) -
     """The failure reason plus any spend the worker's CLI output shows, so failed runs count too."""
     tokens, cost = host_usage(store, mission_id, role)
     return {"reason": redact_text(reason), **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost else {})}
+
+
+def _revision_chain_ok(events: list[LedgerEvent], role: str, revision: str) -> tuple[bool, str]:
+    """Check ROLE completed -> changes_requested -> ... -> REVISION completed -> approved."""
+    ordered = sorted(events, key=lambda e: e.seq)
+
+    def latest_complete_seq(target: str) -> int | None:
+        seqs = [e.seq for e in ordered if e.event_type is EventType.WORKER_COMPLETE and e.role == target]
+        return seqs[-1] if seqs else None
+
+    if latest_complete_seq(role) is None:
+        return False, f"Role {role!r} has not completed."
+    rev_complete = latest_complete_seq(revision)
+    if rev_complete is None:
+        return False, f"Revision {revision!r} has not completed."
+    approved_after = any(
+        e.event_type is EventType.DECISION and e.role == revision and e.seq > rev_complete
+        and isinstance(e.payload, dict) and e.payload.get("result") == "approved"
+        for e in ordered
+    )
+    if not approved_after:
+        return False, f"Revision {revision!r} has no approved decision after its completion."
+    seen = {role}
+    queue = [role]
+    while queue:
+        current = queue.pop(0)
+        comp_seq = latest_complete_seq(current)
+        if comp_seq is None:
+            continue
+        for e in ordered:
+            if (e.event_type is EventType.DECISION and e.role == current and e.seq > comp_seq
+                    and isinstance(e.payload, dict) and e.payload.get("result") == "changes_requested"):
+                nxt = e.payload.get("evidence")
+                if nxt == revision:
+                    return True, ""
+                if isinstance(nxt, str) and nxt and nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+    return False, f"No changes_requested decision after {role!r}'s completion leads to {revision!r}."
+
+
+def cmd_supersede(args: argparse.Namespace) -> int:
+    refuse_secret("The role or --by", args.role, args.by)
+    validate_role(args.role)
+    validate_role(args.by)
+    if args.role == args.by:
+        raise ValueError("A role cannot supersede itself")
+    if not isinstance(args.why, str) or not args.why.strip():
+        raise ValueError("asw supersede needs a non-empty --why")
+    refuse_secret("why", args.why)
+    store = LedgerStore(args.squad_dir)
+    payload = {"by": args.by, "why": redact_text(args.why.strip())}
+    with store.transaction() as tx:
+        events = tx.events(args.mission_id)
+        state = _state_in(tx, args.mission_id)
+        if state.status != "ACTIVE":
+            raise ValueError(f"Mission already finished: {args.mission_id}")
+        ok, reason = _revision_chain_ok(events, args.role, args.by)
+        if not ok:
+            raise ValueError(reason)
+        event = tx.append(args.mission_id, EventType.CLAIM_SUPERSEDED, payload, args.role)
+        updated = [*events, event]
+    retired = sorted(
+        key for key in superseded_claims(updated)
+        if json.loads(key)[0] == args.role
+    )
+    report: dict[str, Any] = {"ok": True, "event": event, "superseded_claims": retired}
+    try:
+        publish(store, args.mission_id, resume=False)
+    except (OSError, ValueError) as exc:
+        report["projection_error"] = redact_text(str(exc))
+    _emit(report)
+    return EXIT_OK
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
@@ -1594,12 +1688,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
                  for name in ("base_dir", "head_dir") if entry["spec"][name]}
     before_replay = {path: git_head(Path(path)) for path in checkouts if Path(path).is_dir()}
     tasks = [_replay_task(entry["spec"], entry["claim"]) for entry in basis]
-    if args.claim:
-        replays = replay_claims_parallel(tasks, max_workers=min(4, len(tasks)), env_policy=env_policy)
-    elif "evidence" in tasks[0]:
-        replays = [verify_query_evidence(**tasks[0])]
-    else:
-        replays = [replay_code_evidence(**tasks[0], env_policy=env_policy)]
+    reset_replay_cancel()
+    with _sigterm_as_exit(kill_active_replays):
+        if args.claim:
+            replays = replay_claims_parallel(tasks, max_workers=min(4, len(tasks)), env_policy=env_policy)
+        elif "evidence" in tasks[0]:
+            replays = [verify_query_evidence(**tasks[0])]
+        else:
+            replays = [replay_code_evidence(**tasks[0], env_policy=env_policy)]
 
     # Read each checkout once after replay. Never share revisions across invocations.
     revision = cache(git_head)
@@ -2438,7 +2534,11 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 f"Do not write result files: the host records it as {result_path.name}.",
                 limits,
             )
-            details: dict[str, Any] = {"work_dir": str(work_dir)}
+            details: dict[str, Any] = {
+                "work_dir": str(work_dir),
+                "role_profile": role_profile,
+                "task": redact_held_out(slice_text, spellings),
+            }
             if managed is not None:
                 details.update(managed_worktree=True, branch=managed["branch"])
                 identity = _path_identity(work_dir)
@@ -3122,7 +3222,7 @@ def cmd_install_skills(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-VISIBLE_COMMANDS = ("start", "spawn", "collect", "verify", "resolve", "finish", "status", "decide", "reap",
+VISIBLE_COMMANDS = ("start", "spawn", "collect", "verify", "resolve", "supersede", "finish", "status", "decide", "reap",
                     "doctor", "audit", "install-skills", "watch")
 
 
@@ -3221,6 +3321,11 @@ def _build_parser() -> argparse.ArgumentParser:
     resolve.add_argument("--evidence", help="what supports it: a path, commit, or note (text only; never run)")
     resolve.add_argument("--amend", action="store_true",
                          help="record an explicit amendment when updating an already-resolved item")
+
+    supersede = add("supersede", cmd_supersede, "retire a replaced worker's claims after its revision is approved")
+    supersede.add_argument("role", metavar="ROLE")
+    supersede.add_argument("--by", required=True, metavar="REVISION", help="the approved revision role")
+    supersede.add_argument("--why", required=True, metavar="REASON", help="why the claims are superseded")
 
     finish = add("finish", cmd_finish, "check the four gates and close the mission")
     finish.add_argument("--base-repo")

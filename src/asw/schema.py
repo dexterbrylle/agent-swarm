@@ -50,6 +50,7 @@ class EventType(str, Enum):
     WORKER_FAIL = "worker_fail"
     WORKER_REAP = "worker_reap"
     CLAIM_VERIFIED = "claim_verified"
+    CLAIM_SUPERSEDED = "claim_superseded"
     DECISION = "decision"
     MISSION_FINISH = "mission_finish"
     CHECKLIST_RESOLVED = "checklist_resolved"
@@ -137,6 +138,7 @@ class MissionState:
     gate_results: dict[str, Any] = field(default_factory=dict)
     event_count: int = 0
     defaults: dict[str, Any] = field(default_factory=dict)
+    superseded_claims: list[dict[str, Any]] = field(default_factory=list)
 
 
 DECISIONS_TSV_HEADER = "timestamp\tmission_id\trole\twhat\twhy\tevidence\tresult"

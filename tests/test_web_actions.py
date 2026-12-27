@@ -829,3 +829,628 @@ def test_finish_passes_head_project_dir_and_timeout_when_g3_configured(tmp_path,
     argv, timeout = calls[0]
     assert timeout == 200.0
     assert f"--head={ctx['repo'].resolve()}" in argv
+
+
+# --- defect fix regression tests -------------------------------------------
+
+
+def test_approve_replay_not_merged_tree_and_ignored_files(tmp_path, monkeypatch):
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        file_name="app.txt",
+        work_content="bad\n",
+        claims=[{
+            "claim_id": "c1", "summary": "passes check", "verdict": "VERIFIED",
+            "evidence": {"command": "grep -q good app.txt", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+        }],
+    )
+    root, work_dir = ctx["root"], ctx["work_dir"]
+    req = {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"], "claim_commands": {"c1": "grep -q good app.txt"},
+    }
+
+    # Commit a detached passing commit while branch tip still points at failing code.
+    (work_dir / "app.txt").write_text("good\n")
+    _git(work_dir, "checkout", "-q", "--detach", "HEAD")
+    _git(work_dir, "add", "app.txt")
+    _git(work_dir, "commit", "-q", "-m", "detached good")
+    code, body = web_actions.ACTIONS["/api/approve"](root, req)
+    assert code == 409 and "head" in body["error"].lower()
+
+    # Restore worktree to recorded branch tip, then point another branch at the same commit.
+    _git(work_dir, "checkout", "-q", ctx["branch"])
+    _git(work_dir, "checkout", "-q", "-b", "other-branch", ctx["head_sha"])
+    code, body = web_actions.ACTIONS["/api/approve"](root, req)
+    assert code == 409 and "branch" in body["error"].lower()
+    _git(work_dir, "checkout", "-q", ctx["branch"])
+
+    # Non-cache ignored file in worktree -> 409 listing it.
+    (work_dir / ".gitignore").write_text("secret.out\n__pycache__/\n")
+    _git(work_dir, "add", ".gitignore")
+    _git(work_dir, "commit", "-q", "-m", "gitignore")
+    new_head = _git(work_dir, "rev-parse", "HEAD")
+    req["head_sha"] = new_head
+    (work_dir / "secret.out").write_text("fake pass\n")
+    code, body = web_actions.ACTIONS["/api/approve"](root, req)
+    assert code == 409 and "secret.out" in body.get("ignored_files", [])
+    (work_dir / "secret.out").unlink()
+
+    # Cache ignored files are allowed.
+    cache_dir = work_dir / "__pycache__"
+    cache_dir.mkdir()
+    (cache_dir / "mod.pyc").write_bytes(b"\x00")
+    req["claim_commands"] = {"c1": "grep -q bad app.txt"}
+    code, body = web_actions.ACTIONS["/api/approve"](root, req)
+    assert code == 200, body
+
+    # Failed git status fails closed (409).
+    real_git_proc = web_actions._git_proc
+
+    def fail_status(cwd, *args):
+        if args[:1] == ("status",):
+            return subprocess.CompletedProcess(["git"], 128, "", "fatal: status broke")
+        return real_git_proc(cwd, *args)
+
+    monkeypatch.setattr(web_actions, "_git_proc", fail_status)
+    with pytest.raises(web_actions.ActionError) as exc_info:
+        web_actions._check_worktree_for_replay(work_dir, f"refs/heads/{ctx['branch']}", new_head, "worker")
+    assert exc_info.value.status == 409
+
+
+def test_approve_target_branch_race_and_exact_head_sha(tmp_path, monkeypatch):
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        claims=[{
+            "claim_id": "c1", "summary": "changes app", "verdict": "VERIFIED",
+            "evidence": {"command": "grep -q change app.txt", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+        }],
+    )
+    root, repo, main = ctx["root"], ctx["repo"], ctx["main"]
+    _git(repo, "branch", "other", ctx["base"])
+
+    # Mismatched target_branch in request -> 409 before anything runs.
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"], "target_branch": "other",
+        "claim_commands": {"c1": "grep -q change app.txt"},
+    })
+    assert code == 409 and "target branch" in body["error"].lower()
+
+    # Switching target branch during replay -> 409, nothing merged into either branch.
+    real_run_json = web_actions._run_json
+
+    def switch_during_replay(argv, timeout=60):
+        res = real_run_json(argv, timeout=timeout)
+        _git(repo, "switch", "-q", "other")
+        return res
+
+    monkeypatch.setattr(web_actions, "_run_json", switch_during_replay)
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"], "target_branch": main,
+        "claim_commands": {"c1": "grep -q change app.txt"},
+    })
+    assert code == 409 and "target branch" in body["error"].lower()
+    assert _git(repo, "rev-parse", f"refs/heads/{main}") == ctx["base"]
+    assert _git(repo, "rev-parse", "refs/heads/other") == ctx["base"]
+
+    # Switch back to main and verify exact head_sha is merged with explicit branch message.
+    _git(repo, "switch", "-q", main)
+    monkeypatch.setattr(web_actions, "_run_json", real_run_json)
+    # Create a non-ff commit on main so a merge commit with -m message is produced.
+    (repo / "main.txt").write_text("main\n")
+    _git(repo, "add", "main.txt")
+    _git(repo, "commit", "-q", "-m", "main commit")
+
+    seen_merge_args: list[tuple[str, ...]] = []
+    real_merge_git = web_actions._run_merge_git
+
+    def capture_merge(project, *args, timeout=web_actions._MERGE_TIMEOUT):
+        seen_merge_args.append(args)
+        return real_merge_git(project, *args, timeout=timeout)
+
+    monkeypatch.setattr(web_actions, "_run_merge_git", capture_merge)
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"], "target_branch": main,
+        "claim_commands": {},  # already verified during the earlier replay
+    })
+    assert code == 200, body
+    assert len(seen_merge_args) == 1
+    args = seen_merge_args[0]
+    assert ctx["head_sha"] in args and f"refs/heads/{ctx['branch']}" not in args
+    assert "--commit" in args and "--no-squash" in args and "-m" in args
+    assert ctx["branch"] in _git(repo, "log", "-1", "--format=%s")
+
+
+def test_approve_does_not_abort_foreign_merge_and_uses_repo_lock(tmp_path, monkeypatch):
+    ctx = _make_completed_mission(tmp_path, monkeypatch, file_name="app.txt", work_content="worker\n")
+    repo, root = ctx["repo"], ctx["root"]
+    # Make a separate branch with a conflicting edit for the foreign user merge.
+    _git(repo, "checkout", "-q", "-b", "foreign", ctx["base"])
+    (repo / "app.txt").write_text("foreign\n")
+    _git(repo, "add", "app.txt")
+    _git(repo, "commit", "-q", "-m", "foreign change")
+    foreign_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", ctx["main"])
+    (repo / "app.txt").write_text("main\n")
+    _git(repo, "add", "app.txt")
+    _git(repo, "commit", "-q", "-m", "main change")
+
+    # Holding the repo lock blocks approve with 409.
+    lock_path = web_actions._repo_merge_lock(repo)
+    with web_actions.exclusive(lock_path, "busy", wait=False):
+        code, body = web_actions.ACTIONS["/api/approve"](root, {
+            "mission": "m1", "role": "worker", "launch": ctx["launch"],
+            "head_sha": ctx["head_sha"], "claim_commands": {},
+        })
+        assert code == 409 and "another merge" in body["error"].lower()
+
+    # Start a conflicting foreign user merge just before approve's merge call.
+    real_git_proc = web_actions._git_proc
+    injected = {"done": False}
+
+    def inject_foreign_merge(cwd, *args):
+        if args and args[0] == "merge" and not injected["done"]:
+            injected["done"] = True
+            real_git_proc(repo, "merge", "--no-edit", foreign_sha)
+        return real_git_proc(cwd, *args)
+
+    monkeypatch.setattr(web_actions, "_git_proc", inject_foreign_merge)
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"], "claim_commands": {},
+    })
+    assert code == 409 and "different merge" in body["error"].lower()
+    assert _git(repo, "rev-parse", "MERGE_HEAD") == foreign_sha
+
+
+def test_request_changes_spawn_failure_leaves_worker_in_review(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    _worker_stub(bin_dir, "claude")
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        branch="m1/worker",
+        checklist=[{"id": "worker", "item": "Build app", "required": True}],
+    )
+    root, store = ctx["root"], ctx["store"]
+    # Tighten max_spawns to 1 so spawning worker-r2 fails.
+    store.append("m1", EventType.MISSION_PLAN, {"budget": {"max_spawns": 1}})
+    code, body = web_actions.ACTIONS["/api/request-changes"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"], "feedback": "Try again",
+    })
+    assert code == 400
+    assert not any(
+        ev.event_type is EventType.DECISION and ev.payload.get("result") == "changes_requested"
+        for ev in store.events("m1")
+    )
+    view = web.snapshot(root, "m1", None)
+    task = next(t for t in view["tasks"] if t["role"] == "worker")
+    assert task["lane"] == "review"
+
+    # Worker is still approvable after the failed request-changes.
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"], "claim_commands": {},
+    })
+    assert code == 200, body
+
+
+def test_approve_revision_supersedes_original_and_unblocks_finish(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    _worker_stub(bin_dir, "claude")
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        branch="m1/worker",
+        claims=[
+            {"claim_id": "c_nocmd", "summary": "no cmd", "verdict": "VERIFIED", "evidence": None},
+            {"claim_id": "c_inc", "summary": "unclear", "verdict": "INCONCLUSIVE", "evidence": None},
+        ],
+        checklist=[{"id": "worker", "item": "Build app", "required": True}],
+    )
+    root = ctx["root"]
+    # Directly approving a worker with commandless VERIFIED claim skips it and finish still blocks on G4.
+    code, body = web_actions.ACTIONS["/api/request-changes"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"], "feedback": "Fix claims",
+    })
+    assert code == 201 and body["role"] == "worker-r2"
+
+    for _ in range(50):
+        view = web.snapshot(root, "m1", None)
+        tasks = {t["id"]: t for t in view["tasks"]}
+        if tasks["worker-r2"]["state"] == "done":
+            break
+        time.sleep(0.15)
+    r2 = tasks["worker-r2"]
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker-r2", "launch": r2["launch"],
+        "head_sha": r2["branch_status"]["head_sha"], "claim_commands": {},
+    })
+    assert code == 200, body
+    assert any(e.event_type is EventType.CLAIM_SUPERSEDED and e.role == "worker"
+               for e in ctx["store"].events("m1"))
+
+    # Finish now passes both G2 and G4.
+    code, fin = web_actions.ACTIONS["/api/finish"](root, {"mission": "m1"})
+    assert code == 200, fin
+    assert fin["gates"]["G2"]["passed"] is True and fin["gates"]["G4"]["passed"] is True
+
+
+def test_request_changes_preserves_full_task_and_earlier_feedback(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    _worker_stub(bin_dir, "claude")
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
+    ctx = _make_completed_mission(tmp_path, monkeypatch, branch=None, checklist=[])
+    root, store = ctx["root"], ctx["store"]
+
+    # Without details.task and without a matching checklist item -> 409 refusing to lose the task.
+    code, body = web_actions.ACTIONS["/api/request-changes"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"], "feedback": "missing task",
+    })
+    assert code == 409 and "original task" in body["error"].lower()
+
+    # Spawn a worker normally (stores details.task) with NO matching checklist item, then request changes twice.
+    cli._git(ctx["repo"], "branch", "-f", "m1/lead-w", ctx["base"])
+    web_actions._run(web_actions._command(
+        root, "m1", "spawn", "--role-profile=scout", "--provider=anthropic", "--dispatch=headless",
+        "--", "lead-w", "Original task text 12345",
+    ))
+    store.append("m1", EventType.WORKER_COMPLETE, {"result": {
+        "role": "lead-w", "status": "PASS", "summary": "v1",
+        "claims": [], "artifacts": [], "blocked_reason": None,
+        "cost_usd": 0.1, "tokens_used": 10,
+    }}, "lead-w")
+    snap = web.snapshot(root, "m1", None)
+    lw = next(t for t in snap["tasks"] if t["role"] == "lead-w")
+    assert web_actions.ACTIONS["/api/request-changes"](root, {
+        "mission": "m1", "role": "lead-w", "launch": lw["launch"], "feedback": "First feedback 67890",
+    })[0] == 201
+
+    for _ in range(50):
+        snap = web.snapshot(root, "m1", None)
+        r2 = next((t for t in snap["tasks"] if t["role"] == "lead-w-r2"), None)
+        if r2 and r2["state"] == "done":
+            break
+        time.sleep(0.15)
+    assert r2 and r2["state"] == "done"
+
+    code, body = web_actions.ACTIONS["/api/request-changes"](root, {
+        "mission": "m1", "role": "lead-w-r2", "launch": r2["launch"], "feedback": "Second feedback ABCDE",
+    })
+    assert code == 201 and body["role"] == "lead-w-r3"
+    brief = (root / "m1" / "briefs" / "lead-w-r3.md").read_text()
+    assert "Original task text 12345" in brief
+    assert "First feedback 67890" in brief
+    assert "Second feedback ABCDE" in brief
+
+
+def test_verify_sigterm_kills_replay_orphans_and_scales_timeouts(tmp_path, monkeypatch):
+    claims = [
+        {"claim_id": f"c{i}", "summary": f"claim {i}", "verdict": "VERIFIED",
+         "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0}}
+        for i in range(5)
+    ]
+    ctx = _make_completed_mission(tmp_path, monkeypatch, claims=claims, g3_timeout=120.0)
+    root = ctx["root"]
+
+    # Check inner claim timeout scales for 2 batches x 2 sides inside outer timeout (180s).
+    captured_argv = []
+
+    def fake_run_json(argv, timeout=60):
+        captured_argv.append((argv, timeout))
+        return 0, {"ok": True, "results": []}
+
+    monkeypatch.setattr(web_actions, "_run_json", fake_run_json)
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"],
+        "claim_commands": {f"c{i}": "true" for i in range(5)},
+    })
+    assert code == 200, body
+    argv, outer_timeout = captured_argv[0]
+    inner_timeout = float(argv[argv.index("--timeout") + 1])
+    assert outer_timeout == 180.0
+    assert 2 * 2 * inner_timeout < outer_timeout
+
+    # Real SIGTERM test: replay fails fast on base and spawns a tagged sleeper on head.
+    pid_file = tmp_path / "sleeper.pid"
+    cmd = (
+        f"if grep -q change app.txt; then "
+        f"echo $$ > {pid_file}; exec sleep 600; "
+        f"else exit 1; fi"
+    )
+    sub2 = tmp_path / "sub2"
+    sub2.mkdir()
+    ctx2 = _make_completed_mission(
+        sub2, monkeypatch,
+        claims=[{"claim_id": "slow", "summary": "slow head", "verdict": "VERIFIED",
+                 "evidence": {"command": cmd, "mode": "REPLAY_VERIFIED", "exit_code": 0}}],
+    )
+    proc = subprocess.Popen(
+        web_actions._command(ctx2["root"], "m1", "verify", "--timeout", "120", "worker", "slow", cmd),
+        cwd=ctx2["repo"], start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(50):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.1)
+        assert pid_file.exists(), "head replay command did not start"
+        sleeper_pid = int(pid_file.read_text().strip())
+        spawn.kill_process_group(proc.pid)
+        proc.wait(timeout=5)
+        time.sleep(0.2)
+        with pytest.raises(ProcessLookupError):
+            os.kill(sleeper_pid, 0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if pid_file.exists() and pid_file.read_text().strip():
+            try:
+                os.kill(int(pid_file.read_text().strip()), 9)
+            except ProcessLookupError:
+                pass
+
+
+def test_approve_merge_options_no_commit_and_timeout_cleanup(tmp_path, monkeypatch):
+    ctx = _make_completed_mission(tmp_path, monkeypatch, file_name="worker_file.txt", work_content="added\n")
+    repo, root, main = ctx["repo"], ctx["root"], ctx["main"]
+    # Add non-ff commit on main and configure mergeOptions --no-commit.
+    (repo / "main_file.txt").write_text("main\n")
+    _git(repo, "add", "main_file.txt")
+    _git(repo, "commit", "-q", "-m", "main diverge")
+    main_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "config", f"branch.{main}.mergeOptions", "--no-commit")
+
+    # Slow pre-merge-commit hook + short timeout -> 409, clean MERGE_HEAD/index.lock/worker_file.txt,
+    # unrelated dirty file preserved.
+    hooks = repo / ".git" / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
+    hook = hooks / "pre-merge-commit"
+    hook.write_text("#!/bin/sh\nsleep 30\n")
+    hook.chmod(0o755)
+    (repo / "app.txt").write_text("unrelated user edit\n")
+    monkeypatch.setattr(web_actions, "_MERGE_TIMEOUT", 0.5)
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"], "claim_commands": {},
+    })
+    assert code == 409 and "timed out" in body["error"].lower()
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+    assert not (repo / ".git" / "index.lock").exists()
+    assert not (repo / "worker_file.txt").exists()
+    assert _git(repo, "rev-parse", "HEAD") == main_head
+    assert (repo / "app.txt").read_text() == "unrelated user edit\n"
+    _git(repo, "checkout", "-q", "--", "app.txt")
+    hook.unlink()
+
+    # Fake merge returning exit 0 without moving HEAD -> 409, nothing approved or resolved.
+    monkeypatch.setattr(web_actions, "_MERGE_TIMEOUT", 60.0)
+    monkeypatch.setattr(web_actions, "_run_merge_git",
+                        lambda *a, **kw: (subprocess.CompletedProcess(["git"], 0, "", ""), False))
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"], "claim_commands": {},
+    })
+    assert code == 409 and "did not create a commit" in body["error"].lower()
+    assert not any(ev.event_type is EventType.DECISION for ev in ctx["store"].events("m1"))
+
+    # With mergeOptions --no-commit still set, real merge passes --commit --no-squash and commits!
+    monkeypatch.undo()
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": ctx["head_sha"], "claim_commands": {},
+    })
+    assert code == 200, body
+    assert body["merged_sha"] and body["merged_sha"] != main_head
+    assert cli._git(repo, "merge-base", "--is-ancestor", ctx["head_sha"], "HEAD", check=False).returncode == 0
+
+
+def test_approve_retry_after_revision_resolve_failure_and_keeps_merge_evidence(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    _worker_stub(bin_dir, "claude")
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        branch="m1/worker",
+        checklist=[{"id": "worker", "item": "Original item", "required": True}],
+    )
+    root, store = ctx["root"], ctx["store"]
+    code, body = web_actions.ACTIONS["/api/request-changes"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"], "feedback": "Add claim",
+    })
+    assert code == 201
+    # Complete worker-r2 manually with one claim so we can fail after replay+merge before resolve.
+    store.append("m1", EventType.WORKER_COMPLETE, {"result": {
+        "role": "worker-r2", "status": "PASS", "summary": "r2",
+        "claims": [{"claim_id": "rc1", "summary": "verified", "verdict": "VERIFIED",
+                    "evidence": {"command": "grep -q change app.txt", "mode": "REPLAY_VERIFIED", "exit_code": 0}}],
+        "artifacts": ["app.txt"], "blocked_reason": None, "cost_usd": 0.1, "tokens_used": 10,
+    }}, "worker-r2")
+    r2_task = next(t for t in web.snapshot(root, "m1", None)["tasks"] if t["role"] == "worker-r2")
+
+    real_run = web_actions._run
+    calls = {"resolve": 0}
+
+    def fail_resolve(argv, timeout=60):
+        if len(argv) > 3 and argv[3] == "resolve":
+            calls["resolve"] += 1
+            if calls["resolve"] == 1:
+                raise ValueError("boom resolve")
+        return real_run(argv, timeout=timeout)
+
+    monkeypatch.setattr(web_actions, "_run", fail_resolve)
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker-r2", "launch": r2_task["launch"],
+        "head_sha": r2_task["branch_status"]["head_sha"],
+        "claim_commands": {"rc1": "grep -q change app.txt"},
+    })
+    assert code == 400 and "boom resolve" in body["error"]
+    merged_head = _git(ctx["repo"], "rev-parse", "HEAD")
+
+    # Retry succeeds, resolves original item, and records decision mentioning merge commit + replayed claim.
+    monkeypatch.setattr(web_actions, "_run", real_run)
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker-r2", "launch": r2_task["launch"],
+        "head_sha": r2_task["branch_status"]["head_sha"],
+        "claim_commands": {},
+    })
+    assert code == 200, body
+    assert body["merged_sha"] is None
+    assert "worker" in body["resolved"]
+    approved_ev = next(
+        ev for ev in reversed(store.events("m1"))
+        if ev.event_type is EventType.DECISION and ev.role == "worker-r2" and ev.payload.get("result") == "approved"
+    )
+    assert merged_head in approved_ev.payload["evidence"]
+    assert "rc1" in approved_ev.payload["evidence"]
+
+
+def test_request_changes_keeps_profile_effort_and_rejects_dirty_worktree(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    _worker_stub(bin_dir, "pi")
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
+    ctx = _make_completed_mission(tmp_path, monkeypatch, branch=None)
+    root, repo, store = ctx["root"], ctx["repo"], ctx["store"]
+
+    # Spawn a pi worker with role_profile="worker" (high effort in bundled config).
+    web_actions._run(web_actions._command(
+        root, "m1", "spawn", "--role-profile=worker", "--provider=pi", "--write", "--dispatch=headless",
+        "--", "pi-impl", "Implement feature",
+    ))
+    store.append("m1", EventType.WORKER_COMPLETE, {"result": {
+        "role": "pi-impl", "status": "PASS", "summary": "done",
+        "claims": [], "artifacts": [], "blocked_reason": None, "cost_usd": 0.1, "tokens_used": 10,
+    }}, "pi-impl")
+    pw = next(t for t in web.snapshot(root, "m1", None)["tasks"] if t["role"] == "pi-impl")
+    orig_spawn = next(
+        ev for ev in reversed(store.events("m1"))
+        if ev.event_type is EventType.WORKER_SPAWNING and ev.role == "pi-impl"
+    )
+    wt = Path(orig_spawn.payload["work_dir"])
+
+    # Uncommitted file in worker worktree -> 409.
+    (wt / "uncommitted.txt").write_text("wip\n")
+    code, body = web_actions.ACTIONS["/api/request-changes"](root, {
+        "mission": "m1", "role": "pi-impl", "launch": pw["launch"], "feedback": "polish",
+    })
+    assert code == 409 and "uncommitted" in body["error"].lower()
+    (wt / "uncommitted.txt").unlink()
+
+    code, body = web_actions.ACTIONS["/api/request-changes"](root, {
+        "mission": "m1", "role": "pi-impl", "launch": pw["launch"], "feedback": "polish",
+    })
+    assert code == 201 and body["role"] == "pi-impl-r2"
+    r2_spawn = next(
+        ev for ev in reversed(store.events("m1"))
+        if ev.event_type is EventType.WORKER_SPAWNING and ev.role == "pi-impl-r2"
+    )
+    orig_spawn = next(
+        ev for ev in reversed(store.events("m1"))
+        if ev.event_type is EventType.WORKER_SPAWNING and ev.role == "pi-impl"
+    )
+    assert r2_spawn.payload["role_profile"] == "worker"
+    assert r2_spawn.payload["effort"] == orig_spawn.payload["effort"]
+
+
+def test_start_timeout_rollback_and_aborted_decision(tmp_path, monkeypatch):
+    assert web_actions._START_SPAWN_TIMEOUT > 120
+    bin_dir = tmp_path / "bin"
+    _worker_stub(bin_dir, "claude")
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
+    repo, _, _ = _init_repo(tmp_path / "repo")
+    root = repo / ".agent-swarm"
+    real_run = web_actions._run
+
+    def fail_spawn(argv, timeout=60):
+        if len(argv) > 3 and argv[3] == "spawn":
+            raise ValueError("spawn failed")
+        return real_run(argv, timeout=timeout)
+
+    monkeypatch.setattr(web_actions, "_run", fail_spawn)
+    with pytest.raises(web_actions.ActionError) as exc_info:
+        web_actions.launch(root, {
+            "objective": "fail wave", "done": "done",
+            "workers": [{"role": "w1", "task": "t", "profile": "scout", "provider": "anthropic", "write": False}],
+        })
+    assert exc_info.value.status == 400
+    missions = [e.mission_id for e in LedgerStore(root).events()]
+    assert missions
+    assert web.snapshot(root, missions[0], None)["aborted"] is True
+
+    # Leftover base worktree with no mission recorded in ledger is removed by abort_launch.
+    wt_root = cli._worktree_root(web_actions._config_for(root))
+    assert wt_root is not None
+    orphan_base = wt_root / "orphan-mission" / "base"
+    _git(repo, "worktree", "add", "-f", "--detach", str(orphan_base), "HEAD")
+    assert orphan_base.exists()
+    web_actions.abort_launch(root, "orphan-mission", "start timed out")
+    assert not orphan_base.exists()
+
+
+def test_approve_does_not_resolve_other_roles_checklist_item(tmp_path, monkeypatch):
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        role="worker-b",
+        branch=None,
+        claims=[{"claim_id": "c1", "summary": "unclear", "verdict": "INCONCLUSIVE", "evidence": None}],
+        checklist=[{"id": "item-a", "role": "worker-a", "claim_id": "c1", "item": "Worker A item", "required": True}],
+    )
+    code, body = web_actions.ACTIONS["/api/approve"](ctx["root"], {
+        "mission": "m1", "role": "worker-b", "launch": ctx["launch"],
+        "head_sha": None, "claim_commands": {},
+    })
+    assert code == 200, body
+    assert body["resolved"] == []
+    item_a = next(c for c in web.snapshot(ctx["root"], "m1", None)["checks"] if c["id"] == "item-a")
+    assert item_a["resolved"] is False
+
+
+def test_deleted_merged_branch_approve_and_request_changes(tmp_path, monkeypatch):
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        claims=[{
+            "claim_id": "c1", "summary": "merged", "verdict": "VERIFIED",
+            "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0, "head_sha": None},
+        }],
+    )
+    root, repo, store = ctx["root"], ctx["repo"], ctx["store"]
+    # Record a CLAIM_VERIFIED carrying the real head_sha, then merge and delete the branch manually.
+    store.append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "c1", "verdict": "VERIFIED",
+        "evidence": {"command": "true", "mode": "REPLAY_VERIFIED", "exit_code": 0, "head_sha": ctx["head_sha"]},
+    }, "worker")
+    _git(repo, "merge", "--no-edit", f"refs/heads/{ctx['branch']}")
+    _git(repo, "worktree", "remove", "--force", str(ctx["work_dir"]))
+    _git(repo, "branch", "-D", ctx["branch"])
+
+    # request-changes on deleted branch gives clear 409 mentioning `asw decide`.
+    code, body = web_actions.ACTIONS["/api/request-changes"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"], "feedback": "more",
+    })
+    assert code == 409 and "asw decide" in body["error"]
+
+    # approve with head_sha=None finds last recorded head_sha, confirms ancestry, and approves!
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": None, "claim_commands": {},
+    })
+    assert code == 200, body
+
+    # Unmerged deleted branch with no recorded ancestor returns 409 mentioning `asw decide`.
+    unmerged_dir = tmp_path / "unmerged"
+    unmerged_dir.mkdir()
+    ctx2 = _make_completed_mission(unmerged_dir, monkeypatch, claims=[])
+    _git(ctx2["repo"], "worktree", "remove", "--force", str(ctx2["work_dir"]))
+    _git(ctx2["repo"], "branch", "-D", ctx2["branch"])
+    code, body = web_actions.ACTIONS["/api/approve"](ctx2["root"], {
+        "mission": "m1", "role": "worker", "launch": ctx2["launch"],
+        "head_sha": None, "claim_commands": {},
+    })
+    assert code == 409 and "asw decide" in body["error"]
+

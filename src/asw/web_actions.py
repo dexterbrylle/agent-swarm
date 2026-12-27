@@ -9,18 +9,20 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import stat
 import threading
 from contextlib import ExitStack
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
 from asw import cli, resources, spawn
-from asw.evidence import claim_key, replayed_claims
+from asw.evidence import claim_key, replayed_claims, superseded_claims
 from asw.fsutil import open_private_exclusive, private_mkdir, write_private_text
 from asw.logfilter import start_filtered
+from asw.ownership import exclusive
 from asw.policy import build_worker_policy, env_policy_from_config, git_helper_env, worker_env
 from asw.redact import (
     REDACTED_SECRET,
@@ -37,6 +39,15 @@ from asw.watch_log import worker_log_mtime
 LEAD_PROVIDERS = {"claude": "anthropic", "codex": "openai", "agy": "google", "pi": "pi"}
 _BUDGET_KEYS = ("max_spawns", "max_usd", "max_tokens", "max_waves", "wall_timeout_s")
 _REVISION_RE = re.compile(r"^(.+)-r([2-9]|[1-9]\d+)$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_START_SPAWN_TIMEOUT = 240.0
+_MERGE_TIMEOUT = 600.0
+_IGNORED_CACHE_PARTS = frozenset({
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".tox", ".nox", ".venv", "venv", "node_modules", ".cache", ".next",
+})
+_IGNORED_CACHE_FILES = frozenset({".DS_Store", ".coverage"})
+_IGNORED_CACHE_SUFFIXES = (".pyc", ".pyo", ".pyd")
 _IN_PROGRESS_GIT_MARKERS = (
     "MERGE_HEAD",
     "REBASE_HEAD",
@@ -201,8 +212,19 @@ def _checklist_rows(state: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def _role_item_rows(checklist_rows: list[dict[str, Any]], role: str, claim_ids: set[str]) -> list[dict[str, Any]]:
-    return [row for row in checklist_rows if row["id"] == role or (row["claim_id"] and row["claim_id"] in claim_ids)]
+def _role_item_rows(
+    checklist_rows: list[dict[str, Any]],
+    role: str,
+    claim_ids: set[str],
+    *,
+    allowed_roles: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    permitted = {role} if allowed_roles is None else ({role} | allowed_roles)
+    return [
+        row for row in checklist_rows
+        if (row["role"] is None or row["role"] in permitted)
+        and (row["id"] == role or (row["claim_id"] and row["claim_id"] in claim_ids))
+    ]
 
 
 def _is_aborted(events: list[Any]) -> tuple[bool, str | None]:
@@ -617,6 +639,52 @@ def _common_start_inputs(data: Mapping[str, Any]) -> tuple[str, str, str | None,
 # --- /api/start -------------------------------------------------------------
 
 
+def abort_launch(root: Path, mission: str, reason: str) -> None:
+    """Abort a failed launch: reap & record aborted if in the ledger, else clean up its base worktree."""
+    root = Path(root)
+    safe_reason = redact_text(str(reason)) or "Launch failed."
+    has_mission = False
+    if (root / DB_NAME).is_file():
+        try:
+            has_mission = bool(LedgerStore(root).events(mission))
+        except (OSError, ValueError):
+            has_mission = False
+    if has_mission:
+        _run(_command(root, mission, "reap", "--abort", f"--reason={safe_reason}"), timeout=_START_SPAWN_TIMEOUT)
+        _run(_command(
+            root, mission, "decide",
+            "--role=lead", "--what=mission aborted", f"--why={safe_reason}",
+            "--evidence=", "--result=aborted",
+        ))
+        return
+    # Mission was never committed (e.g. `asw start` timed out while creating the base worktree).
+    try:
+        wt_root = cli._worktree_root(_config_for(root))
+    except (OSError, ValueError):
+        wt_root = None
+    if wt_root is None:
+        return
+    project = project_dir(root)
+    mission_root = wt_root / mission
+    base_dir = mission_root / "base"
+    if mission_root.is_symlink() or base_dir.is_symlink():
+        return
+    try:
+        if not base_dir.resolve().is_relative_to(wt_root.resolve()):
+            return
+    except OSError:
+        return
+    if base_dir.exists() and cli.git_toplevel(project) is not None:
+        _git_proc(project, "worktree", "remove", "--force", str(base_dir))
+        _git_proc(project, "worktree", "prune")
+    if base_dir.is_dir():
+        shutil.rmtree(base_dir, ignore_errors=True)
+    try:
+        mission_root.rmdir()
+    except OSError:
+        pass
+
+
 def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
     base = project_dir(root)
     objective, done, test, held_out, budget_flags = _common_start_inputs(data)
@@ -663,11 +731,22 @@ def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
         start_args += [f"--held-out={path}"]
     start_args += budget_flags
     start_args += ["--", objective]
-    _run(_command(root, mission, "start", *start_args))
+    try:
+        _run(_command(root, mission, "start", *start_args), timeout=_START_SPAWN_TIMEOUT)
+    except (ValueError, OSError) as exc:
+        detail = redact_text(str(exc))
+        try:
+            abort_launch(root, mission, f"Start failed: {detail}")
+        except (ValueError, OSError) as abort_exc:
+            raise ActionError(
+                f"Mission start failed, and rollback failed: {redact_text(str(abort_exc))}",
+                status=400, errors=[detail],
+            ) from abort_exc
+        raise ActionError(f"Mission start failed: {detail}", status=400, errors=[detail]) from exc
     errors, launched = [], 0
     for role, args in commands:
         try:
-            _run(_command(root, mission, "spawn", *args))
+            _run(_command(root, mission, "spawn", *args), timeout=_START_SPAWN_TIMEOUT)
             launched += 1
             # Collectors survive closing the page or stopping the dashboard.
             _start_collector(root, mission, role)
@@ -675,7 +754,7 @@ def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
             errors.append(f"{role}: {redact_text(str(exc))}")
     if not launched:
         try:
-            _run(_command(root, mission, "reap", "--abort", "--reason=Every worker failed to start."))
+            abort_launch(root, mission, "Every worker failed to start.")
         except (ValueError, OSError) as exc:
             raise ActionError(
                 f"Every worker failed to start, and rollback failed: {redact_text(str(exc))}",
@@ -860,6 +939,243 @@ def _start_action(root: Path, data: dict) -> tuple[int, dict]:
         return 400, {"error": redact_text(str(exc))}
 
 
+_DEFAULT_GIT_PROC = _git_proc
+
+
+def _is_ignored_cache(path: str) -> bool:
+    posix = PurePosixPath(path)
+    if _IGNORED_CACHE_PARTS.intersection(posix.parts):
+        return True
+    name = posix.name
+    return name in _IGNORED_CACHE_FILES or name.endswith(_IGNORED_CACHE_SUFFIXES)
+
+
+def _worktree_dirty_status(cwd: Path, role: str) -> bool:
+    """Fail closed: missing directory or failed git status raises 409."""
+    if not cwd.is_dir():
+        raise ActionError(f"Worker worktree for {role} is missing.", status=409)
+    proc = _git_proc(cwd, "status", "--porcelain=v1", "-z")
+    if proc is None or proc.returncode != 0:
+        raise ActionError(f"Could not read git status for worker worktree {role}.", status=409)
+    return bool(proc.stdout)
+
+
+def _check_worktree_for_replay(cwd: Path, branch_ref: str, head_sha: str, role: str) -> None:
+    """Require worktree HEAD to match the recorded branch tip, clean, with no non-cache ignored files."""
+    if not cwd.is_dir():
+        raise ActionError(f"Worker worktree for {role} is missing.", status=409)
+    wt_head = _git_text(cwd, "rev-parse", "--verify", "--quiet", "HEAD")
+    if wt_head != head_sha:
+        raise ActionError(
+            f"Worker worktree HEAD for {role} does not match recorded branch commit {head_sha[:12]}.",
+            status=409,
+        )
+    wt_branch = _git_text(cwd, "symbolic-ref", "--quiet", "HEAD")
+    if wt_branch != branch_ref:
+        raise ActionError(
+            f"Worker worktree for {role} is not on recorded branch {branch_ref}.",
+            status=409,
+        )
+    if _worktree_dirty_status(cwd, role):
+        raise ActionError(f"Worker worktree for {role} has uncommitted changes.", status=409)
+    ignored_proc = _git_proc(cwd, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+    if ignored_proc is None or ignored_proc.returncode != 0:
+        raise ActionError(f"Could not check ignored files in worker worktree {role}.", status=409)
+    ignored = sorted(
+        path for path in ignored_proc.stdout.split("\0")
+        if path and not _is_ignored_cache(path)
+    )
+    if ignored:
+        raise ActionError(
+            f"Worker worktree for {role} has ignored files that may affect replay: "
+            + ", ".join(redact_text(p) for p in ignored[:10]),
+            status=409,
+            ignored_files=[redact_text(p) for p in ignored[:50]],
+        )
+
+
+def _repo_merge_lock(project: Path) -> Path:
+    common = _git_text(project, "rev-parse", "--git-common-dir")
+    if common:
+        common_path = Path(common)
+        if not common_path.is_absolute():
+            common_path = project / common_path
+        return common_path.resolve() / "asw" / "merge.lock"
+    return project.resolve() / ".git" / "asw" / "merge.lock"
+
+
+def _last_recorded_head_sha(ctx: dict[str, Any], events: list[Any], role: str) -> str | None:
+    candidates: list[str] = []
+    for ev in reversed(events):
+        if ev.role != role or not isinstance(ev.payload, dict):
+            continue
+        if ev.event_type is EventType.CLAIM_VERIFIED:
+            evidence = ev.payload.get("evidence")
+            sha = evidence.get("head_sha") if isinstance(evidence, dict) else None
+            if isinstance(sha, str) and _COMMIT_SHA_RE.fullmatch(sha.strip()):
+                candidates.append(sha.strip())
+        elif ev.event_type is EventType.WORKER_COMPLETE:
+            result = ev.payload.get("result")
+            claims = result.get("claims", []) if isinstance(result, dict) else []
+            if isinstance(claims, list):
+                for claim in reversed(claims):
+                    if not isinstance(claim, dict):
+                        continue
+                    evidence = claim.get("evidence")
+                    sha = evidence.get("head_sha") if isinstance(evidence, dict) else None
+                    if isinstance(sha, str) and _COMMIT_SHA_RE.fullmatch(sha.strip()):
+                        candidates.append(sha.strip())
+    det_sha = ctx["details"].get("head_sha")
+    if isinstance(det_sha, str) and _COMMIT_SHA_RE.fullmatch(det_sha.strip()):
+        candidates.append(det_sha.strip())
+    return candidates[0] if candidates else None
+
+
+def _is_ancestor_of(project: Path, commit_sha: str, target_ref: str) -> str | None:
+    resolved = _git_text(project, "rev-parse", "--verify", "--quiet", f"{commit_sha}^{{commit}}")
+    if not resolved:
+        return None
+    anc = _git_proc(project, "merge-base", "--is-ancestor", resolved, target_ref)
+    return resolved if anc is not None and anc.returncode == 0 else None
+
+
+def _find_merge_commit(project: Path, head_sha: str) -> str | None:
+    current = _git_text(project, "rev-parse", "--verify", "--quiet", "HEAD")
+    if current == head_sha:
+        return head_sha
+    merges = _git_text(project, "rev-list", "--merges", "--ancestry-path", "--first-parent", f"{head_sha}..HEAD")
+    if merges:
+        lines = [line.strip() for line in merges.splitlines() if line.strip()]
+        if lines:
+            return lines[-1]
+    return head_sha
+
+
+def _run_merge_git(
+    project: Path, *args: str, timeout: float = _MERGE_TIMEOUT,
+) -> tuple[subprocess.CompletedProcess[str] | None, bool]:
+    """Run git merge with a generous timeout and graceful SIGTERM before SIGKILL."""
+    if _git_proc is not _DEFAULT_GIT_PROC:
+        return _git_proc(project, *args), False
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(project), *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True, env=cli.git_helper_env(),
+        )
+    except OSError:
+        return None, False
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            if proc.pid > 1 and proc.pid != os.getpgrp():
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                if proc.pid > 1 and proc.pid != os.getpgrp():
+                    spawn.kill_process_group(proc.pid)
+                else:
+                    proc.kill()
+            except (OSError, ValueError, RuntimeError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        return None, True
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), False
+
+
+def _restore_merge_files(project: Path, merge_files: set[str]) -> None:
+    """Restore only paths touched by an interrupted merge, leaving unrelated edits untouched."""
+    for path in sorted(merge_files):
+        in_head = _git_proc(project, "cat-file", "-e", f"HEAD:{path}")
+        if in_head is not None and in_head.returncode == 0:
+            _git_proc(project, "checkout", "HEAD", "--", path)
+        else:
+            _git_proc(project, "rm", "-f", "--ignore-unmatch", "--", path)
+
+
+def _abort_our_merge(
+    project: Path,
+    head_sha: str,
+    pre_merge_head: str,
+    *,
+    timed_out: bool = False,
+    merge_files: set[str] = frozenset(),
+) -> tuple[bool, bool, list[str]]:
+    """Abort only when MERGE_HEAD equals head_sha and HEAD equals pre_merge_head.
+
+    Returns ``(aborted_ours, foreign_merge_present, conflicts)``.
+    """
+    merge_head = _git_text(project, "rev-parse", "--verify", "--quiet", "MERGE_HEAD")
+    current_head = _git_text(project, "rev-parse", "--verify", "--quiet", "HEAD")
+    if merge_head is not None:
+        if merge_head == head_sha and current_head == pre_merge_head:
+            conflicts = [
+                path for path in (_git_text(project, "diff", "--name-only", "--diff-filter=U", "-z") or "").split("\0")
+                if path
+            ]
+            abort_proc = _git_proc(project, "merge", "--abort")
+            aborted = abort_proc is not None and abort_proc.returncode == 0
+            return aborted, False, conflicts
+        return False, True, []
+    if timed_out and current_head == pre_merge_head and merge_files:
+        _restore_merge_files(project, merge_files)
+    return False, False, []
+
+
+def _decision_settlement(ctx: dict[str, Any]) -> tuple[bool, bool]:
+    """Return ``(has_decision, is_approved)`` for decisions after the worker's latest completion."""
+    complete_ev = ctx["complete_ev"]
+    completion_seq = complete_ev.seq if complete_ev else 0
+    decisions_after = [
+        ev for ev in ctx["rev"]
+        if ev.event_type is EventType.DECISION and ev.seq > completion_seq
+        and isinstance(ev.payload, dict)
+        and ev.payload.get("result") in ("approved", "changes_requested")
+    ]
+    if not decisions_after:
+        return False, False
+    latest = max(decisions_after, key=lambda ev: ev.seq)
+    return True, latest.payload.get("result") == "approved"
+
+
+def _un_superseded_ancestors(
+    events: list[Any], state: Any, role: str, superseded: set[str],
+) -> list[str]:
+    out: list[str] = []
+    for ancestor in _revision_ancestors(events, role):
+        if ancestor not in state.workers:
+            continue
+        actx = _worker_context(state.mission_id, state, events, ancestor)
+        if actx["complete_ev"] is None:
+            continue
+        if any(key not in superseded for key, _, _ in actx["claims"]):
+            out.append(ancestor)
+    return out
+
+
+def _supersede_ancestors(
+    root: Path, mission: str, role: str, why: str, ancestors: list[str],
+) -> None:
+    for ancestor in ancestors:
+        _run(_command(
+            root, mission, "supersede", ancestor,
+            f"--by={role}", f"--why={why}",
+        ))
+
+
 def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     mission = validate_mission_id(_field(data, "mission"))
     role = validate_role(_field(data, "role"))
@@ -872,6 +1188,15 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     if isinstance(expected_head_sha, str):
         refuse_secret("head_sha", expected_head_sha)
         expected_head_sha = expected_head_sha.strip()
+    expected_target_branch = data.get("target_branch")
+    if expected_target_branch is not None and (
+        not isinstance(expected_target_branch, str) or not expected_target_branch.strip()
+        or "\0" in expected_target_branch
+    ):
+        raise ValueError("Enter a valid target_branch.")
+    if isinstance(expected_target_branch, str):
+        refuse_secret("target_branch", expected_target_branch)
+        expected_target_branch = expected_target_branch.strip()
     claim_commands = data.get("claim_commands", {})
     if not isinstance(claim_commands, dict):
         raise ValueError("claim_commands must be an object.")
@@ -890,22 +1215,50 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
         raise ValueError(f"Unknown role: {role}")
     clean, _, _ = _clean_for(state, events)
     replayed = replayed_claims(events)
+    superseded = superseded_claims(events)
     ctx = _worker_context(mission, state, events, role)
     if ctx["raw_state"] != "COMPLETED":
         raise ActionError(f"Worker {role} is not completed.", status=409)
-    checklist_rows = _checklist_rows(state)
-    item_rows = _role_item_rows(checklist_rows, role, ctx["claim_ids"])
     project = project_dir(root)
     base_sha = state.defaults.get("base_sha") if isinstance(state.defaults.get("base_sha"), str) else None
     branch_status = _branch_status(project, base_sha, state.workers[role], clean)
-    settled, approved, _ = _completed_settlement(role, ctx, item_rows, replayed, branch_status)
-    if settled:
-        msg = f"Worker {role} is already approved." if approved else f"Worker {role} is already settled."
-        raise ActionError(msg, status=409)
+    has_decision, is_approved = _decision_settlement(ctx)
+    if has_decision:
+        if not is_approved:
+            raise ActionError(f"Worker {role} is already settled.", status=409)
+        pending_supersede = _un_superseded_ancestors(events, state, role, superseded)
+        if not pending_supersede:
+            raise ActionError(f"Worker {role} is already approved.", status=409)
+        _supersede_ancestors(root, mission, role, why, pending_supersede)
+        return 200, {
+            "ok": True,
+            "merged_sha": None,
+            "verified": [],
+            "skipped_claims": [],
+            "resolved": [],
+        }
     if expected_launch != ctx["launch"]:
         raise ActionError("Worker launch changed; refresh and try again.", status=409)
+
+    saved_target_branch = _target_branch(project)
+    if expected_target_branch is not None and expected_target_branch != saved_target_branch:
+        raise ActionError("Target branch changed; refresh and try again.", status=409)
+
+    deleted_merged_sha: str | None = None
     head_sha = branch_status["head_sha"] if branch_status is not None else None
-    if expected_head_sha != head_sha:
+    if branch_status is not None and branch_status["head_sha"] is None and not branch_status["merged"]:
+        target_ref = f"refs/heads/{saved_target_branch}" if saved_target_branch else "HEAD"
+        candidate = expected_head_sha or _last_recorded_head_sha(ctx, events, role)
+        if candidate and _COMMIT_SHA_RE.fullmatch(candidate):
+            deleted_merged_sha = _is_ancestor_of(project, candidate, target_ref)
+        if deleted_merged_sha is None:
+            raise ActionError(
+                "The recorded worker branch was deleted and cannot be verified as merged; "
+                "record a decision with `asw decide`.",
+                status=409,
+            )
+        head_sha = deleted_merged_sha
+    elif expected_head_sha != head_sha:
         raise ActionError("Worker branch changed; refresh and try again.", status=409)
 
     worker_claims = {cid: (key, claim) for key, cid, claim in ctx["claims"]}
@@ -924,7 +1277,7 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
 
     skipped_claims: list[str] = []
     for key, cid, claim in ctx["claims"]:
-        if claim.verdict.value != "VERIFIED" or key in replayed:
+        if claim.verdict.value != "VERIFIED" or key in replayed or key in superseded:
             continue
         raw_cmd = claim.evidence.command if claim.evidence is not None else None
         if isinstance(raw_cmd, str) and raw_cmd.strip():
@@ -959,28 +1312,32 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
 
     raw_branch = ctx["details"].get("branch")
     branch_ref = _branch_ref(raw_branch)
-    needs_merge = branch_status is not None and not branch_status["merged"]
+    work_dir_raw = ctx["details"].get("work_dir")
+    work_dir = Path(work_dir_raw) if isinstance(work_dir_raw, str) and work_dir_raw else None
+    needs_merge = (
+        branch_status is not None and not branch_status["merged"] and deleted_merged_sha is None
+    )
     if needs_merge:
         if branch_ref is None or head_sha is None:
             raise ActionError("The recorded worker branch is missing or invalid.", status=409)
         if cli.git_toplevel(project) is None:
             raise ActionError("This project is not a Git repository.", status=409)
-        if branch_status["dirty"]:
-            raise ActionError(f"Worker worktree for {role} has uncommitted changes.", status=409)
-        target_branch = _target_branch(project)
-        if target_branch is None:
+        if work_dir is None:
+            raise ActionError(f"Worker worktree for {role} is missing.", status=409)
+        _check_worktree_for_replay(work_dir, branch_ref, head_sha, role)
+        if saved_target_branch is None:
             raise ActionError("Cannot merge into a detached HEAD. Check out a branch first.", status=409)
-        target_ref = f"refs/heads/{target_branch}"
+        target_ref = f"refs/heads/{saved_target_branch}"
         if _git_in_progress(project):
             raise ActionError(
                 "A merge, rebase, or cherry-pick is already in progress in the repository.",
                 status=409,
             )
-        merge_base = _git_text(project, "merge-base", target_ref, branch_ref)
+        merge_base = _git_text(project, "merge-base", target_ref, head_sha)
         if not merge_base:
             raise ActionError("Cannot find a common ancestor for this worker branch.", status=409)
         merge_files = {
-            path for path in (_git_text(project, "diff", "--name-only", "-z", f"{merge_base}...{branch_ref}", "--") or "").split("\0")
+            path for path in (_git_text(project, "diff", "--name-only", "-z", f"{merge_base}...{head_sha}", "--") or "").split("\0")
             if path
         }
         dirty_staged = (_git_text(project, "diff", "--name-only", "-z", "--cached") or "").split("\0")
@@ -996,8 +1353,10 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     verified_ids: list[str] = []
     if normalized_commands:
         timeout = _verify_timeout(state)
-        claim_timeout = max(120.0, timeout - 60.0)
         claim_ids_sorted = sorted(normalized_commands)
+        batches = max(1, (len(claim_ids_sorted) + 3) // 4)
+        inner_budget = max(1.0, timeout - min(30.0, timeout * 0.25))
+        claim_timeout = max(0.5, inner_budget / (2.0 * batches))
         claim_flags = [
             f"--claim={json.dumps({'role': role, 'claim_id': cid, 'command': normalized_commands[cid]})}"
             for cid in claim_ids_sorted
@@ -1039,66 +1398,147 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     ctx_after = _worker_context(mission, state, events, role)
     if ctx_after["launch"] != expected_launch:
         raise ActionError("Worker was relaunched during verification; refresh and try again.", status=409)
+    target_after_replay = _target_branch(project)
+    if target_after_replay != saved_target_branch or (
+        expected_target_branch is not None and target_after_replay != expected_target_branch
+    ):
+        raise ActionError("Target branch changed during verification; refresh and try again.", status=409)
     branch_status_after = _branch_status(project, base_sha, state.workers[role], clean)
-    needs_merge = branch_status_after is not None and not branch_status_after["merged"]
-    if needs_merge:
-        if branch_ref is None:
-            raise ActionError("The recorded worker branch is missing or invalid.", status=409)
-        head_after = branch_status_after["head_sha"]
-        if head_after != head_sha:
-            raise ActionError("Worker branch changed during verification; refresh and try again.", status=409)
-        if branch_status_after["dirty"]:
-            raise ActionError(f"Worker worktree for {role} has uncommitted changes.", status=409)
-        if _target_branch(project) is None:
-            raise ActionError("Cannot merge into a detached HEAD. Check out a branch first.", status=409)
-        if _git_in_progress(project):
-            raise ActionError(
-                "A merge, rebase, or cherry-pick is already in progress in the repository.",
-                status=409,
-            )
+    needs_merge = (
+        branch_status_after is not None and not branch_status_after["merged"] and deleted_merged_sha is None
+    )
 
     merged_sha: str | None = None
-    if needs_merge and branch_ref is not None:
-        merge_proc = _git_proc(project, "merge", "--no-edit", branch_ref)
-        if merge_proc is None or merge_proc.returncode != 0:
-            # Only abort when this request started a merge (we checked _git_in_progress right above).
-            conflicts: list[str] = []
-            if _git_path_exists(project, "MERGE_HEAD"):
-                conflicts = [
-                    path for path in (_git_text(project, "diff", "--name-only", "--diff-filter=U", "-z") or "").split("\0")
-                    if path
-                ]
-                _git_proc(project, "merge", "--abort")
-            if conflicts:
-                return 409, {"error": "Merge conflict; the merge was aborted.", "conflicts": conflicts}
-            detail = ""
-            if merge_proc is not None:
-                detail = redact_text((merge_proc.stderr or merge_proc.stdout or "").strip())
-            return 409, {
-                "error": detail or "Merge failed; no commit was created.",
-                "conflicts": [],
-            }
-        merged_sha = _git_text(project, "rev-parse", "HEAD")
+    if needs_merge:
+        if branch_ref is None or head_sha is None:
+            raise ActionError("The recorded worker branch is missing or invalid.", status=409)
+        if work_dir is None:
+            raise ActionError(f"Worker worktree for {role} is missing.", status=409)
+        try:
+            lock_cm = exclusive(
+                _repo_merge_lock(project),
+                "Another merge is in progress for this repository.",
+                wait=False,
+            )
+            with lock_cm:
+                target_locked = _target_branch(project)
+                if target_locked is None:
+                    raise ActionError("Cannot merge into a detached HEAD. Check out a branch first.", status=409)
+                if target_locked != saved_target_branch or (
+                    expected_target_branch is not None and target_locked != expected_target_branch
+                ):
+                    raise ActionError("Target branch changed during verification; refresh and try again.", status=409)
+                branch_locked = _branch_status(project, base_sha, state.workers[role], clean)
+                if branch_locked is None or branch_locked["head_sha"] != head_sha:
+                    raise ActionError("Worker branch changed during verification; refresh and try again.", status=409)
+                if not branch_locked["merged"]:
+                    _check_worktree_for_replay(work_dir, branch_ref, head_sha, role)
+                    if _git_in_progress(project):
+                        raise ActionError(
+                            "A merge, rebase, or cherry-pick is already in progress in the repository.",
+                            status=409,
+                        )
+                    target_ref = f"refs/heads/{target_locked}"
+                    merge_base = _git_text(project, "merge-base", target_ref, head_sha)
+                    if not merge_base:
+                        raise ActionError("Cannot find a common ancestor for this worker branch.", status=409)
+                    merge_files = {
+                        path for path in (
+                            _git_text(project, "diff", "--name-only", "-z", f"{merge_base}...{head_sha}", "--") or ""
+                        ).split("\0")
+                        if path
+                    }
+                    dirty_staged = (_git_text(project, "diff", "--name-only", "-z", "--cached") or "").split("\0")
+                    dirty_unstaged = (_git_text(project, "diff", "--name-only", "-z") or "").split("\0")
+                    overlap = sorted({path for path in (*dirty_staged, *dirty_unstaged) if path} & merge_files)
+                    if overlap:
+                        return 409, {
+                            "error": "Tracked uncommitted changes overlap the files to merge.",
+                            "conflicts": overlap,
+                        }
+                    pre_merge_head = _git_text(project, "rev-parse", "--verify", "--quiet", "HEAD")
+                    if not pre_merge_head:
+                        raise ActionError("Cannot resolve repository HEAD before merge.", status=409)
+                    branch_label = raw_branch.strip() if isinstance(raw_branch, str) else head_sha[:12]
+                    merge_proc, timed_out = _run_merge_git(
+                        project, "merge", "--no-edit", "--commit", "--no-squash",
+                        "-m", f"Merge branch '{branch_label}'", head_sha,
+                        timeout=_MERGE_TIMEOUT,
+                    )
+                    if merge_proc is None or merge_proc.returncode != 0:
+                        aborted, foreign, conflicts = _abort_our_merge(
+                            project, head_sha, pre_merge_head,
+                            timed_out=timed_out, merge_files=merge_files,
+                        )
+                        if conflicts and aborted:
+                            return 409, {"error": "Merge conflict; the merge was aborted.", "conflicts": conflicts}
+                        if foreign:
+                            return 409, {
+                                "error": "Merge failed; a different merge is in progress and was left untouched.",
+                                "conflicts": [],
+                            }
+                        if timed_out:
+                            return 409, {
+                                "error": f"Merge timed out after {_MERGE_TIMEOUT:g}s and was rolled back.",
+                                "conflicts": [],
+                            }
+                        detail = ""
+                        if merge_proc is not None:
+                            detail = redact_text((merge_proc.stderr or merge_proc.stdout or "").strip())
+                        return 409, {
+                            "error": detail or "Merge failed; no commit was created.",
+                            "conflicts": conflicts,
+                        }
+                    candidate_head = _git_text(project, "rev-parse", "--verify", "--quiet", "HEAD")
+                    anc = (
+                        _git_proc(project, "merge-base", "--is-ancestor", head_sha, candidate_head)
+                        if candidate_head else None
+                    )
+                    if not candidate_head or anc is None or anc.returncode != 0:
+                        _abort_our_merge(project, head_sha, pre_merge_head, merge_files=merge_files)
+                        return 409, {
+                            "error": "Merge did not create a commit containing the worker branch; "
+                                     "nothing was resolved or approved.",
+                            "conflicts": [],
+                        }
+                    merged_sha = candidate_head
+        except RuntimeError as exc:
+            raise ActionError(str(exc), status=409) from exc
+
+    events = store.events(mission)
+    state = cli._known_state(mission, events)
+    replayed_now = replayed_claims(events)
+    superseded_now = superseded_claims(events)
 
     parts = []
     if merged_sha:
         parts.append(f"merge {merged_sha}")
+    elif (branch_status_after is not None and branch_status_after["merged"] and head_sha) or deleted_merged_sha:
+        prior_sha = deleted_merged_sha or head_sha
+        if prior_sha:
+            parts.append(f"merge {_find_merge_commit(project, prior_sha) or prior_sha}")
     if verified_ids:
         parts.append(f"replayed claims: {', '.join(verified_ids)}")
+    else:
+        prior_verified = sorted(
+            cid for key, cid, _ in ctx_after["claims"]
+            if key in replayed_now and key not in superseded_now
+        )
+        if prior_verified:
+            parts.append(f"replayed claims: {', '.join(prior_verified)}")
     evidence_text = "; ".join(parts) if parts else "approved in dashboard"
 
     # Resolve unresolved checklist items for this worker and any earlier revisions it supersedes.
-    events = store.events(mission)
-    state = cli._known_state(mission, events)
     checklist_rows = _checklist_rows(state)
     target_roles = [role, *_revision_ancestors(events, role)]
+    allowed_roles = set(target_roles)
     item_ids: list[str] = []
     seen_items: set[str] = set()
     for target_role in target_roles:
         if target_role not in state.workers:
             continue
         tctx = _worker_context(mission, state, events, target_role)
-        for row in _role_item_rows(checklist_rows, target_role, tctx["claim_ids"]):
+        for row in _role_item_rows(checklist_rows, target_role, tctx["claim_ids"], allowed_roles=allowed_roles):
             if not row["resolved"] and row["id"] not in seen_items:
                 seen_items.add(row["id"])
                 item_ids.append(row["id"])
@@ -1117,6 +1557,10 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
         f"--role={role}", "--what=approved", f"--why={why}",
         f"--evidence={evidence_text}", "--result=approved",
     ))
+
+    to_supersede = _un_superseded_ancestors(events, state, role, superseded_now)
+    _supersede_ancestors(root, mission, role, why, to_supersede)
+
     return 200, {
         "ok": True,
         "merged_sha": merged_sha,
@@ -1138,6 +1582,59 @@ def _next_revision_role(state: Any, role: str) -> str:
         if candidate.casefold() not in existing:
             return validate_role(candidate)
         num += 1
+
+
+def _revision_original_task(
+    events: list[Any], state: Any, role: str, checklist_rows: list[dict[str, Any]],
+) -> str:
+    """Recover the full original task plus earlier feedback for a revision request."""
+    own_details = state.workers[role].get("details")
+    if isinstance(own_details, dict):
+        own_task = own_details.get("task")
+        if isinstance(own_task, str) and own_task.strip():
+            return own_task.strip()
+
+    chain = [role, *_revision_ancestors(events, role)]
+    base_task: str | None = None
+    found_idx = -1
+    for idx, candidate in enumerate(chain):
+        worker = state.workers.get(candidate, {})
+        det = worker.get("details") if isinstance(worker.get("details"), dict) else {}
+        stored = det.get("task") if isinstance(det, dict) else None
+        if isinstance(stored, str) and stored.strip():
+            base_task = stored.strip()
+            found_idx = idx
+            break
+    if base_task is None:
+        for idx, candidate in enumerate(chain):
+            item = next((row["item"] for row in checklist_rows if row["id"] == candidate), None)
+            if isinstance(item, str) and item.strip():
+                base_task = item.strip()
+                found_idx = idx
+                break
+    if base_task is None:
+        raise ActionError(
+            f"Could not find the original task for {role}; cannot start a revision without losing it.",
+            status=409,
+        )
+
+    # Append earlier changes_requested feedback along the chain from the source role forward.
+    parts = [base_task]
+    for idx in range(found_idx, 0, -1):
+        prev_role = chain[idx]
+        next_role = chain[idx - 1]
+        fb = next(
+            (ev.payload.get("why") for ev in reversed(events)
+             if ev.event_type is EventType.DECISION and ev.role == prev_role
+             and isinstance(ev.payload, dict)
+             and ev.payload.get("result") == "changes_requested"
+             and ev.payload.get("evidence") == next_role
+             and isinstance(ev.payload.get("why"), str) and ev.payload.get("why").strip()),
+            None,
+        )
+        if fb:
+            parts.append(f"Requested changes (from review of {prev_role}):\n{fb.strip()}")
+    return "\n\n".join(parts)
 
 
 def _request_changes_action(root: Path, data: dict) -> tuple[int, dict]:
@@ -1171,7 +1668,9 @@ def _request_changes_action(root: Path, data: dict) -> tuple[int, dict]:
     details = ctx["details"]
     provider = provider_override or details.get("provider_family") or details.get("provider")
     model = details.get("model")
-    profile = profile_override
+    recorded_profile = details.get("role_profile")
+    profile = profile_override or (recorded_profile if isinstance(recorded_profile, str) and recorded_profile.strip() else None)
+    effort = details.get("effort") if profile_override is None and provider_override is None else None
     options = launch_options(root)
     if profile is None:
         matched = next(
@@ -1185,7 +1684,15 @@ def _request_changes_action(root: Path, data: dict) -> tuple[int, dict]:
     branch_ref = _branch_ref(details.get("branch"))
     if branch_ref is not None:
         if not _git_text(project, "rev-parse", "--verify", "--quiet", f"{branch_ref}^{{commit}}"):
-            raise ActionError("The recorded worker branch no longer exists.", status=409)
+            raise ActionError(
+                "The recorded worker branch was deleted; if it is already merged, approve it, "
+                "otherwise run `asw decide`.",
+                status=409,
+            )
+        work_dir_raw = details.get("work_dir")
+        if isinstance(work_dir_raw, str) and work_dir_raw:
+            if _worktree_dirty_status(Path(work_dir_raw), role):
+                raise ActionError(f"Worker worktree for {role} has uncommitted changes.", status=409)
     if profile and provider:
         option = next((opt for opt in options if opt["profile"] == profile and opt["provider"] == provider), None)
         if option is not None:
@@ -1195,24 +1702,27 @@ def _request_changes_action(root: Path, data: dict) -> tuple[int, dict]:
                 raise ValueError(option["write_error"] or f"Write access is unavailable for {profile}.")
 
     new_role = _next_revision_role(state, role)
-    original_task = next((row["item"] for row in item_rows if row["id"] == role), None) or f"Revise {role}"
+    original_task = _revision_original_task(events, state, role, checklist_rows)
     revision_task = f"{original_task}\n\nRequested changes (from review of {role}):\n{feedback}"
-
-    _run(_command(
-        root, mission, "decide",
-        f"--role={role}", "--what=changes requested", f"--why={feedback}",
-        f"--evidence={new_role}", "--result=changes_requested",
-    ))
 
     spawn_flags = ["--dispatch", "headless"]
     if profile:
         spawn_flags.append(f"--role-profile={profile}")
     if provider:
         spawn_flags.append(f"--provider={provider}")
+    if isinstance(effort, str) and effort.strip():
+        spawn_flags.append(f"--effort={effort.strip()}")
     if branch_ref is not None:
         spawn_flags += ["--write", f"--from={branch_ref}"]
-    _run(_command(root, mission, "spawn", *spawn_flags, "--", new_role, revision_task))
-    _start_collector(root, mission, new_role)
+    _run(_command(root, mission, "spawn", *spawn_flags, "--", new_role, revision_task), timeout=_START_SPAWN_TIMEOUT)
+    try:
+        _run(_command(
+            root, mission, "decide",
+            f"--role={role}", "--what=changes requested", f"--why={feedback}",
+            f"--evidence={new_role}", "--result=changes_requested",
+        ))
+    finally:
+        _start_collector(root, mission, new_role)
     return 201, {"ok": True, "role": new_role}
 
 
