@@ -6,9 +6,10 @@ import json
 import os
 import re
 import stat
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from asw.cli import redact_held_out
 from asw.store import one_line
@@ -18,6 +19,36 @@ TAIL_BYTES = 32 * 1024
 _CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
+@contextmanager
+def _log_file(root: Path, mission: str, name: str) -> Iterator[tuple[int, os.stat_result]]:
+    if any(not part or part in (".", "..") or "/" in part for part in (mission, name)):
+        raise ValueError("Unsafe log path")
+    with ExitStack() as stack:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, directory)
+        for part in (mission, "logs"):
+            directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            stack.callback(os.close, directory)
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Log is not a regular file")
+        yield fd, info
+
+
+def worker_log_mtime(root: Path, mission: str, role: str, details: Mapping[str, Any]) -> str | None:
+    token = details.get("spawn_token") if isinstance(details, Mapping) else None
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+        return None
+    try:
+        with _log_file(root, mission, f"{role}-{token}.log") as (_fd, info):
+            last = info.st_mtime
+    except (ValueError, OSError):
+        return None
+    return datetime.fromtimestamp(last, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
 def worker_tail(root: Path, mission: str, role: str, details: Mapping[str, Any],
                 spellings: list[str]) -> tuple[str, ...]:
     # Never open an arbitrary path from a ledger. Bind to the same filename as spawn.
@@ -25,20 +56,8 @@ def worker_tail(root: Path, mission: str, role: str, details: Mapping[str, Any],
     if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
         return ("No captured log for this worker.",)
     name = f"{role}-{token}.log"
-    if any(not part or part in (".", "..") or "/" in part for part in (mission, name)):
-        return ("Log unavailable.",)
     try:
-        with ExitStack() as stack:
-            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            stack.callback(os.close, directory)
-            for part in (mission, "logs"):
-                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-                stack.callback(os.close, directory)
-            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
-            stack.callback(os.close, fd)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                return ("Log unavailable.",)
+        with _log_file(root, mission, name) as (fd, info):
             offset = max(0, info.st_size - TAIL_BYTES)
             data = os.pread(fd, TAIL_BYTES, offset)
     except FileNotFoundError:
