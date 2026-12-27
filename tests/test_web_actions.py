@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from _isolation import git_ceiling  # noqa: F401
-from asw import cli, spawn, web, web_actions
+from asw import cli, spawn, web, web_actions, web_lead
 from asw.schema import EventType
 from asw.store import LedgerStore
 
@@ -924,7 +924,14 @@ def test_request_changes_spawn_failure_leaves_worker_in_review(tmp_path, monkeyp
 
 def test_approve_revision_supersedes_original_and_unblocks_finish(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
-    _worker_stub(bin_dir, "claude")
+    _make_stub(bin_dir, "claude", (
+        "for arg do last=$arg; done\n"
+        "name=${last##*/}\n"
+        "printf '{\"role\":\"%s\",\"status\":\"PASS\",\"summary\":\"ok\","
+        "\"claims\":[{\"claim_id\":\"r2c1\",\"summary\":\"fixed\",\"verdict\":\"VERIFIED\","
+        "\"evidence\":{\"command\":\"grep -q change app.txt\",\"mode\":\"REPLAY_VERIFIED\",\"exit_code\":0}}],"
+        "\"artifacts\":[],\"blocked_reason\":null,\"cost_usd\":0.5,\"tokens_used\":20}\\n' \"${name%.md}\"\n"
+    ))
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
     ctx = _make_completed_mission(
         tmp_path, monkeypatch,
@@ -951,7 +958,8 @@ def test_approve_revision_supersedes_original_and_unblocks_finish(tmp_path, monk
     r2 = tasks["worker-r2"]
     code, body = web_actions.ACTIONS["/api/approve"](root, {
         "mission": "m1", "role": "worker-r2", "launch": r2["launch"],
-        "head_sha": r2["branch_status"]["head_sha"], "claim_commands": {},
+        "head_sha": r2["branch_status"]["head_sha"],
+        "claim_commands": {"r2c1": "grep -q change app.txt"},
     })
     assert code == 200, body
     assert any(e.event_type is EventType.CLAIM_SUPERSEDED and e.role == "worker"
@@ -1455,4 +1463,201 @@ def test_approve_timeout_scales_with_g3_timeout_and_claim_count(tmp_path, monkey
     inner = float(argv[argv.index("--timeout") + 1])
     assert inner == 300.0
     assert outer == 1260.0
+
+
+def test_failed_or_reaped_revision_returns_original_to_review(tmp_path, monkeypatch):
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        branch=None,
+        claims=[{"claim_id": "c1", "summary": "no cmd", "verdict": "VERIFIED", "evidence": None}],
+    )
+    root, store = ctx["root"], ctx["store"]
+    # Request changes pointing to a revision that then FAILS.
+    store.append("m1", EventType.DECISION, {
+        "what": "changes requested", "why": "fix it", "evidence": "worker-r2", "result": "changes_requested",
+    }, "worker")
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "b" * 32}, "worker-r2")
+    store.append("m1", EventType.WORKER_FAIL, {"reason": "wall_timeout"}, "worker-r2")
+    tasks = {t["id"]: t for t in web.snapshot(root, "m1", None)["tasks"]}
+    assert tasks["worker"]["lane"] == "review" and tasks["worker"]["approved"] is False
+
+    # Same when the revision is REAPED.
+    store.append("m1", EventType.DECISION, {
+        "what": "changes requested", "why": "try again", "evidence": "worker-r3", "result": "changes_requested",
+    }, "worker")
+    store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "c" * 32}, "worker-r3")
+    store.append("m1", EventType.WORKER_REAP, {"reason": "stuck"}, "worker-r3")
+    tasks = {t["id"]: t for t in web.snapshot(root, "m1", None)["tasks"]}
+    assert tasks["worker"]["lane"] == "review"
+
+    # Approving the original is allowed again AND supplying a command for its commandless VERIFIED claim replays it.
+    (ctx["work_dir"] / "app.txt").write_text("base\nchange\n")
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": None, "claim_commands": {"c1": "grep -q change app.txt"},
+    })
+    assert code == 200, body
+    assert body["verified"] == ["c1"] and body["skipped_claims"] == []
+
+
+def test_approve_rejects_uncommitted_changes_even_when_branch_merged_and_null_target_branch(tmp_path, monkeypatch):
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        branch="m1/worker",
+        claims=[{"claim_id": "c1", "summary": "edit", "verdict": "VERIFIED", "evidence": None}],
+        checklist=[{"id": "worker", "item": "Do work", "required": True}],
+    )
+    root, repo, work_dir = ctx["root"], ctx["repo"], ctx["work_dir"]
+    # Reset worker branch back to base_sha so it has 0 commits ahead (merged=True).
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    _git(work_dir, "reset", "--hard", base_sha)
+    merged_sha = base_sha
+    (work_dir / "app.txt").write_text("uncommitted worker edit\n")
+    # Resolve checklist and verify claim on dirty worktree: must NOT settle because dirty!
+    ctx["store"].append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "c1", "verdict": "VERIFIED",
+        "evidence": {"command": "grep -q uncommitted app.txt", "mode": "REPLAY_VERIFIED", "exit_code": 0},
+    }, "worker")
+    ctx["store"].append("m1", EventType.CHECKLIST_RESOLVED, {"item_id": "worker", "why": "ok"}, "worker")
+    task = next(t for t in web.snapshot(root, "m1", None)["tasks"] if t["id"] == "worker")
+    assert task["branch_status"]["merged"] is True and task["branch_status"]["dirty"] is True
+    assert task["lane"] == "review" and task["approved"] is False
+
+    # Approve must reject dirty worktree even though merged=True.
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": merged_sha, "claim_commands": {},
+    })
+    assert code == 409 and "uncommitted" in body["error"].lower()
+
+    # Present-and-null target_branch returns 409 when a merge is needed and a branch is checked out now.
+    _git(work_dir, "checkout", "--", "app.txt")
+    (work_dir / "app.txt").write_text("new commit\n")
+    _git(work_dir, "add", "app.txt")
+    _git(work_dir, "commit", "-q", "-m", "commit")
+    new_sha = _git(work_dir, "rev-parse", "HEAD")
+    code, body = web_actions.ACTIONS["/api/approve"](root, {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": new_sha, "target_branch": None, "claim_commands": {},
+    })
+    assert code == 409 and "target branch" in body["error"].lower()
+
+
+def test_approve_ignored_dirs_accept_ignored_and_post_replay_ignored_allowed(tmp_path, monkeypatch):
+    ctx = _make_completed_mission(
+        tmp_path, monkeypatch,
+        file_name="app.txt",
+        work_content="change\n",
+        claims=[{
+            "claim_id": "c1", "summary": "builds", "verdict": "VERIFIED",
+            "evidence": {"command": "mkdir -p build && touch build/out.o && grep -q change app.txt",
+                         "mode": "REPLAY_VERIFIED", "exit_code": 0},
+        }],
+    )
+    root, work_dir = ctx["root"], ctx["work_dir"]
+    exclude = Path(_git(work_dir, "rev-parse", "--git-path", "info/exclude"))
+    if not exclude.is_absolute():
+        exclude = work_dir / exclude
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text("dist/\nbuild/\n")
+    head_sha = _git(work_dir, "rev-parse", "HEAD")
+    (work_dir / "dist").mkdir()
+    (work_dir / "dist" / "bundle.js").write_text("js\n")
+    (work_dir / "dist" / "map.js").write_text("map\n")
+
+    req = {
+        "mission": "m1", "role": "worker", "launch": ctx["launch"],
+        "head_sha": head_sha,
+        "claim_commands": {"c1": "mkdir -p build && touch build/out.o && grep -q change app.txt"},
+    }
+    # Whole ignored directory listed as one path ending in '/'.
+    code, body = web_actions.ACTIONS["/api/approve"](root, req)
+    assert code == 409
+    assert body["ignored_files"] == ["dist/"]
+
+    # Confirming dist/ passes pre-replay; replay creates build/out.o which must NOT block merge.
+    code, body = web_actions.ACTIONS["/api/approve"](root, {**req, "accept_ignored": ["dist/"]})
+    assert code == 200, body
+    assert (work_dir / "build" / "out.o").exists()
+
+
+def test_restore_merge_files_refuses_unrelated_staged_and_checks_after_reset(tmp_path, monkeypatch):
+    # Trigger 1: unrelated staged file is never reset.
+    d1 = tmp_path / "staged"
+    d1.mkdir()
+    ctx1 = _make_completed_mission(d1, monkeypatch, claims=[])
+    repo1 = ctx1["repo"]
+    (repo1 / "unrelated.txt").write_text("keep staged\n")
+    _git(repo1, "add", "unrelated.txt")
+    ok, refused = web_actions._restore_merge_files(repo1, {"app.txt"})
+    assert ok is False and refused == ["unrelated.txt"]
+    assert "unrelated.txt" in _git(repo1, "diff", "--name-only", "--cached")
+
+    # Trigger 2: half-written merge file while index == HEAD is NOT reported as rolled back.
+    d2 = tmp_path / "half"
+    d2.mkdir()
+    ctx2 = _make_completed_mission(d2, monkeypatch, claims=[])
+    repo2 = ctx2["repo"]
+
+    def fake_half_written(project, *args, timeout=web_actions._MERGE_TIMEOUT):
+        (project / "app.txt").write_text("half-written worker content\n")
+        return None, True
+
+    monkeypatch.setattr(web_actions, "_run_merge_git", fake_half_written)
+    code, body = web_actions.ACTIONS["/api/approve"](ctx2["root"], {
+        "mission": "m1", "role": "worker", "launch": ctx2["launch"],
+        "head_sha": ctx2["head_sha"], "claim_commands": {},
+    })
+    assert code == 409
+    assert "was rolled back" not in body["error"].lower()
+    assert "app.txt" in body["conflicts"]
+
+
+def test_start_and_finish_allowed_prefixes_blockers_and_outside_paths(tmp_path, monkeypatch):
+    repo, base_sha, _ = _init_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text(".agent-swarm/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore swarm")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    root = repo / ".agent-swarm"
+    bin_dir = tmp_path / "bin"
+    _worker_stub(bin_dir, "claude")
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + "/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # start_args includes --allowed-prefix for both wave and lead.
+    args = web_lead.start_args("done", "implement", [], "true", [], [], "obj", allowed_prefixes=["src/", "tests/"])
+    assert "--allowed-prefix=src/" in args and "--allowed-prefix=tests/" in args
+
+    # Finish 422 returns blockers and outside_paths; passing allowed_prefixes adds to recorded ones for this finish.
+    wt_root = tmp_path / "wt"
+    managed_base = wt_root / "m1" / "base"
+    managed_base.parent.mkdir(parents=True)
+    _git(repo, "worktree", "add", "-q", "--detach", str(managed_base), base_sha)
+    (repo / "tests").mkdir()
+    (repo / "tests" / "t.py").write_text("assert True\n")
+    _git(repo, "add", "tests/t.py")
+    _git(repo, "commit", "-q", "-m", "add test")
+
+    store = LedgerStore.init(root)
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {
+        "base_repo": str(repo),
+        "base_dir": str(managed_base),
+        "base_sha": base_sha,
+        "worktree_root": str(wt_root),
+        "g3_cmd": ["true"],
+        "allowed_prefixes": ["src/"],
+    }})
+    code, body = web_actions.ACTIONS["/api/finish"](root, {"mission": "m1"})
+    assert code == 422, body
+    assert body["outside_paths"] == ["tests/t.py"]
+    assert any("outside the allowed paths" in b and "tests/t.py" in b for b in body["blockers"])
+
+    # Now allow tests/ for this finish -> passes, and ledger default stays ["src/"].
+    code, body = web_actions.ACTIONS["/api/finish"](root, {"mission": "m1", "allowed_prefixes": ["tests/"]})
+    assert code == 200, body
+    state = cli._known_state("m1", store.events("m1"))
+    assert state.defaults["allowed_prefixes"] == ["src/"]
+
 

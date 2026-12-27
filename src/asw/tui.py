@@ -15,6 +15,7 @@ import termios
 import time
 import tty
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
@@ -363,11 +364,22 @@ def build_snapshot(
             tokens=_fmt_tokens(w.get("tokens_used"), clean), key=role,
         ))
 
+    def _local_hms(value: str) -> str:
+        if not isinstance(value, str) or not value:
+            return ""
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value.split("T", 1)[1][:8] if "T" in value else value[:8]
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%H:%M:%S")
+
     ev_lines: list[EventLine] = []
     for ev in events[-200:]:
         ts = clean(ev.timestamp)
         ev_lines.append(EventLine(
-            timestamp=ts.split("T", 1)[1][:8] if "T" in ts else ts[:8],
+            timestamp=_local_hms(ts),
             role_kind=classify_role(ev.role or "lead"), role_name=clean(ev.role or "lead"),
             kind=_EVENT_TAGS.get(ev.event_type, clean(getattr(ev.event_type, "value", ev.event_type)).upper()[:8]),
             summary=_event_summary(ev, clean),

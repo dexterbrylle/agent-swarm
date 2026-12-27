@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -466,6 +467,104 @@ def git_head(directory: Path) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
+
+
+def _status_porcelain(directory: Path) -> str | None:
+    """Tracked and untracked status ignoring ignored files, or None if git fails."""
+    path = Path(directory)
+    if not path.is_dir():
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(path), "-c", "core.fsmonitor=false",
+             "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            capture_output=True, text=True, timeout=30, env=_git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def worktree_fingerprint(directory: Path) -> tuple[str | None, str | None, str | None] | None:
+    """``(head_sha, status_porcelain, diff_head_sha256)`` for detecting drift even without a HEAD move."""
+    path = Path(directory)
+    if not path.is_dir():
+        return None
+    head = git_head(path)
+    status = _status_porcelain(path)
+    diff_hash: str | None = None
+    if head is not None and status is not None:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(path), "-c", "core.fsmonitor=false",
+                 "diff", "--binary", "HEAD"],
+                capture_output=True, timeout=60, env=_git_env(),
+            )
+            if done.returncode == 0:
+                diff_hash = hashlib.sha256(done.stdout).hexdigest()
+        except (OSError, subprocess.SubprocessError):
+            diff_hash = None
+    return (head, status, diff_hash)
+
+
+def restore_command(directory: Path, sha: str) -> str:
+    quoted = shlex.quote(str(directory))
+    return (
+        f"git -C {quoted} checkout --force --detach {shlex.quote(sha)} "
+        f"&& git -C {quoted} reset --hard {shlex.quote(sha)} "
+        f"&& git -C {quoted} clean -fd"
+    )
+
+
+def verify_base_worktree(base_dir: Path, base_sha: str, *, managed: bool) -> tuple[bool, bool, str]:
+    """Ensure ``base_dir`` is clean at ``base_sha`` (leaving ignored files alone).
+
+    Restores only when ``managed`` is True. Returns ``(ok, restored, message)``.
+    """
+    path = Path(base_dir)
+    if not path.is_dir():
+        return False, False, f"Base worktree does not exist: {path}"
+    head = git_head(path)
+    status = _status_porcelain(path)
+    if head == base_sha and status == "":
+        return True, False, ""
+    cmd = restore_command(path, base_sha)
+    if not managed:
+        return (
+            False,
+            False,
+            f"Base worktree {path} drifted from {base_sha[:12]}; restore it with: {cmd}",
+        )
+    env = _git_env()
+    try:
+        for git_args in (
+            ("checkout", "--force", "--detach", base_sha),
+            ("reset", "--hard", base_sha),
+            ("clean", "-fd"),
+        ):
+            done = subprocess.run(
+                ["git", "-C", str(path), *git_args],
+                capture_output=True, text=True, timeout=60, env=env,
+            )
+            if done.returncode != 0:
+                return (
+                    False,
+                    False,
+                    f"Failed to restore managed base worktree {path} to {base_sha[:12]}; restore it with: {cmd}",
+                )
+    except (OSError, subprocess.SubprocessError):
+        return (
+            False,
+            False,
+            f"Failed to restore managed base worktree {path} to {base_sha[:12]}; restore it with: {cmd}",
+        )
+    if git_head(path) != base_sha or _status_porcelain(path) != "":
+        return (
+            False,
+            False,
+            f"Managed base worktree {path} is still dirty after restore; restore it with: {cmd}",
+        )
+    return True, True, f"Restored managed base worktree {path} to {base_sha[:12]}"
 
 
 def _list_tree(root: Path) -> dict[str, tuple[str, str]]:

@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 import threading
+import unicodedata
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -69,7 +70,7 @@ def _elapsed(start: str | None, end: str | None) -> float | None:
 
 
 def _visible_controls(text: str) -> str:
-    """Replace control characters (except tab) with visible symbols."""
+    """Replace control and format characters (except tab) with visible symbols."""
     out = []
     changed = False
     for ch in text:
@@ -80,7 +81,7 @@ def _visible_controls(text: str) -> str:
         elif code == 0x7F:
             out.append("\u2421")
             changed = True
-        elif 0x80 <= code <= 0x9F or code in (0x2028, 0x2029):
+        elif 0x80 <= code <= 0x9F or code in (0x2028, 0x2029) or unicodedata.category(ch) == "Cf":
             out.append(f"\\u{code:04x}")
             changed = True
         else:
@@ -344,7 +345,9 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             state_label = "done"
             work_end_ts = complete_ev.timestamp if complete_ev else spawned_at
             wait_begin_ts = work_end_ts
-            settled, approved, settle_ts = _completed_settlement(role, ctx, item_rows[role], replayed, branch_status)
+            settled, approved, settle_ts = _completed_settlement(
+                role, ctx, item_rows[role], replayed, branch_status, state=state,
+            )
             lane = "done" if settled else "review"
             wait_end_ts = settle_ts if settled else clock_end
         elif raw_state == "FAILED":
@@ -766,6 +769,8 @@ def diff(root: Path, mission: str, role: str) -> dict:
             # Snapshot both sides before either mutates shared context lines.
             old_originals = [hlines[idx]["text"] for idx in old_indices]
             new_originals = [hlines[idx]["text"] for idx in new_indices]
+            old_started_in_pem = old_in_pem
+            new_started_in_pem = new_in_pem
             old_redacted, old_in_pem = _redact_side(
                 old_originals, clean,
                 project=project, ref=base_sha, path=raw_old_path or raw_path,
@@ -782,7 +787,20 @@ def diff(root: Path, mission: str, role: str) -> dict:
             for idx, orig, new_text in zip(new_indices, new_originals, new_redacted):
                 if new_text != orig:
                     hlines[idx]["text"] = new_text
-            hunk["header"] = _visible_controls(clean(hunk["header"]))
+            raw_header = hunk["header"]
+            hmatch = _HUNK_RE.match(raw_header)
+            if hmatch is not None:
+                hprefix = hmatch.group(0)
+                trailing = raw_header[len(hprefix):].strip()
+                if trailing and (
+                    _BASE64_LINE_RE.match(trailing)
+                    or old_started_in_pem
+                    or new_started_in_pem
+                    or _starts_inside_pem(project, base_sha, raw_old_path or raw_path, old_start)
+                    or _starts_inside_pem(project, head_sha, raw_path, new_start)
+                ):
+                    raw_header = hprefix
+            hunk["header"] = _visible_controls(clean(raw_header))
             for entry in hlines:
                 entry["text"] = _visible_controls(entry["text"])
         item["path"] = _visible_controls(clean(raw_path))
@@ -852,6 +870,12 @@ def _setup(root: Path, mission: str | None, interval: float) -> dict:
         status = _git_text(project, "--no-optional-locks", "status", "--porcelain")
         dirty = bool(status) if status is not None else False
     defaults = BudgetConfig()
+    try:
+        local_cfg = project / "agentswarm.toml"
+        cfg_path = str(local_cfg) if local_cfg.is_file() else None
+        default_allowed = list(cli._allowed_prefixes([], cfg_path))
+    except (OSError, ValueError):
+        default_allowed = list(cli.DEFAULT_ALLOWED_PREFIXES)
     return {
         "project": redact_text(project.name),
         "mission": redact_text(mission or ""),
@@ -863,6 +887,7 @@ def _setup(root: Path, mission: str | None, interval: float) -> dict:
             "max_waves": defaults.max_waves,
             "wall_timeout_s": defaults.wall_timeout_s,
         },
+        "default_allowed_prefixes": [redact_text(p) for p in default_allowed],
         "is_git_repo": is_repo,
         "branch": redact_text(branch) if branch else None,
         "dirty": dirty,

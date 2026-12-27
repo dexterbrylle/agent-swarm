@@ -145,7 +145,7 @@ def test_w4_worker_labels_and_columns(ledger, capsys, monkeypatch, width):
         assert rows["live"] == ["running", "sample-model", "5s", "—"]
         assert rows["complete"] == ["done", "sample-model", "—", "123"]
         assert all(f"G{gate}:" in out for gate in range(1, 5))
-        assert f"latest: {START} worker_spawning" in out
+        assert f"latest: {cli.format_local_time(START)} worker_spawning" in out
 
 
 @pytest.mark.parametrize("settings", [{"g3_cmd": ["test"]}, {"held_out_bundle": "/private/bundle"}])
@@ -189,7 +189,7 @@ def test_w7_redacts_new_fields_and_leaves_ledger_alone(ledger, capsys, monkeypat
     monkeypatch.setattr(cli, "run_clean_base_g3", no_g3)
     before = ledger.db_path.read_bytes()
     out = frame(ledger, capsys)
-    assert f"latest: {START} decision" in out and "example" in out
+    assert f"latest: {cli.format_local_time(START)} decision" in out and "example" in out
     assert all(part not in out for part in (*secret.splitlines(), bundle, "raw-worker-output"))
     assert all(c.isprintable() or c == "\n" for c in out)
     assert ledger.db_path.read_bytes() == before
@@ -332,3 +332,34 @@ def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tt
                 os.close(fd)
             except OSError:
                 pass
+
+
+def test_watch_shows_local_time_with_zone_name(tmp_path):
+    from asw import tui
+
+    root = tmp_path / "squad"
+    store = LedgerStore.init(root, clock=lambda: "2026-12-19T07:00:05Z")
+    store.append("m", EventType.MISSION_INIT, {"objective": "Ship it", "done_predicate": "done"})
+    env = {**os.environ, "TZ": "Asia/Tokyo", "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    done = subprocess.run(
+        [sys.executable, "-m", "asw.cli", "status", "--watch", "--once", "--no-render-tui",
+         "--squad-dir", str(root), "--mission-id", "m"],
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "latest: 2026-12-19 16:00:05 JST mission_init" in done.stdout
+    assert "2026-12-19T07:00:05Z" not in done.stdout
+
+    # Check tui.build_snapshot EventLine.timestamp also uses local HH:MM:SS.
+    check_tui = (
+        "from pathlib import Path; from asw.store import LedgerStore; from asw import tui, cli; "
+        f"s = LedgerStore({str(root)!r}); ev = s.events('m'); "
+        "snap = tui.build_snapshot(cli.mission_state(ev), '2026-12-19T07:00:10Z', set(), "
+        "spellings=[], events=ev, result_path=Path('r.json'), "
+        "needs_collect_fn=lambda w, n: False, age_seconds_fn=cli._age_seconds); "
+        "print(snap.events[0].timestamp)"
+    )
+    done_tui = subprocess.run([sys.executable, "-c", check_tui], capture_output=True, text=True, env=env, timeout=15)
+    assert done_tui.returncode == 0, done_tui.stderr
+    assert done_tui.stdout.strip() == "16:00:05"
+

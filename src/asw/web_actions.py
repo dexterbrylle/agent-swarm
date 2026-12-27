@@ -306,23 +306,42 @@ def _worker_context(mission: str, state: Any, events: list[Any], role: str) -> d
     }
 
 
+def _effective_decisions_after(ctx: dict[str, Any], state: Any | None = None) -> list[Any]:
+    """Return approved/changes_requested decisions after latest completion, ignoring failed/reaped revisions."""
+    complete_ev = ctx["complete_ev"]
+    completion_seq = complete_ev.seq if complete_ev else 0
+    decisions: list[Any] = []
+    for ev in ctx["rev"]:
+        if ev.event_type is not EventType.DECISION or ev.seq <= completion_seq:
+            continue
+        if not isinstance(ev.payload, dict):
+            continue
+        result = ev.payload.get("result")
+        if result not in ("approved", "changes_requested"):
+            continue
+        if result == "changes_requested" and state is not None:
+            ev_role = ev.payload.get("evidence")
+            if (isinstance(ev_role, str) and ev_role in state.workers
+                    and state.workers[ev_role].get("state") in ("FAILED", "REAPED")):
+                continue
+        decisions.append(ev)
+    return decisions
+
+
 def _completed_settlement(
     role: str,
     ctx: dict[str, Any],
     item_rows: list[dict[str, Any]],
     replayed: set[str],
     branch_status: dict | None,
+    *,
+    state: Any | None = None,
 ) -> tuple[bool, bool, str | None]:
     """Return ``(settled, approved, settle_ts)`` for a completed worker."""
     complete_ev = ctx["complete_ev"]
     completion_seq = complete_ev.seq if complete_ev else 0
     settle_ts = complete_ev.timestamp if complete_ev else ctx["spawned_at"]
-    decisions_after = [
-        ev for ev in ctx["rev"]
-        if ev.event_type is EventType.DECISION and ev.seq > completion_seq
-        and isinstance(ev.payload, dict)
-        and ev.payload.get("result") in ("approved", "changes_requested")
-    ]
+    decisions_after = _effective_decisions_after(ctx, state)
     if decisions_after:
         latest = max(decisions_after, key=lambda ev: ev.seq)
         return True, latest.payload.get("result") == "approved", latest.timestamp
@@ -336,7 +355,7 @@ def _completed_settlement(
         and claim.get("verdict") == "VERIFIED"
     ]
     verified_ok = all(claim_key(role, cid) in replayed for cid in reported_verified)
-    branch_ok = branch_status is None or branch_status["merged"]
+    branch_ok = branch_status is None or (branch_status["merged"] and not branch_status["dirty"])
     checklist_ok = all(row["resolved"] for row in item_rows)
     if has_any and verified_ok and branch_ok and checklist_ok:
         settle_seq = completion_seq
@@ -551,6 +570,22 @@ def _budget_flags(data: Mapping[str, Any]) -> list[str]:
     return flags
 
 
+def _allowed_prefix_list(data: Mapping[str, Any]) -> list[str]:
+    raw = data.get("allowed_prefixes")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(
+        isinstance(p, str) and p.strip() and "\0" not in p for p in raw
+    ):
+        raise ValueError("allowed_prefixes must be a list of paths.")
+    prefixes = [p.strip() for p in raw]
+    for p in prefixes:
+        refuse_secret("An allowed prefix", p)
+    if prefixes:
+        cli._allowed_prefixes(prefixes, None)
+    return prefixes
+
+
 def _common_start_inputs(data: Mapping[str, Any]) -> tuple[str, str, str | None, list[str], list[str]]:
     objective, done = _field(data, "objective"), _field(data, "done")
     test = _field(data, "test") if data.get("test") is not None else None
@@ -628,6 +663,7 @@ def _worker_is_active(root: Path, mission: str, role: str) -> bool:
 def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
     base = project_dir(root)
     objective, done, test, held_out, budget_flags = _common_start_inputs(data)
+    allowed_prefixes = _allowed_prefix_list(data)
     workers = data.get("workers")
     if not isinstance(workers, list) or not 1 <= len(workers) <= 20:
         raise ValueError("Choose 1 to 20 workers.")
@@ -666,6 +702,7 @@ def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
     validate_mission_id(mission)
     start_args = web_lead.start_args(
         done, "implement" if writing else "investigate", checks, test, held_out, budget_flags, objective,
+        allowed_prefixes=allowed_prefixes,
     )
     try:
         _run(_command(root, mission, "start", *start_args), timeout=_START_SPAWN_TIMEOUT)
@@ -716,6 +753,7 @@ def _launch_lead(root: Path, data: Mapping[str, Any]) -> dict:
             run_fn=_run,
             abort_fn=abort_launch,
             start_filtered_fn=start_filtered,
+            allowed_prefixes=_allowed_prefix_list(data),
         )
     except RuntimeError as exc:
         raise ActionError(str(exc), status=400, errors=[redact_text(str(exc))]) from exc
@@ -763,8 +801,16 @@ def _worktree_dirty_status(cwd: Path, role: str) -> bool:
     return bool(proc.stdout)
 
 
-def _check_worktree_for_replay(cwd: Path, branch_ref: str, head_sha: str, role: str) -> None:
-    """Require worktree HEAD to match the recorded branch tip, clean, with no non-cache ignored files."""
+def _check_worktree_for_replay(
+    cwd: Path,
+    branch_ref: str,
+    head_sha: str,
+    role: str,
+    *,
+    check_ignored: bool = True,
+    accept_ignored: frozenset[str] = frozenset(),
+) -> None:
+    """Require worktree HEAD to match the recorded branch tip, clean, and (if requested) no unaccepted ignored files."""
     if not cwd.is_dir():
         raise ActionError(f"Worker worktree for {role} is missing.", status=409)
     wt_head = _git_text(cwd, "rev-parse", "--verify", "--quiet", "HEAD")
@@ -781,19 +827,25 @@ def _check_worktree_for_replay(cwd: Path, branch_ref: str, head_sha: str, role: 
         )
     if _worktree_dirty_status(cwd, role):
         raise ActionError(f"Worker worktree for {role} has uncommitted changes.", status=409)
-    ignored_proc = _git_proc(cwd, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+    if not check_ignored:
+        return
+    ignored_proc = _git_proc(
+        cwd, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z",
+    )
     if ignored_proc is None or ignored_proc.returncode != 0:
         raise ActionError(f"Could not check ignored files in worker worktree {role}.", status=409)
     ignored = sorted(
         path for path in ignored_proc.stdout.split("\0")
         if path and not _is_ignored_cache(path)
     )
-    if ignored:
+    unaccepted = [path for path in ignored if path not in accept_ignored]
+    if unaccepted:
+        ordered = list(dict.fromkeys([*unaccepted, *ignored]))
         raise ActionError(
             f"Worker worktree for {role} has ignored files that may affect replay: "
-            + ", ".join(redact_text(p) for p in ignored[:10]),
+            + ", ".join(redact_text(p) for p in unaccepted[:10]),
             status=409,
-            ignored_files=[redact_text(p) for p in ignored[:50]],
+            ignored_files=[redact_text(p) for p in ordered[:50]],
         )
 
 
@@ -897,15 +949,47 @@ def _run_merge_git(
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), False
 
 
-def _restore_merge_files(project: Path) -> tuple[bool, list[str]]:
+def _porcelain_paths(output: str) -> list[str]:
+    paths: list[str] = []
+    parts = output.split("\0")
+    i = 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:]
+        paths.append(path)
+        if ("R" in code or "C" in code) and i < len(parts):
+            if parts[i]:
+                paths.append(parts[i])
+            i += 1
+    return paths
+
+
+def _restore_merge_files(project: Path, merge_files: set[str] = frozenset()) -> tuple[bool, list[str]]:
     """Use ``git reset --merge`` to roll back an interrupted merge without overwriting user edits."""
+    staged_proc = _git_proc(project, "diff", "--name-only", "-z", "--cached")
+    if staged_proc is None or staged_proc.returncode != 0:
+        return False, []
+    if merge_files:
+        staged_outside = sorted({p for p in staged_proc.stdout.split("\0") if p} - merge_files)
+        if staged_outside:
+            return False, [redact_text(p) for p in staged_outside]
     proc = _git_proc(project, "reset", "--merge")
     if proc is not None and proc.returncode == 0:
+        if merge_files:
+            status_proc = _git_proc(project, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+            if status_proc is None or status_proc.returncode != 0:
+                return False, []
+            dirty_merge = sorted(set(_porcelain_paths(status_proc.stdout)) & merge_files)
+            if dirty_merge:
+                return False, [redact_text(p) for p in dirty_merge]
         return True, []
     detail = (proc.stderr or proc.stdout or "") if proc is not None else ""
     refused = re.findall(r"Entry '([^']+)' not uptodate", detail)
     if not refused:
-        staged = (_git_text(project, "diff", "--name-only", "-z", "--cached") or "").split("\0")
+        staged = [p for p in staged_proc.stdout.split("\0") if p]
         unstaged = (_git_text(project, "diff", "--name-only", "-z") or "").split("\0")
         refused = sorted({path for path in (*staged, *unstaged) if path})
     return False, [redact_text(p) for p in dict.fromkeys(refused)]
@@ -936,21 +1020,14 @@ def _abort_our_merge(
             return aborted, False, conflicts, []
         return False, True, [], []
     if timed_out and current_head == pre_merge_head and merge_files:
-        ok, refused = _restore_merge_files(project)
+        ok, refused = _restore_merge_files(project, merge_files)
         return ok, False, [], refused
     return False, False, [], []
 
 
-def _decision_settlement(ctx: dict[str, Any]) -> tuple[bool, bool]:
+def _decision_settlement(ctx: dict[str, Any], state: Any | None = None) -> tuple[bool, bool]:
     """Return ``(has_decision, is_approved)`` for decisions after the worker's latest completion."""
-    complete_ev = ctx["complete_ev"]
-    completion_seq = complete_ev.seq if complete_ev else 0
-    decisions_after = [
-        ev for ev in ctx["rev"]
-        if ev.event_type is EventType.DECISION and ev.seq > completion_seq
-        and isinstance(ev.payload, dict)
-        and ev.payload.get("result") in ("approved", "changes_requested")
-    ]
+    decisions_after = _effective_decisions_after(ctx, state)
     if not decisions_after:
         return False, False
     latest = max(decisions_after, key=lambda ev: ev.seq)
@@ -994,6 +1071,7 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     if isinstance(expected_head_sha, str):
         refuse_secret("head_sha", expected_head_sha)
         expected_head_sha = expected_head_sha.strip()
+    target_branch_given = "target_branch" in data
     expected_target_branch = data.get("target_branch")
     if expected_target_branch is not None and (
         not isinstance(expected_target_branch, str) or not expected_target_branch.strip()
@@ -1003,6 +1081,14 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     if isinstance(expected_target_branch, str):
         refuse_secret("target_branch", expected_target_branch)
         expected_target_branch = expected_target_branch.strip()
+    accept_ignored_raw = data.get("accept_ignored", [])
+    if not isinstance(accept_ignored_raw, list) or not all(
+        isinstance(p, str) and p.strip() and "\0" not in p for p in accept_ignored_raw
+    ):
+        raise ValueError("accept_ignored must be a list of paths.")
+    for p in accept_ignored_raw:
+        refuse_secret("accept_ignored", p)
+    accept_ignored = frozenset(p.strip() for p in accept_ignored_raw)
     claim_commands = data.get("claim_commands", {})
     if not isinstance(claim_commands, dict):
         raise ValueError("claim_commands must be an object.")
@@ -1029,7 +1115,7 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     project = project_dir(root)
     base_sha = state.defaults.get("base_sha") if isinstance(state.defaults.get("base_sha"), str) else None
     branch_status = _branch_status(project, base_sha, state.workers[role], clean)
-    has_decision, is_approved = _decision_settlement(ctx)
+    has_decision, is_approved = _decision_settlement(ctx, state)
     if has_decision:
         if not is_approved:
             raise ActionError(f"Worker {role} is already settled.", status=409)
@@ -1124,6 +1210,9 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     needs_merge = (
         branch_status is not None and not branch_status["merged"] and deleted_merged_sha is None
     )
+    if target_branch_given and expected_target_branch is None and needs_merge and saved_target_branch is not None:
+        raise ActionError("Target branch changed; refresh and try again.", status=409)
+    has_worktree = branch_ref is not None and work_dir is not None and work_dir.is_dir()
     if needs_merge:
         if branch_ref is None or head_sha is None:
             raise ActionError("The recorded worker branch is missing or invalid.", status=409)
@@ -1131,7 +1220,7 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
             raise ActionError("This project is not a Git repository.", status=409)
         if work_dir is None:
             raise ActionError(f"Worker worktree for {role} is missing.", status=409)
-        _check_worktree_for_replay(work_dir, branch_ref, head_sha, role)
+        _check_worktree_for_replay(work_dir, branch_ref, head_sha, role, accept_ignored=accept_ignored)
         if saved_target_branch is None:
             raise ActionError("Cannot merge into a detached HEAD. Check out a branch first.", status=409)
         target_ref = f"refs/heads/{saved_target_branch}"
@@ -1156,6 +1245,10 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
                 "error": "Tracked uncommitted changes overlap the files to merge.",
                 "conflicts": overlap,
             }
+    elif has_worktree and branch_status is not None and branch_status["head_sha"] is not None:
+        _check_worktree_for_replay(
+            work_dir, branch_ref, branch_status["head_sha"], role, accept_ignored=accept_ignored,
+        )
 
     verified_ids: list[str] = []
     if normalized_commands:
@@ -1212,6 +1305,12 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     needs_merge = (
         branch_status_after is not None and not branch_status_after["merged"] and deleted_merged_sha is None
     )
+    if target_branch_given and expected_target_branch is None and needs_merge and target_after_replay is not None:
+        raise ActionError("Target branch changed during verification; refresh and try again.", status=409)
+    if not needs_merge and has_worktree and branch_status_after is not None and branch_status_after["head_sha"] is not None:
+        _check_worktree_for_replay(
+            work_dir, branch_ref, branch_status_after["head_sha"], role, check_ignored=False,
+        )
 
     merged_sha: str | None = None
     if needs_merge:
@@ -1237,7 +1336,7 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
                 if branch_locked is None or branch_locked["head_sha"] != head_sha:
                     raise ActionError("Worker branch changed during verification; refresh and try again.", status=409)
                 if not branch_locked["merged"]:
-                    _check_worktree_for_replay(work_dir, branch_ref, head_sha, role)
+                    _check_worktree_for_replay(work_dir, branch_ref, head_sha, role, check_ignored=False)
                     if _git_in_progress(project):
                         raise ActionError(
                             "A merge, rebase, or cherry-pick is already in progress in the repository.",
@@ -1477,7 +1576,7 @@ def _request_changes_action(root: Path, data: dict) -> tuple[int, dict]:
     project = project_dir(root)
     base_sha = state.defaults.get("base_sha") if isinstance(state.defaults.get("base_sha"), str) else None
     branch_status = _branch_status(project, base_sha, state.workers[role], clean)
-    settled, _, _ = _completed_settlement(role, ctx, item_rows, replayed, branch_status)
+    settled, _, _ = _completed_settlement(role, ctx, item_rows, replayed, branch_status, state=state)
     if settled:
         raise ActionError(f"Worker {role} is already settled.", status=409)
     if expected_launch != ctx["launch"]:
@@ -1631,25 +1730,108 @@ def _short_finish_result(body: dict[str, Any], gates: dict[str, Any]) -> tuple[d
     return short_body, short_gates
 
 
+def _finish_blockers(gates: dict[str, Any]) -> tuple[list[str], list[str]]:
+    blockers: list[str] = []
+    g3 = gates.get("G3") if isinstance(gates.get("G3"), dict) else {}
+    raw_tamper = g3.get("tamper_detected")
+    outside_paths = (
+        [redact_text(p) for p in raw_tamper if isinstance(p, str)]
+        if isinstance(raw_tamper, list) else []
+    )
+    for name in sorted(gates):
+        gate = gates.get(name)
+        if not isinstance(gate, dict) or gate.get("passed") is True:
+            continue
+        if name == "G1":
+            active = gate.get("active_workers") or gate.get("live_processes") or gate.get("herdr_working") or []
+            if isinstance(active, list) and active:
+                items = ", ".join(redact_text(str(x)) for x in active[:10])
+                blockers.append(f"G1: Workers are still running ({items}).")
+            else:
+                reason = redact_text(str(gate.get("reason") or "")).strip().rstrip(".")
+                blockers.append(f"G1: {reason}." if reason else "G1: Liveness check did not pass.")
+        elif name == "G2":
+            parts = []
+            inc = gate.get("inconclusive_claims")
+            if isinstance(inc, list) and inc:
+                parts.append(f"open claims need resolution ({', '.join(redact_text(str(x)) for x in inc[:10])})")
+            unfilled = gate.get("unfilled_checklist")
+            if isinstance(unfilled, list) and unfilled:
+                ids = [
+                    redact_text(str(row.get("id") if isinstance(row, dict) else row))
+                    for row in unfilled[:10]
+                ]
+                parts.append(f"checklist items are unresolved ({', '.join(ids)})")
+            detail = " and ".join(parts)
+            blockers.append(f"G2: {detail.capitalize()}." if detail else "G2: Checklist or claims gate did not pass.")
+        elif name == "G3":
+            exit_code = g3.get("exit_code")
+            if outside_paths:
+                listed = ", ".join(outside_paths[:10])
+                if exit_code == 0:
+                    blockers.append(
+                        f"G3: Tests passed, but changed files are outside the allowed paths: {listed}."
+                    )
+                elif exit_code is not None:
+                    blockers.append(
+                        f"G3: Tests failed (exit {exit_code}), and changed files are outside the allowed paths: {listed}."
+                    )
+                else:
+                    blockers.append(f"G3: Changed files are outside the allowed paths: {listed}.")
+            else:
+                reason = redact_text(str(g3.get("reason") or "")).strip().rstrip(".")
+                blockers.append(f"G3: {reason}." if reason else "G3: Test gate did not pass.")
+        elif name == "G4":
+            unverified = gate.get("unverified_claims")
+            if isinstance(unverified, list) and unverified:
+                items = ", ".join(redact_text(str(x)) for x in unverified[:10])
+                blockers.append(f"G4: VERIFIED claims need replay: {items}.")
+            else:
+                blockers.append("G4: Evidence gate did not pass.")
+        else:
+            reason = redact_text(str(gate.get("reason") or "")).strip().rstrip(".")
+            blockers.append(f"{name}: {reason}." if reason else f"{name}: Gate did not pass.")
+    return blockers, outside_paths
+
+
 def _finish_action(root: Path, data: dict) -> tuple[int, dict]:
     mission = validate_mission_id(_field(data, "mission"))
+    extra_prefixes = _allowed_prefix_list(data)
     _, events, state = _load_mission(root, mission)
     _require_active(events, state, mission)
     timeout = _claim_timeout(state) + 60.0
     defaults = state.defaults if isinstance(state.defaults, dict) else {}
-    finish_args = (f"--head={project_dir(root)}",) if (defaults.get("g3_cmd") or defaults.get("held_out_bundle")) else ()
+    finish_args: list[str] = []
+    if defaults.get("g3_cmd") or defaults.get("held_out_bundle"):
+        finish_args.append(f"--head={project_dir(root)}")
+    if extra_prefixes:
+        recorded_raw = defaults.get("allowed_prefixes")
+        if isinstance(recorded_raw, list) and recorded_raw:
+            recorded = [p for p in recorded_raw if isinstance(p, str)]
+        else:
+            recorded = list(cli._allowed_prefixes([], defaults.get("config")))
+        combined = list(dict.fromkeys([*recorded, *extra_prefixes]))
+        cli._allowed_prefixes(combined, None)
+        finish_args.extend(f"--allowed-prefix={p}" for p in combined)
     try:
         rc, body = _run_json(
             _command(root, mission, "finish", *finish_args),
             timeout=timeout,
         )
     except ValueError as exc:
-        return 422, {"error": redact_text(str(exc)), "gates": {}}
+        msg = redact_text(str(exc))
+        return 422, {"error": msg, "gates": {}, "blockers": [msg], "outside_paths": []}
     raw_gates = body.get("gate_results") if isinstance(body.get("gate_results"), dict) else {}
     short_body, gates = _short_finish_result(body, raw_gates)
     if rc != 0:
-        msg = body.get("message") or "One or more finish gates did not pass."
-        return 422, {"error": redact_text(str(msg)), "gates": gates}
+        blockers, outside_paths = _finish_blockers(gates)
+        msg = body.get("message") or (blockers[0] if blockers else "One or more finish gates did not pass.")
+        return 422, {
+            "error": redact_text(str(msg)),
+            "gates": gates,
+            "blockers": blockers,
+            "outside_paths": outside_paths,
+        }
     try:
         _stop_lead(root, mission)
     except ActionError:
