@@ -209,6 +209,19 @@ export function TaskTimeline({
     else map.delete(taskId);
   }
 
+  function handleControlBlur(
+    e: React.FocusEvent<HTMLButtonElement>,
+    containerSelector: string,
+  ) {
+    if (!e.currentTarget.isConnected) {
+      return;
+    }
+    const related = e.relatedTarget as Node | null;
+    if (!related || !e.currentTarget.closest(containerSelector)?.contains(related)) {
+      focusedRowRef.current = null;
+    }
+  }
+
   const query = search.trim().toLowerCase();
   const visibleTasks = query
     ? tasks.filter((t) =>
@@ -403,11 +416,7 @@ export function TaskTimeline({
                             onFocus={() => {
                               focusedRowRef.current = { taskId: task.id, control: "expand", lane: task.lane };
                             }}
-                            onBlur={(e) => {
-                              if (!e.currentTarget.closest(".lane-group")?.contains(e.relatedTarget as Node | null)) {
-                                focusedRowRef.current = null;
-                              }
-                            }}
+                            onBlur={(e) => handleControlBlur(e, ".lane-group")}
                             onClick={() => onToggleTask(task)}
                           >
                             <span className="row-title-col">
@@ -475,6 +484,7 @@ export function TaskTimeline({
                               onFocus={() => {
                                 focusedRowRef.current = { taskId: task.id, control: "worker", lane: task.lane };
                               }}
+                              onBlur={(e) => handleControlBlur(e, ".lane-group")}
                               onClick={(e) => onOpenWorker(workerRole, e.currentTarget)}
                             >
                               <Character character={char} pose={pose} size={32} />
@@ -581,6 +591,7 @@ export function TaskTimeline({
                               onFocus={() => {
                                 focusedRowRef.current = { taskId: task.id, control: "expand", lane: task.lane };
                               }}
+                              onBlur={(e) => handleControlBlur(e, ".board-grid")}
                               onClick={() => onToggleTask(task)}
                             >
                               <span className="board-card-head">
@@ -621,6 +632,7 @@ export function TaskTimeline({
                                 onFocus={() => {
                                   focusedRowRef.current = { taskId: task.id, control: "worker", lane: task.lane };
                                 }}
+                                onBlur={(e) => handleControlBlur(e, ".board-grid")}
                                 onClick={(e) => onOpenWorker(workerRole, e.currentTarget)}
                               >
                                 <Character character={char} pose={pose} size={32} />

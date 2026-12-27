@@ -79,6 +79,7 @@ export interface TaskRow {
   readonly harness: string;
   readonly model: string;
   readonly effort: string;
+  readonly first_began_s?: number | null;
   readonly work_began_s: number | null;
   readonly work_ended_s: number | null;
   readonly wait_began_s: number | null;

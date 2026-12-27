@@ -1,4 +1,4 @@
-import type { LeadState, TaskClaim, TaskRow, WatchMission } from "./types";
+import type { LeadState, TaskClaim, TaskRow, WatchMission, WorkerDetail, WorkerLegacyRow } from "./types";
 
 export function formatDuration(seconds: number | null): string {
   if (seconds === null || !Number.isFinite(seconds)) {
@@ -820,4 +820,48 @@ export function isConfirmationTargetValid(
     task.role === target.role &&
     task.launch === target.launch
   );
+}
+
+export function hasWorkerNamedLead(tasks: readonly TaskRow[]): boolean {
+  return tasks.some((t) => t.kind === "worker" && (t.role ?? t.id) === "lead");
+}
+
+export function resolveShownWorkerRole(
+  displayedRole: string | null,
+  tasks: readonly TaskRow[],
+  workers: readonly WorkerLegacyRow[],
+  lead: LeadState | null,
+): { readonly role: string | null; readonly showingLead: boolean; readonly workerNamedLead: boolean } {
+  const workerNamedLead = hasWorkerNamedLead(tasks);
+  const showingLead =
+    !workerNamedLead &&
+    (displayedRole === "lead" ||
+      (displayedRole === null && lead !== null && workers.length === 0));
+  if (showingLead) {
+    return { role: "lead", showingLead: true, workerNamedLead };
+  }
+  const selectedTask =
+    tasks.find((t) => t.kind === "worker" && (t.role ?? t.id) === displayedRole) ??
+    (displayedRole === null ? tasks.find((t) => t.kind === "worker") ?? null : null);
+  const selectedWorker =
+    workers.find((w) => w.name === (selectedTask?.role ?? displayedRole)) ?? null;
+  return {
+    role: displayedRole ?? selectedTask?.role ?? selectedWorker?.name ?? null,
+    showingLead: false,
+    workerNamedLead,
+  };
+}
+
+export function isTerminalWorkerState(state: string, kind: "worker" | "lead"): boolean {
+  const s = state.trim().toLowerCase();
+  if (kind === "lead") {
+    return s === "stopped";
+  }
+  return s === "done" || s === "failed" || s === "reaped";
+}
+
+export function isTerminalWorkerDetail(
+  detail: Pick<WorkerDetail, "kind" | "state" | "running">,
+): boolean {
+  return !detail.running && isTerminalWorkerState(detail.state, detail.kind);
 }

@@ -242,18 +242,30 @@ describe("worker view interactions and polling", () => {
     }
   });
 
-  it("polls /api/worker only while open, stops after final read when finished, and keeps open step disclosures across polls", async () => {
+  it("polls /api/worker for the shown rail worker and open inspector, stops on terminal state, and keeps open step disclosures across polls", async () => {
     vi.useFakeTimers();
     try {
-      let call = 0;
+      let scoutCalls = 0;
       const getWorker = vi.fn(async (params: { readonly mission: string; readonly role: string }) => {
-        call += 1;
+        if (params.role === "coder-1") {
+          return makeWorkerDetailFixture({
+            mission: params.mission,
+            role: "coder-1",
+            launch: "launch-001",
+            running: false,
+            state: "done",
+            lane: "review",
+            ended_at: "2026-12-27T07:50:10Z",
+          });
+        }
+        scoutCalls += 1;
         return makeWorkerDetailFixture({
           mission: params.mission,
           role: params.role,
-          running: call === 1,
-          state: call === 1 ? "running" : "passed",
-          ended_at: call === 1 ? null : "2026-12-27T07:56:00Z",
+          launch: "launch-002",
+          running: scoutCalls === 1,
+          state: scoutCalls === 1 ? "running" : "done",
+          ended_at: scoutCalls === 1 ? null : "2026-12-27T07:56:00Z",
           cost_usd: null,
         });
       });
@@ -269,16 +281,20 @@ describe("worker view interactions and polling", () => {
         await Promise.resolve();
       });
 
-      // Not polled while closed
-      expect(getWorker).not.toHaveBeenCalled();
+      // Right rail polls its shown worker (coder-1) once and stops on terminal state "done"
+      expect(getWorker).toHaveBeenCalledTimes(1);
+      expect(getWorker).toHaveBeenLastCalledWith(
+        { mission: "web-fix-token-race-1a2b3c4d", role: "coder-1" },
+        expect.any(AbortSignal),
+      );
 
-      // Open worker view -> first read starts (running: true)
+      // Open worker view for scout-1 -> first read starts (running: true)
       fireEvent.click(screen.getByRole("button", { name: /open worker scout-1/i }));
       await act(async () => {
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(getWorker).toHaveBeenCalledTimes(1);
+      expect(scoutCalls).toBe(1);
 
       const view = screen.getByTestId("worker-view");
       expect(within(view).getByText("not reported")).toBeInTheDocument();
@@ -289,23 +305,23 @@ describe("worker view interactions and polling", () => {
       detailsEl.open = true;
       fireEvent(detailsEl, new Event("toggle"));
 
-      // Second read returns running: false (final read)
+      // Second read returns running: false, state: "done" (terminal read)
       await act(async () => {
         vi.advanceTimersByTime(1100);
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(getWorker).toHaveBeenCalledTimes(2);
+      expect(scoutCalls).toBe(2);
       expect(detailsEl.open).toBe(true);
       expect(within(view).getByText("Ended")).toBeInTheDocument();
-      expect(view.querySelector(".worker-now-text")?.textContent).toBe("passed");
+      expect(view.querySelector(".worker-now-text")?.textContent).toBe("finished");
 
       // Further timer advances must NOT poll again
       await act(async () => {
         vi.advanceTimersByTime(5000);
         await Promise.resolve();
       });
-      expect(getWorker).toHaveBeenCalledTimes(2);
+      expect(scoutCalls).toBe(2);
     } finally {
       vi.useRealTimers();
     }
