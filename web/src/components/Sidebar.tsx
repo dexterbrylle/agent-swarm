@@ -1,0 +1,165 @@
+import { formatMissionLabel } from "../format";
+import type { SetupInfo, SidebarSection } from "../types";
+
+interface SidebarProps {
+  readonly setup: SetupInfo | null;
+  readonly section: SidebarSection;
+  readonly onSelectSection: (section: SidebarSection) => void;
+  readonly history: readonly string[];
+  readonly selectedMission: string;
+  readonly activeMissionId: string | null;
+  readonly onSelectMission: (missionId: string) => void;
+  readonly reviewCount: number;
+  readonly agentCount: number;
+  readonly branchCount: number;
+  readonly gatesSummary: string;
+  readonly mobileOpen: boolean;
+  readonly onCloseMobile: () => void;
+}
+
+const NAV_ITEMS: readonly { readonly id: SidebarSection; readonly label: string }[] = [
+  { id: "tasks", label: "Tasks" },
+  { id: "agents", label: "Agents" },
+  { id: "codebase", label: "Codebase" },
+  { id: "gates", label: "Gates" },
+];
+
+export function Sidebar({
+  setup,
+  section,
+  onSelectSection,
+  history,
+  selectedMission,
+  activeMissionId,
+  onSelectMission,
+  reviewCount,
+  agentCount,
+  branchCount,
+  gatesSummary,
+  mobileOpen,
+  onCloseMobile,
+}: SidebarProps) {
+  function badgeFor(id: SidebarSection): { text: string; amber: boolean } | null {
+    switch (id) {
+      case "tasks":
+        return reviewCount > 0 ? { text: String(reviewCount), amber: true } : null;
+      case "agents":
+        return agentCount > 0 ? { text: String(agentCount), amber: false } : null;
+      case "codebase":
+        return branchCount > 0 ? { text: String(branchCount), amber: false } : null;
+      case "gates":
+        return gatesSummary ? { text: gatesSummary, amber: false } : null;
+    }
+  }
+
+  const missionIds = Array.from(
+    new Set([selectedMission, ...history].filter((id) => id.length > 0)),
+  );
+
+  return (
+    <>
+      {mobileOpen && (
+        <div
+          className="mobile-backdrop"
+          aria-hidden="true"
+          onClick={onCloseMobile}
+        />
+      )}
+      <aside className={`sidebar${mobileOpen ? " open" : ""}`} aria-label="Workspace navigation">
+        <div className="sidebar-brand">
+          <img src="/scout.svg" alt="" width={22} height={22} />
+          <div className="sidebar-brand-text">
+            <span className="sidebar-brand-name">Agent Swarm</span>
+            <span className="sidebar-brand-sub" title={setup?.project ?? ""}>
+              {setup?.project || "Local workspace"}
+            </span>
+          </div>
+        </div>
+
+        <div className="sidebar-scroll">
+          <div>
+            <h2 className="sidebar-group-title">Workspace</h2>
+            <nav className="sidebar-nav" aria-label="Views">
+              {NAV_ITEMS.map((item) => {
+                const badge = badgeFor(item.id);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="sidebar-item"
+                    aria-current={section === item.id ? "page" : undefined}
+                    onClick={() => {
+                      onSelectSection(item.id);
+                      onCloseMobile();
+                    }}
+                  >
+                    <span className="sidebar-item-label">{item.label}</span>
+                    {badge && (
+                      <span
+                        className={`sidebar-badge${badge.amber ? " sidebar-badge-amber" : ""}`}
+                      >
+                        {badge.text}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          <div>
+            <h2 className="sidebar-group-title">Missions</h2>
+            <nav className="sidebar-nav" aria-label="Missions">
+              <button
+                type="button"
+                className="sidebar-item"
+                aria-current={selectedMission === "" ? "true" : undefined}
+                onClick={() => {
+                  onSelectMission("");
+                  onCloseMobile();
+                }}
+              >
+                <span className="sidebar-item-label">Current mission</span>
+              </button>
+              {missionIds.map((id) => {
+                const isSelected = selectedMission === id || (selectedMission === "" && activeMissionId === id);
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    className="sidebar-item"
+                    title={id}
+                    aria-current={isSelected && selectedMission === id ? "true" : undefined}
+                    onClick={() => {
+                      onSelectMission(id);
+                      onCloseMobile();
+                    }}
+                  >
+                    <span className="sidebar-item-label">{formatMissionLabel(id)}</span>
+                  </button>
+                );
+              })}
+              {missionIds.length === 0 && (
+                <p className="text-muted" style={{ padding: "4px 8px", fontSize: "12px" }}>
+                  No missions yet
+                </p>
+              )}
+            </nav>
+          </div>
+        </div>
+
+        <div className="sidebar-footer">
+          <span
+            className={`status-dot${setup?.is_git_repo ? (setup.dirty ? " status-dot-wait" : " status-dot-live") : ""}`}
+            aria-hidden="true"
+          />
+          <span className="sidebar-footer-text mono" title={setup?.branch ?? ""}>
+            {setup?.is_git_repo
+              ? `${setup.branch ?? "detached"}${setup.dirty ? " (dirty)" : ""}`
+              : "No git repository"}
+          </span>
+        </div>
+      </aside>
+    </>
+  );
+}

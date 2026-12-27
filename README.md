@@ -76,15 +76,17 @@ asw finish
 
 ## Start and watch swarms in your browser
 
-Run `asw watch --web` in the project you want to work on. From this checkout, use `uv run asw watch --web`. Open the private URL printed in the terminal. Anyone with the URL and access to this loopback server can read mission output and launch workers using your accounts. Keep it private and only run the server in trusted projects.
+Run `asw watch --web` in the project you want to work on. From this checkout, use `uv run asw watch --web`. Open the private URL printed in the terminal (the token is read from the URL hash, kept in `sessionStorage`, and stripped from the address bar). Anyone with the URL and access to this loopback server can read mission output, launch workers, and run replay commands using your accounts. Keep it private and only run the server in trusted projects.
 
 ![Worker timeline and activity during an offline test run](site/web-dashboard.png)
 
-Choose **New swarm**, enter an objective and a completion condition, then give each worker a role, profile and assignment. Profiles use the project's configured models. Workers start read-only. Enable edits individually to give each writer a separate Git worktree and branch. **Start swarm** dispatches the workers directly in one headless wave and collects their results automatically. Normal provider charges apply.
+Choose **New swarm** to start either an **Autonomous lead** or a **Custom wave**. Both modes accept a done predicate, optional test command, held-out paths, and spend/spawn/token/wave/wall-clock budgets. Autonomous lead launches a headless lead CLI with an explicit tool allowlist and shows why any unavailable CLI is disabled. Custom wave lets you assign 1 to 20 workers with per-worker edit access in separate Git worktrees (disabled with a reason when write access is not configured). Normal provider charges apply.
 
-The timeline shows the latest launch for each role. Select a row to follow its sanitized output, or pause the output to read it. The dashboard also follows missions started in the terminal. Use the history picker to inspect another mission, or pass `--mission-id ID` to open one initially.
+The cockpit tracks waiting reviews, average work time, average review wait, and spend against budget. **Where each task waits** plots agent work and human review wait on a shared timeline across collapsible **Review**, **In progress**, **To do**, and **Done** lanes, with a **Board** switch and sidebar views for **Tasks**, **Agents**, **Codebase** (branch status and diffs), **Gates**, and mission history.
 
-Each assignment creates a checklist item named for the role. Review results, verify claims, merge any changes and use `asw resolve ROLE --why "..." --mission-id ID` and `asw finish --mission-id ID` in the terminal. For held-out tests or a custom test command, start the mission with `asw start` and watch it from the browser. Closing the tab or stopping the server with Ctrl+C leaves launched workers and collectors running.
+Expand any review row to inspect what the worker did, review its claims and replay status, inspect the committed diff in the diff drawer, edit the replay commands **Approve** will run (which run unsandboxed on this computer), and either **Approve** (replay, merge, resolve, and record approval) or **Request changes** to spawn a follow-up revision. You can also resolve checklist items, reap workers, stop the lead, abort the mission, or run **Finish mission** directly from the cockpit. Closing the tab or stopping the server with Ctrl+C leaves launched workers and collectors running.
+
+For source checkouts, the browser app lives in `web/` and compiles into `src/asw/data/web/`. Run `make web-test` to typecheck and run Vitest, and `make web-build` to rebuild the committed assets.
 
 ## Watch a mission
 

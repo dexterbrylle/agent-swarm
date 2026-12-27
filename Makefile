@@ -12,7 +12,7 @@ SKILL_DIRS := \
 	$(HOME)/.gemini/config/skills \
 	$(HOME)/.pi/agent/skills
 
-.PHONY: help sync test test-v smoke build check-wheel check install install-skills uninstall-skills clean
+.PHONY: help sync test test-v smoke build check-wheel check install install-skills uninstall-skills clean web-install web-build web-test
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*##/ {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -62,6 +62,16 @@ uninstall-skills: ## Remove agent-swarm-skill symlinks from agent CLI skill dire
 			echo "Removed $$dir/$(SKILL_NAME)"; \
 		fi; \
 	done
+
+web-install: ## Install web dashboard dependencies from lockfile
+	npm --prefix web ci
+
+web-test: ## Typecheck and run Vitest for the web dashboard
+	npm --prefix web run typecheck
+	npm --prefix web run test
+
+web-build: ## Build the web dashboard assets into src/asw/data/web
+	npm --prefix web run build
 
 clean: ## Remove build, test, and Python cache artifacts
 	rm -rf dist build .pytest_cache

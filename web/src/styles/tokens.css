@@ -1,0 +1,69 @@
+@font-face {
+  font-family: "Geist";
+  src: url("/geist.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/geist-mono.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+
+  --bg-canvas: #0d0d0f;
+  --bg-sidebar: #111114;
+  --bg-panel: #161619;
+  --bg-panel-hover: #1a1b1f;
+  --bg-review: #1c1d21;
+  --bg-input: #111114;
+  --bg-elevated: #222328;
+
+  --border-subtle: #26272c;
+  --border-strong: #363840;
+  --border-review: rgba(212, 242, 104, 0.34);
+
+  --text-primary: #ececf0;
+  --text-secondary: #9c9da7;
+  --text-muted: #8a8b96;
+
+  --lime: #d4f268;
+  --lime-ink: #11130b;
+  --lime-tint: rgba(212, 242, 104, 0.1);
+
+  --amber: #f0a43a;
+  --amber-stripe: rgba(240, 164, 58, 0.22);
+  --amber-tint: rgba(240, 164, 58, 0.1);
+  --amber-border: rgba(240, 164, 58, 0.36);
+
+  --red: #f06c75;
+  --red-tint: rgba(240, 108, 117, 0.12);
+  --red-border: rgba(240, 108, 117, 0.38);
+
+  --neutral-btn-bg: #eaeaee;
+  --neutral-btn-ink: #111114;
+  --neutral-btn-hover: #ffffff;
+
+  --bar-done-solid: #696b75;
+  --bar-done-stripe: rgba(138, 139, 150, 0.3);
+  --bar-done-bg: rgba(138, 139, 150, 0.1);
+
+  --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --text-base: 13px;
+  --text-secondary-size: 12px;
+  --text-xs: 11px;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+
+  --sidebar-width: 220px;
+  --topbar-height: 48px;
+}
