@@ -360,6 +360,7 @@ function parseTask(raw: unknown, path: string): TaskRow {
     harness: expectStringOrEmpty(obj.harness, `${path}.harness`),
     model: expectStringOrEmpty(obj.model, `${path}.model`),
     effort: expectStringOrEmpty(obj.effort, `${path}.effort`),
+    first_began_s: expectNullableNumber(obj.first_began_s, `${path}.first_began_s`),
     work_began_s: expectNullableNumber(obj.work_began_s, `${path}.work_began_s`),
     work_ended_s: expectNullableNumber(obj.work_ended_s, `${path}.work_ended_s`),
     wait_began_s: expectNullableNumber(obj.wait_began_s, `${path}.wait_began_s`),

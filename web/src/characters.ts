@@ -71,7 +71,13 @@ export function poseForState(
   if (s === "failed" || s === "reaped" || s === "blocked" || v === "blocked") {
     return "failed";
   }
-  if (s === "passed" || s === "approved" || options?.approved === true || v === "pass") {
+  if (s === "issues" || v === "issues") {
+    return "idle";
+  }
+  if (s === "passed" || v === "pass") {
+    return "done";
+  }
+  if ((s === "approved" || options?.approved === true) && v === "") {
     return "done";
   }
   return "idle";
@@ -92,8 +98,8 @@ function hashOffset(key: string): number {
 }
 
 function compareLaunchOrder(a: TaskRow, b: TaskRow): number {
-  const aStart = a.work_began_s ?? Number.POSITIVE_INFINITY;
-  const bStart = b.work_began_s ?? Number.POSITIVE_INFINITY;
+  const aStart = a.first_began_s ?? a.work_began_s ?? Number.POSITIVE_INFINITY;
+  const bStart = b.first_began_s ?? b.work_began_s ?? Number.POSITIVE_INFINITY;
   if (aStart !== bStart) {
     return aStart - bStart;
   }

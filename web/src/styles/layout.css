@@ -682,6 +682,15 @@ button:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 12px;
+  position: sticky;
+  top: 12px;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.cockpit-rail > .panel {
+  flex: 0 0 auto;
 }
 
 /* Panel Base */
@@ -1800,6 +1809,7 @@ button:focus-visible,
   border-radius: 0;
   border: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   height: 100dvh;
   background: var(--bg-panel);
 }
@@ -2369,6 +2379,9 @@ button:focus-visible,
   .cockpit-rail {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    position: static;
+    max-height: none;
+    overflow-y: visible;
   }
   .board-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

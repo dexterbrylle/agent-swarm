@@ -33,13 +33,16 @@ import {
   buildInitialClaimCommands,
   captureReviewBaseline,
   detectReviewChanges,
+  hasWorkerNamedLead,
   inspectHiddenCommandChars,
   isClaimMissingCommand,
   isConfirmationTargetValid,
   isMissionActionable,
   isTaskReviewActionable,
+  isTerminalWorkerDetail,
   isUnmergedTargetMissing,
   reconcileClaimCommands,
+  resolveShownWorkerRole,
   taskScopeKey,
   type AbortMissionTarget,
   type ReapLeadTarget,
@@ -116,6 +119,88 @@ function focusSectionHeading(section: SidebarSection): void {
     gates: "gates-panel-heading",
   };
   document.getElementById(idMap[section])?.focus();
+}
+
+interface PageScrollLockState {
+  count: number;
+  htmlOverflow: string;
+  bodyOverflow: string;
+  htmlPaddingRight: string;
+  bodyPaddingRight: string;
+}
+
+const DIALOG_SCROLL_LOCK = "__aswDialogScrollLock";
+
+// Shares the ref-counted lock used by DiffDrawer and NewSwarmDialog.
+function acquirePageScrollLock(): () => void {
+  const holder = window as unknown as Record<string, unknown>;
+  let state = holder[DIALOG_SCROLL_LOCK] as PageScrollLockState | undefined;
+  if (!state) {
+    state = {
+      count: 0,
+      htmlOverflow: "",
+      bodyOverflow: "",
+      htmlPaddingRight: "",
+      bodyPaddingRight: "",
+    };
+    holder[DIALOG_SCROLL_LOCK] = state;
+  }
+  const lock = state;
+  if (lock.count === 0) {
+    lock.htmlOverflow = document.documentElement.style.overflow;
+    lock.bodyOverflow = document.body.style.overflow;
+    lock.htmlPaddingRight = document.documentElement.style.paddingRight;
+    lock.bodyPaddingRight = document.body.style.paddingRight;
+    document.documentElement.style.overflow = "hidden";
+    document.body.style.overflow = "hidden";
+  }
+  lock.count += 1;
+  let released = false;
+  return () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    lock.count = Math.max(0, lock.count - 1);
+    if (lock.count === 0) {
+      document.documentElement.style.overflow = lock.htmlOverflow;
+      document.body.style.overflow = lock.bodyOverflow;
+      document.documentElement.style.paddingRight = lock.htmlPaddingRight;
+      document.body.style.paddingRight = lock.bodyPaddingRight;
+    }
+  };
+}
+
+function getActiveDetailRole(
+  inspectorRole: string | null,
+  activeSection: SidebarSection,
+  selRole: string | null,
+  mission: WatchMission | null,
+): string | null {
+  if (inspectorRole !== null) {
+    return inspectorRole;
+  }
+  if (activeSection !== "tasks" || !mission) {
+    return null;
+  }
+  return resolveShownWorkerRole(
+    selRole ?? mission.selected ?? null,
+    mission.tasks,
+    mission.workers,
+    mission.lead,
+  ).role;
+}
+
+function findTaskForRole(mission: WatchMission, role: string): TaskRow | null {
+  const workerNamedLead = hasWorkerNamedLead(mission.tasks);
+  if (role === "lead" && !workerNamedLead) {
+    return mission.tasks.find((t) => t.kind === "lead") ?? null;
+  }
+  return mission.tasks.find((t) => t.kind === "worker" && (t.role ?? t.id) === role) ?? null;
+}
+
+function cleanCurrentUrl(): string {
+  return `${window.location.pathname || "/"}${window.location.search || ""}`;
 }
 
 export function App({
@@ -232,9 +317,20 @@ export function App({
   const workerAbortRef = useRef<AbortController | null>(null);
   const workerReqVersionRef = useRef(0);
   const workerFinishedKeyRef = useRef<string | null>(null);
+  const workerDetailRoleRef = useRef<string | null>(null);
+  const effectiveDetailRoleRef = useRef<string | null>(null);
+  const workerDetailRef = useRef<WorkerDetail | null>(null);
+  workerDetailRef.current = workerDetail;
+  const lastWatchTaskSigRef = useRef<string | null>(null);
+  const pollWorkerDetailRef = useRef<
+    ((missionId: string, role: string, force?: boolean) => Promise<void>) | null
+  >(null);
   const workerOpenerRef = useRef<HTMLButtonElement | null>(null);
   const workerPushedHistoryRef = useRef(false);
 
+  const diffTargetRef = useRef(diffTarget);
+  diffTargetRef.current = diffTarget;
+  const diffPushedHistoryRef = useRef(false);
   const diffAbortRef = useRef<AbortController | null>(null);
   const diffRequestIdRef = useRef(0);
   const focusSeqRef = useRef(0);
@@ -254,6 +350,14 @@ export function App({
     workerAbortRef.current = null;
   }, []);
 
+  const clearPushedHistory = useCallback(() => {
+    if (workerPushedHistoryRef.current || diffPushedHistoryRef.current) {
+      window.history.replaceState(null, "", cleanCurrentUrl());
+    }
+    workerPushedHistoryRef.current = false;
+    diffPushedHistoryRef.current = false;
+  }, []);
+
   const expireSession = useCallback(() => {
     if (sessionExpiredRef.current) {
       return;
@@ -265,6 +369,9 @@ export function App({
     setConfirmHeaderAbortTarget(null);
     setWorkerViewRole(null);
     workerViewRoleRef.current = null;
+    workerDetailRoleRef.current = null;
+    effectiveDetailRoleRef.current = null;
+    workerDetailRef.current = null;
     setWorkerDetail(null);
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
@@ -276,12 +383,14 @@ export function App({
     diffRequestIdRef.current += 1;
     diffAbortRef.current?.abort();
     diffAbortRef.current = null;
+    diffTargetRef.current = null;
+    clearPushedHistory();
     setDiffTarget(null);
     setDiffData(null);
     setDiffError(null);
     setDiffLoading(false);
     clearSessionToken();
-  }, [stopWorkerPolling]);
+  }, [clearPushedHistory, stopWorkerPolling]);
 
   const isViewingMission = useCallback((missionId: string): boolean => {
     if (sessionExpiredRef.current) {
@@ -344,17 +453,20 @@ export function App({
     };
   }, []);
 
-  // Lock body scrolling while mobile menu is open (audit fix #7)
+  const phoneWorkerViewOpen =
+    isPhone &&
+    workerViewRole !== null &&
+    snapshotRecord !== null &&
+    (selectedMission === "" || snapshotRecord.requestedMission === selectedMission) &&
+    snapshotRecord.snapshot.kind === "mission";
+
+  // Lock page scrolling (html + body) while mobile menu or phone worker view is open.
   useEffect(() => {
-    if (!isMobile || !mobileMenuOpen) {
+    if (!(isMobile && mobileMenuOpen) && !phoneWorkerViewOpen) {
       return;
     }
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = prev;
-    };
-  }, [isMobile, mobileMenuOpen]);
+    return acquirePageScrollLock();
+  }, [isMobile, mobileMenuOpen, phoneWorkerViewOpen]);
 
   const loadOptions = useCallback(async () => {
     if (!client || sessionExpiredRef.current) return;
@@ -394,7 +506,7 @@ export function App({
 
       const version = ++pollVersionRef.current;
       const requestedMission = selectedMissionRef.current;
-      const requestedRole = selectedRoleRef.current ?? null;
+      const requestedRole = workerViewRoleRef.current ?? selectedRoleRef.current ?? null;
 
       let timedOut = false;
       const timeoutId = window.setTimeout(() => {
@@ -429,6 +541,41 @@ export function App({
         };
         snapshotRecordRef.current = nextRecord;
         setSnapshotRecord(nextRecord);
+        if (next.kind === "mission") {
+          const activeRole = getActiveDetailRole(
+            workerViewRoleRef.current,
+            sectionRef.current,
+            selectedRoleRef.current,
+            next,
+          );
+          const currentDetail = workerDetailRef.current;
+          if (
+            activeRole !== null &&
+            currentDetail !== null &&
+            currentDetail.mission === next.mission_id &&
+            currentDetail.role === activeRole
+          ) {
+            const activeTask = findTaskForRole(next, activeRole);
+            if (activeTask !== null) {
+              const taskSig = `${next.mission_id}\0${activeRole}\0${activeTask.launch ?? ""}\0${activeTask.state.trim().toLowerCase()}`;
+              const launchChanged = (activeTask.launch ?? null) !== (currentDetail.launch ?? null);
+              const stateChanged =
+                activeTask.state.trim().toLowerCase() !== currentDetail.state.trim().toLowerCase();
+              const watchChanged = lastWatchTaskSigRef.current !== taskSig;
+              lastWatchTaskSigRef.current = taskSig;
+              if (launchChanged || (stateChanged && watchChanged)) {
+                workerFinishedKeyRef.current = null;
+                effectiveDetailRoleRef.current = activeRole;
+                void pollWorkerDetailRef.current?.(next.mission_id, activeRole, true);
+              }
+            }
+          } else if (activeRole !== null) {
+            const activeTask = findTaskForRole(next, activeRole);
+            if (activeTask !== null) {
+              lastWatchTaskSigRef.current = `${next.mission_id}\0${activeRole}\0${activeTask.launch ?? ""}\0${activeTask.state.trim().toLowerCase()}`;
+            }
+          }
+        }
         setConnection("live");
         setLastUpdatedAt(new Date().toISOString());
         setPollError(null);
@@ -480,7 +627,7 @@ export function App({
       if (!client || !mountedRef.current || sessionExpiredRef.current) {
         return;
       }
-      if (workerViewRoleRef.current !== role) {
+      if (effectiveDetailRoleRef.current !== role) {
         return;
       }
       const key = `${missionId}\0${role}`;
@@ -511,15 +658,16 @@ export function App({
           !mountedRef.current ||
           sessionExpiredRef.current ||
           version !== workerReqVersionRef.current ||
-          workerViewRoleRef.current !== role
+          effectiveDetailRoleRef.current !== role
         ) {
           return;
         }
+        workerDetailRef.current = data;
         setWorkerDetail(data);
         setWorkerDetailError(null);
         setWorkerDetailLoading(false);
 
-        if (!data.running) {
+        if (isTerminalWorkerDetail(data)) {
           workerFinishedKeyRef.current = key;
           return;
         }
@@ -533,7 +681,7 @@ export function App({
         if (
           !mountedRef.current ||
           version !== workerReqVersionRef.current ||
-          workerViewRoleRef.current !== role
+          effectiveDetailRoleRef.current !== role
         ) {
           return;
         }
@@ -565,6 +713,7 @@ export function App({
     },
     [client, expireSession, watchTimeoutMs],
   );
+  pollWorkerDetailRef.current = pollWorkerDetail;
 
   const loadSetupAndStart = useCallback(async () => {
     if (!client || sessionExpiredRef.current) return;
@@ -612,8 +761,8 @@ export function App({
         void pollOnce(false);
         const rec = snapshotRecordRef.current;
         const activeMissionId = rec?.snapshot.kind === "mission" ? rec.snapshot.mission_id : null;
-        if (activeMissionId && workerViewRoleRef.current) {
-          void pollWorkerDetail(activeMissionId, workerViewRoleRef.current, false);
+        if (activeMissionId && effectiveDetailRoleRef.current) {
+          void pollWorkerDetail(activeMissionId, effectiveDetailRoleRef.current, false);
         }
       }
     }
@@ -623,13 +772,26 @@ export function App({
 
   const closeWorkerViewInternal = useCallback(
     (restoreFocus: boolean) => {
-      stopWorkerPolling();
-      workerFinishedKeyRef.current = null;
+      const rec = snapshotRecordRef.current;
+      const liveMission = rec?.snapshot.kind === "mission" ? rec.snapshot : null;
+      const nextDetailRole = getActiveDetailRole(
+        null,
+        sectionRef.current,
+        selectedRoleRef.current,
+        liveMission,
+      );
       workerViewRoleRef.current = null;
       setWorkerViewRole(null);
-      setWorkerDetail(null);
-      setWorkerDetailError(null);
-      setWorkerDetailLoading(false);
+      if (!nextDetailRole) {
+        stopWorkerPolling();
+        workerFinishedKeyRef.current = null;
+        workerDetailRoleRef.current = null;
+        effectiveDetailRoleRef.current = null;
+        workerDetailRef.current = null;
+        setWorkerDetail(null);
+        setWorkerDetailError(null);
+        setWorkerDetailLoading(false);
+      }
       if (restoreFocus) {
         const opener = workerOpenerRef.current;
         workerOpenerRef.current = null;
@@ -647,6 +809,27 @@ export function App({
     [stopWorkerPolling],
   );
 
+  const closeDiffInternal = useCallback(() => {
+    diffRequestIdRef.current += 1;
+    diffAbortRef.current?.abort();
+    diffAbortRef.current = null;
+    diffTargetRef.current = null;
+    setDiffTarget(null);
+    setDiffData(null);
+    setDiffError(null);
+    setDiffLoading(false);
+  }, []);
+
+  const closeDiff = useCallback(() => {
+    if (diffPushedHistoryRef.current) {
+      diffPushedHistoryRef.current = false;
+      closeDiffInternal();
+      window.history.back();
+      return;
+    }
+    closeDiffInternal();
+  }, [closeDiffInternal]);
+
   const handleCloseWorkerView = useCallback(() => {
     if (workerPushedHistoryRef.current) {
       workerPushedHistoryRef.current = false;
@@ -657,9 +840,14 @@ export function App({
     closeWorkerViewInternal(true);
   }, [closeWorkerViewInternal]);
 
-  // Browser Back button closes phone worker view (keep token out of address bar)
+  // Browser Back closes the topmost phone overlay (diff first, then worker view).
   useEffect(() => {
     function handlePopState(event: PopStateEvent) {
+      if (diffTargetRef.current !== null) {
+        diffPushedHistoryRef.current = false;
+        closeDiffInternal();
+        return;
+      }
       if (!workerViewRoleRef.current) {
         return;
       }
@@ -671,7 +859,7 @@ export function App({
     }
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
-  }, [closeWorkerViewInternal]);
+  }, [closeDiffInternal, closeWorkerViewInternal]);
 
   const handleOpenWorker = useCallback(
     (role: string, opener: HTMLButtonElement | null) => {
@@ -688,8 +876,8 @@ export function App({
       }
 
       if (isPhoneRef.current && !wasOpen) {
-        const cleanUrl = `${window.location.pathname || "/"}${window.location.search || ""}`;
-        window.history.pushState({ aswWorkerView: true, role }, "", cleanUrl);
+        setMobileMenuOpen(false);
+        window.history.pushState({ aswWorkerView: true, role }, "", cleanCurrentUrl());
         workerPushedHistoryRef.current = true;
       }
 
@@ -697,10 +885,13 @@ export function App({
       setSelectedRole(role);
       workerViewRoleRef.current = role;
       setWorkerViewRole(role);
+      effectiveDetailRoleRef.current = role;
+      workerDetailRoleRef.current = `${liveMissionId}\0${role}`;
 
       // Immediately clear previous worker data so stale data is never shown.
       stopWorkerPolling();
       workerFinishedKeyRef.current = null;
+      workerDetailRef.current = null;
       setWorkerDetail(null);
       setWorkerDetailError(null);
       setWorkerDetailLoading(true);
@@ -710,16 +901,6 @@ export function App({
     },
     [pollOnce, pollWorkerDetail, stopWorkerPolling],
   );
-
-  const closeDiff = useCallback(() => {
-    diffRequestIdRef.current += 1;
-    diffAbortRef.current?.abort();
-    diffAbortRef.current = null;
-    setDiffTarget(null);
-    setDiffData(null);
-    setDiffError(null);
-    setDiffLoading(false);
-  }, []);
 
   const fetchDiff = useCallback(
     async (missionId: string, role: string, taskId: string | null) => {
@@ -787,8 +968,15 @@ export function App({
     setSelectedMission(missionId);
     setSelectedRole(null);
     closeWorkerViewInternal(false);
-    workerPushedHistoryRef.current = false;
-    closeDiff();
+    stopWorkerPolling();
+    workerDetailRoleRef.current = null;
+    effectiveDetailRoleRef.current = null;
+    workerDetailRef.current = null;
+    setWorkerDetail(null);
+    setWorkerDetailError(null);
+    setWorkerDetailLoading(false);
+    closeDiffInternal();
+    clearPushedHistory();
     setNotice(null);
     setPollError(null);
     setConnection("connecting");
@@ -1478,13 +1666,19 @@ export function App({
         ? existingDraft.baseline.head_sha
         : task?.branch_status?.head_sha ?? null;
 
-    setDiffTarget({
+    if (isPhoneRef.current && workerViewRoleRef.current !== null && diffTargetRef.current === null) {
+      window.history.pushState({ aswDiff: true, role }, "", cleanCurrentUrl());
+      diffPushedHistoryRef.current = true;
+    }
+    const nextDiffTarget = {
       mission: missionId,
       role,
       taskId: task?.id ?? null,
       expectedHeadSha,
       hasReviewBaseline: existingDraft !== null,
-    });
+    };
+    diffTargetRef.current = nextDiffTarget;
+    setDiffTarget(nextDiffTarget);
     setDiffData(null);
     void fetchDiff(missionId, role, task?.id ?? null);
   }
@@ -1514,9 +1708,16 @@ export function App({
     setSelectedMission(response.mission);
     setSelectedRole(null);
     closeWorkerViewInternal(false);
-    workerPushedHistoryRef.current = false;
+    stopWorkerPolling();
+    workerDetailRoleRef.current = null;
+    effectiveDetailRoleRef.current = null;
+    workerDetailRef.current = null;
+    setWorkerDetail(null);
+    setWorkerDetailError(null);
+    setWorkerDetailLoading(false);
     setSection("tasks");
-    closeDiff();
+    closeDiffInternal();
+    clearPushedHistory();
     setConfirmHeaderAbortTarget(null);
     setHeaderAbortReason("");
     setNotice(
@@ -1534,6 +1735,37 @@ export function App({
   const snapshot = snapshotMatchesSelection ? snapshotRecord.snapshot : null;
   const mission = snapshot?.kind === "mission" ? snapshot : null;
   const missionId = mission?.mission_id ?? null;
+
+  const effectiveDetailRole = getActiveDetailRole(workerViewRole, section, selectedRole, mission);
+  effectiveDetailRoleRef.current = effectiveDetailRole;
+
+  useEffect(() => {
+    if (!client || sessionExpired) {
+      return;
+    }
+    if (!missionId || !effectiveDetailRole) {
+      if (workerDetailRoleRef.current !== null) {
+        workerDetailRoleRef.current = null;
+        stopWorkerPolling();
+        workerFinishedKeyRef.current = null;
+        workerDetailRef.current = null;
+        setWorkerDetail(null);
+        setWorkerDetailError(null);
+        setWorkerDetailLoading(false);
+      }
+      return;
+    }
+    const key = `${missionId}\0${effectiveDetailRole}`;
+    if (workerDetailRoleRef.current !== key) {
+      workerDetailRoleRef.current = key;
+      stopWorkerPolling();
+      workerFinishedKeyRef.current = null;
+      workerDetailRef.current = null;
+      setWorkerDetail(null);
+      setWorkerDetailError(null);
+      void pollWorkerDetail(missionId, effectiveDetailRole, true);
+    }
+  }, [client, sessionExpired, missionId, effectiveDetailRole, pollWorkerDetail, stopWorkerPolling]);
 
   const stale = connection === "stale" || connection === "disconnected";
 
@@ -1683,8 +1915,8 @@ export function App({
         detailLoading={workerDetailLoading}
         detailError={workerDetailError}
         onRetryDetail={() => {
-          if (missionId && workerViewRole) {
-            void pollWorkerDetail(missionId, workerViewRole, true);
+          if (missionId && effectiveDetailRole) {
+            void pollWorkerDetail(missionId, effectiveDetailRole, true);
           }
         }}
         onOpenWorker={handleOpenWorker}
@@ -1713,11 +1945,11 @@ export function App({
         branchCount={branchCount}
         gatesSummary={gatesSummary}
         isMobile={isMobile}
-        mobileOpen={mobileMenuOpen}
+        mobileOpen={mobileMenuOpen && !phoneWorkerViewOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <div className="workspace-main" inert={isMobile && mobileMenuOpen}>
+      <div className="workspace-main" inert={(isMobile && mobileMenuOpen) || phoneWorkerViewOpen}>
         <TopBar
           project={setup?.project ?? ""}
           section={section}
@@ -1942,7 +2174,7 @@ export function App({
                   </div>
 
                   <div className="cockpit-rail">
-                    {renderWorkerView()}
+                    {!phoneWorkerViewOpen && renderWorkerView()}
                     <WaitBreakdownCard rows={mission.wait_by_author} />
                     <ActivityFeedCard
                       decisions={mission.decisions}
@@ -2006,8 +2238,8 @@ export function App({
                     )}
                   </div>
 
-                  {inspectorOpen && (
-                    <div className={isPhone ? undefined : "cockpit-rail"}>
+                  {inspectorOpen && !phoneWorkerViewOpen && (
+                    <div className="cockpit-rail">
                       {renderWorkerView()}
                     </div>
                   )}
@@ -2017,6 +2249,8 @@ export function App({
           )}
         </main>
       </div>
+
+      {phoneWorkerViewOpen && renderWorkerView()}
 
       <DiffDrawer
         open={diffTarget !== null}

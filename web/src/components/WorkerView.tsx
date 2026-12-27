@@ -13,7 +13,10 @@ import {
   getDiffDisabledReason,
   isConfirmationTargetValid,
   isLeadStoppable,
+  isTerminalWorkerDetail,
+  isTerminalWorkerState,
   isWorkerReapable,
+  resolveShownWorkerRole,
   type ReapLeadTarget,
   type ReapWorkerTarget,
 } from "../format";
@@ -112,8 +115,12 @@ export function WorkerView({
   const restoreReapFocusRef = useRef(false);
   const lastFocusedKeyRef = useRef<string | null>(null);
 
-  const showingLead =
-    displayedRole === "lead" || (displayedRole === null && lead !== null && workers.length === 0);
+  const { role: resolvedRole, showingLead, workerNamedLead } = resolveShownWorkerRole(
+    displayedRole,
+    tasks,
+    workers,
+    lead,
+  );
 
   const selectedTask = !showingLead
     ? tasks.find((t) => t.kind === "worker" && (t.role ?? t.id) === displayedRole) ??
@@ -124,18 +131,17 @@ export function WorkerView({
     ? workers.find((w) => w.name === (selectedTask?.role ?? displayedRole)) ?? null
     : null;
 
-  const resolvedRole = showingLead
-    ? "lead"
-    : displayedRole ?? selectedTask?.role ?? selectedWorker?.name ?? null;
-
   const targetKey = resolvedRole ? `${missionId}\0${resolvedRole}` : null;
 
-  // Never show data belonging to a different worker or mission.
+  // Never show detail belonging to a different mission, role, or worker launch.
   const matchingDetail =
     detail !== null &&
     resolvedRole !== null &&
     detail.mission === missionId &&
-    detail.role === resolvedRole
+    detail.role === resolvedRole &&
+    (selectedTask === null ||
+      selectedTask.kind === "lead" ||
+      (detail.launch ?? null) === (selectedTask.launch ?? null))
       ? detail
       : null;
 
@@ -169,7 +175,7 @@ export function WorkerView({
     }
     if (lastFocusedKeyRef.current !== targetKey) {
       lastFocusedKeyRef.current = targetKey;
-      headingRef.current?.focus();
+      headingRef.current?.focus({ preventScroll: true });
     }
   }, [inspectorOpen, targetKey]);
 
@@ -222,13 +228,21 @@ export function WorkerView({
     stickToBottomRef.current = distanceFromBottom <= 24;
   }
 
-  const isRunning = matchingDetail
-    ? matchingDetail.running
-    : showingLead
-      ? Boolean(lead?.running)
-      : selectedTask?.lane === "in_progress" || Boolean(selectedWorker?.animating);
+  const taskIsTerminal =
+    selectedTask !== null &&
+    isTerminalWorkerState(selectedTask.state, selectedTask.kind === "lead" ? "lead" : "worker");
+  const detailIsStaleNonTerminal =
+    matchingDetail !== null && taskIsTerminal && !isTerminalWorkerDetail(matchingDetail);
 
-  const agentState = matchingDetail?.state ||
+  const isRunning =
+    matchingDetail && !detailIsStaleNonTerminal
+      ? matchingDetail.running
+      : showingLead
+        ? Boolean(lead?.running)
+        : selectedTask?.lane === "in_progress" || Boolean(selectedWorker?.animating);
+
+  const agentState =
+    (matchingDetail && !detailIsStaleNonTerminal ? matchingDetail.state : "") ||
     (showingLead
       ? lead?.running
         ? "running"
@@ -256,10 +270,11 @@ export function WorkerView({
       showingLead ? "lead" : "worker",
     );
 
+  const effectiveVerdict = selectedTask?.verdict || selectedWorker?.verdict || "";
   const pose = poseForState(agentState, {
     running: isRunning,
     approved: selectedTask?.approved ?? false,
-    verdict: selectedTask?.verdict ?? selectedWorker?.verdict ?? "",
+    verdict: effectiveVerdict,
   });
 
   const canReapSelected =
@@ -272,14 +287,12 @@ export function WorkerView({
     !isRunning &&
     (matchingDetail !== null
       ? matchingDetail.ended_at !== null ||
-        matchingDetail.lane === "review" ||
-        matchingDetail.lane === "done" ||
-        agentState.toLowerCase() !== "open"
+        isTerminalWorkerState(agentState, showingLead ? "lead" : "worker")
       : showingLead
         ? lead !== null && !lead.running
         : selectedTask !== null
-          ? selectedTask.lane === "review" || selectedTask.lane === "done"
-          : selectedWorker !== null);
+          ? isTerminalWorkerState(selectedTask.state, selectedTask.kind === "lead" ? "lead" : "worker")
+          : selectedWorker !== null && isTerminalWorkerState(selectedWorker.state, "worker"));
 
   const lastActivityAt = matchingDetail?.last_activity_at ?? selectedTask?.last_activity_at ?? null;
   const tokensUsed = matchingDetail?.tokens_used ?? selectedTask?.tokens_used ?? null;
@@ -397,12 +410,12 @@ export function WorkerView({
   );
 
   const renderPicker = () => {
-    if (!lead && workerRoles.length === 0) {
+    if ((!lead || workerNamedLead) && workerRoles.length === 0) {
       return null;
     }
     return (
       <div className="worker-picker" role="group" aria-label="Workers">
-        {lead && (
+        {lead && !workerNamedLead && (
           <button
             type="button"
             aria-pressed={showingLead}
@@ -426,6 +439,7 @@ export function WorkerView({
   };
 
   if (!inspectorOpen) {
+    const railSteps = stepsNewestFirst.slice(0, 5);
     return (
       <section className="panel" aria-labelledby="worker-rail-heading">
         <div className="panel-header">
@@ -447,6 +461,15 @@ export function WorkerView({
                 agentTitle
               )}
             </h2>
+            {resolvedRole && (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={(e) => onOpenWorker(resolvedRole, e.currentTarget)}
+              >
+                Open worker
+              </button>
+            )}
           </div>
           <span className={isRunning ? "text-lime" : "text-secondary"} style={{ fontSize: "12px" }}>
             {agentState}
@@ -472,7 +495,7 @@ export function WorkerView({
                 {[harness, model, effort].filter(Boolean).join(" · ") || "—"}
               </div>
               <div className="worker-step-line" title={currentStepLabel || undefined}>
-                {currentStepLabel || (isFinished ? `Ended: ${describeWorkerEndState(agentState, selectedTask?.verdict ?? selectedWorker?.verdict ?? "")}` : "No step yet")}
+                {currentStepLabel || (isFinished ? `Ended: ${describeWorkerEndState(agentState, effectiveVerdict)}` : "No step yet")}
               </div>
             </div>
           </div>
@@ -511,7 +534,49 @@ export function WorkerView({
             {formatTokens(tokensUsed)} tok · {formatCost(costUsd)}
           </div>
 
-          {renderLogControl()}
+          <div className="worker-section">
+            <h3 className="review-section-label">Recent steps</h3>
+            {detailError && (
+              <div className="banner banner-error" role="alert">
+                <span>{detailError}</span>
+                <button type="button" onClick={onRetryDetail}>
+                  Retry
+                </button>
+              </div>
+            )}
+            {matchingDetail?.notice && (
+              <div className="banner banner-neutral" role="note">
+                <span>{matchingDetail.notice}</span>
+              </div>
+            )}
+            {detailLoading && !matchingDetail ? (
+              <p className="text-muted" style={{ fontSize: "12px" }}>Loading steps...</p>
+            ) : railSteps.length === 0 ? (
+              <p className="text-muted" style={{ fontSize: "12px" }}>No steps recorded yet.</p>
+            ) : (
+              <ul className="worker-steps-list">
+                {railSteps.map((step) => (
+                  <li key={step.id} className="worker-step-item">
+                    <div className="worker-step-head">
+                      <span className="pill">{step.kind}</span>
+                      <span className={stepStatusClass(step.status)}>{step.status}</span>
+                      {step.duration_s !== null && (
+                        <span className="text-muted mono" style={{ fontSize: "11px" }}>
+                          {formatDuration(step.duration_s)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="worker-step-label">{step.label}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <details className="worker-log-disclosure">
+            <summary>Raw log</summary>
+            {renderLogControl()}
+          </details>
 
           <div style={{ fontSize: "12px" }}>
             <span className="text-muted">Next check: </span>
@@ -590,10 +655,7 @@ export function WorkerView({
             <>
               <div className="agent-meta-label">Ended</div>
               <div className="worker-now-text">
-                {describeWorkerEndState(
-                  agentState,
-                  selectedTask?.verdict ?? selectedWorker?.verdict ?? "",
-                )}
+                {describeWorkerEndState(agentState, effectiveVerdict)}
               </div>
               <div className="text-secondary" style={{ fontSize: "12px" }}>
                 {matchingDetail?.ended_at ? (
