@@ -23,6 +23,7 @@ TASK_LIMIT = 16 * 1024
 MAX_STEPS = 100
 MAX_FILES = 50
 MAX_CACHE = 256
+MAX_CACHE_BYTES = 16 * 1024 * 1024
 
 KINDS = ("command", "read", "edit", "search", "message", "tool", "error")
 STATUSES = ("running", "ok", "failed", "unknown")
@@ -57,9 +58,35 @@ _SKIP_TYPES = (
 )
 
 _CACHE: "OrderedDict[tuple[Any, ...], dict[str, Any]]" = OrderedDict()
+_CACHE_BYTES = 0
 _CACHE_LOCK = threading.Lock()
 
 _MISSING = object()
+
+
+def _value_bytes(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value.encode("utf-8", "replace")) + 49
+    if isinstance(value, dict):
+        return 64 + sum(_value_bytes(k) + _value_bytes(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return 56 + sum(_value_bytes(item) for item in value)
+    return 8
+
+
+def _entry_bytes(entry: dict[str, Any]) -> int:
+    return (
+        64
+        + int(entry.get("analysis_bytes", 0))
+        + sum(_value_bytes(value) for value in entry.get("projections", {}).values())
+    )
+
+
+def _evict_locked() -> None:
+    global _CACHE_BYTES
+    while _CACHE and (len(_CACHE) > MAX_CACHE or _CACHE_BYTES > MAX_CACHE_BYTES):
+        _, value = _CACHE.popitem(last=False)
+        _CACHE_BYTES -= int(value.get("bytes", 0))
 
 
 def _cache_get(key: tuple[Any, ...]) -> dict[str, Any] | None:
@@ -70,12 +97,49 @@ def _cache_get(key: tuple[Any, ...]) -> dict[str, Any] | None:
         return value
 
 
-def _cache_put(key: tuple[Any, ...], value: dict[str, Any]) -> None:
+def _cache_put(key: tuple[Any, ...], entry: dict[str, Any]) -> None:
+    global _CACHE_BYTES
     with _CACHE_LOCK:
-        _CACHE[key] = value
-        _CACHE.move_to_end(key)
-        while len(_CACHE) > MAX_CACHE:
-            _CACHE.popitem(last=False)
+        old = _CACHE.pop(key, None)
+        if old is not None:
+            _CACHE_BYTES -= int(old.get("bytes", 0))
+        entry["bytes"] = _entry_bytes(entry)
+        entry["_cache_key"] = key
+        _CACHE[key] = entry
+        _CACHE_BYTES += entry["bytes"]
+        _evict_locked()
+
+
+def _new_entry(analysis: dict[str, Any], *, size: int | None = None, mtime_ns: int | None = None) -> dict[str, Any]:
+    return {
+        "analysis": analysis,
+        "projections": {},
+        "size": size,
+        "mtime_ns": mtime_ns,
+        "analysis_bytes": _value_bytes(analysis),
+    }
+
+
+def _project_cached(entry: dict[str, Any], key: tuple[Any, ...], build: Any) -> dict[str, Any]:
+    global _CACHE_BYTES
+    with _CACHE_LOCK:
+        cached = entry["projections"].get(key)
+    if cached is not None:
+        return cached
+    value = build()
+    with _CACHE_LOCK:
+        existing = entry["projections"].get(key)
+        if existing is not None:
+            return existing
+        entry["projections"][key] = value
+        stored_key = entry.get("_cache_key")
+        if stored_key is not None and _CACHE.get(stored_key) is entry:
+            new_bytes = _entry_bytes(entry)
+            _CACHE_BYTES += new_bytes - int(entry.get("bytes", 0))
+            entry["bytes"] = new_bytes
+            _CACHE.move_to_end(stored_key)
+            _evict_locked()
+    return value
 
 
 def _reject_constant(name: str) -> None:
@@ -371,7 +435,7 @@ def _handle_codex(record: Mapping[str, Any], raw_line: str, steps: "OrderedDict[
         if item.get("severity") == "warning":
             return
         message = _error_text(item.get("message") or item.get("error") or item.get("text"))
-        sid = f"codex:{item_id}" if isinstance(item_id, str) and item_id else _hash_text("codex-err", raw_line)
+        sid = _hash_id("codex", item_id) if isinstance(item_id, str) and item_id else _hash_text("codex-err", raw_line)
         step = _ensure_step(
             steps, sid, kind="error", label=message or "Error", detail=message,
             status="failed" if rec_type == "item.completed" else "running", ts=ts,
@@ -387,7 +451,7 @@ def _handle_codex(record: Mapping[str, Any], raw_line: str, steps: "OrderedDict[
         tool_name = _str_value(item.get("tool") or item.get("name")) or "tool"
         item_type = "tool"
 
-    sid = f"codex:{item_id}" if isinstance(item_id, str) and item_id else _hash_text("codex", raw_line)
+    sid = _hash_id("codex", item_id) if isinstance(item_id, str) and item_id else _hash_text("codex", raw_line)
     if item_type == "command_execution":
         raw_command = _str_value(item.get("command"))
         command = _unwrap_command(raw_command)
@@ -425,11 +489,20 @@ def _handle_codex(record: Mapping[str, Any], raw_line: str, steps: "OrderedDict[
             path = item.get("path")
             paths = [path] if isinstance(path, str) and path else []
         files = [(path, "edit") for path in paths]
-        status = "running" if rec_type == "item.started" else ("ok" if rec_type == "item.completed" else "running")
+        if rec_type == "item.started":
+            status = "running"
+        elif rec_type == "item.completed":
+            status = _codex_status(item)
+            if status == "unknown":
+                status = "ok"
+        else:
+            status = "running"
         step = _ensure_step(
             steps, sid, kind="edit", label=", ".join(paths) or "file change",
-            status=status, ts=ts, label_paths=paths, files=files,
+            status=status, ts=ts, label_paths=paths, files=[] if status == "failed" else files,
         )
+        if status == "failed":
+            step["files"] = []
         if status != "running":
             _finish(step, status, duration=_explicit_duration(record, item), end_ts=ts)
         return
@@ -438,7 +511,14 @@ def _handle_codex(record: Mapping[str, Any], raw_line: str, steps: "OrderedDict[
         args = item.get("arguments") or item.get("input") or item
         kind = _tool_kind(tool_name)
         label, detail, label_paths, files = _describe_tool(kind, tool_name, args)
-        status = "running" if rec_type == "item.started" else ("ok" if rec_type == "item.completed" else "running")
+        if rec_type == "item.started":
+            status = "running"
+        elif rec_type == "item.completed":
+            status = _codex_status(item)
+            if status == "unknown":
+                status = "ok"
+        else:
+            status = "running"
         step = _ensure_step(
             steps, sid, kind=kind, label=label, detail=detail, detail_mode="head" if kind == "command" else "tail",
             status=status, ts=ts, label_paths=label_paths, files=files,
@@ -451,7 +531,11 @@ def _handle_pi(record: Mapping[str, Any], raw_line: str, steps: "OrderedDict[str
     rec_type = record.get("type")
     call_id = record.get("toolCallId") or record.get("tool_call_id")
     tool_name = _str_value(record.get("toolName") or record.get("name")) or "tool"
-    sid = f"pi:{call_id}" if isinstance(call_id, (str, int)) and str(call_id) else _hash_text("pi-tool", raw_line)
+    sid = (
+        _hash_id("pi", call_id)
+        if isinstance(call_id, (str, int)) and not isinstance(call_id, bool) and str(call_id)
+        else _hash_text("pi-tool", raw_line)
+    )
     ts = _timestamp(record)
     if rec_type == "tool_execution_start":
         args = record.get("args") or record.get("input") or {}
@@ -547,7 +631,11 @@ def _handle_claude(record: Mapping[str, Any], raw_line: str, steps: "OrderedDict
                 args = part.get("input") or part.get("arguments") or {}
                 kind = _tool_kind(tool_name)
                 label, detail, label_paths, files = _describe_tool(kind, tool_name, args)
-                sid = f"claude:{tool_id}" if isinstance(tool_id, str) and tool_id else _hash_text("claude-tool", raw_line, idx)
+                sid = (
+                    _hash_id("claude", tool_id)
+                    if isinstance(tool_id, str) and tool_id
+                    else _hash_text("claude-tool", raw_line, idx)
+                )
                 _ensure_step(
                     steps, sid, kind=kind, label=label, detail=detail,
                     detail_mode="head" if kind == "command" else "tail", status="running",
@@ -562,7 +650,7 @@ def _handle_claude(record: Mapping[str, Any], raw_line: str, steps: "OrderedDict
         tool_id = part.get("tool_use_id") or part.get("toolUseId")
         if not isinstance(tool_id, str) or not tool_id:
             continue
-        sid = f"claude:{tool_id}"
+        sid = _hash_id("claude", tool_id)
         is_error = bool(part.get("is_error") or part.get("isError"))
         output = _text_from(part.get("content") or part.get("text") or part.get("result"))
         step = steps.get(sid)
@@ -672,7 +760,7 @@ def _parse_text(text: str) -> list[dict[str, Any]]:
     return list(steps.values())
 
 
-def analyze(
+def _load_entry(
     root: Path,
     mission: str,
     role: str,
@@ -683,7 +771,7 @@ def analyze(
 ) -> dict[str, Any]:
     token = details.get("spawn_token") if isinstance(details, Mapping) else None
     if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
-        return _empty("No captured log for this worker.")
+        return _new_entry(_empty("No captured log for this worker."))
     name = f"{role}-{token}.log"
     root_key = str(Path(root))
     terminal_key = ("terminal", root_key, mission, role, token, window)
@@ -691,64 +779,69 @@ def analyze(
         cached = _cache_get(terminal_key)
         if cached is not None:
             return cached
+    log_key = ("log", root_key, mission, name, window)
     try:
         with _log_file(Path(root), mission, name) as (fd, info):
-            key = ("log", root_key, mission, name, info.st_size, info.st_mtime_ns, window)
-            cached = _cache_get(key)
-            if cached is not None:
-                if not running:
-                    _cache_put(terminal_key, cached)
-                return cached
-            offset = max(0, info.st_size - window)
+            if running:
+                cached = _cache_get(log_key)
+                if cached is not None and cached.get("size") == info.st_size \
+                        and cached.get("mtime_ns") == info.st_mtime_ns:
+                    return cached
+            size, mtime_ns = info.st_size, info.st_mtime_ns
+            offset = max(0, size - window)
             data = os.pread(fd, window, offset)
             starts_at_record = offset == 0 or os.pread(fd, 1, offset - 1) == b"\n"
             mtime = _mtime_iso(info.st_mtime)
     except FileNotFoundError:
-        result = _empty("Waiting for the worker log..." if running else "No captured log for this worker.")
+        entry = _new_entry(_empty(
+            "Waiting for the worker log..." if running else "No captured log for this worker."
+        ))
         if not running:
-            _cache_put(terminal_key, result)
-        return result
+            _cache_put(terminal_key, entry)
+        return entry
     except (ValueError, OSError):
-        result = _empty("Log unavailable.")
+        entry = _new_entry(_empty("Log unavailable."))
         if not running:
-            _cache_put(terminal_key, result)
-        return result
+            _cache_put(terminal_key, entry)
+        return entry
 
     label = f"{window // 1024} KiB"
+    result: dict[str, Any] | None = None
     if offset and not starts_at_record:
         newline = data.find(b"\n")
         if newline < 0:
             result = _empty(f"Latest record exceeds the {label} window.", last_activity_at=mtime, truncated=True)
-            _cache_put(key, result)
-            if not running:
-                _cache_put(terminal_key, result)
-            return result
-        data = data[newline + 1:]
-        if not data:
-            result = _empty(f"Latest record exceeds the {label} window.", last_activity_at=mtime, truncated=True)
-            _cache_put(key, result)
-            if not running:
-                _cache_put(terminal_key, result)
-            return result
-    if not data.strip():
-        result = _empty("No log output yet.", last_activity_at=mtime, truncated=bool(offset))
-        _cache_put(key, result)
-        if not running:
-            _cache_put(terminal_key, result)
-        return result
-    steps = _parse_text(data.decode("utf-8", "replace"))
-    notice = "" if steps else "No readable steps in the log yet."
-    result = {
-        "steps": steps,
-        "notice": notice,
-        "last_activity_at": mtime,
-        "truncated": bool(offset),
-    }
-    _cache_put(key, result)
-    if not running:
-        _cache_put(terminal_key, result)
-    return result
+        else:
+            data = data[newline + 1:]
+            if not data:
+                result = _empty(f"Latest record exceeds the {label} window.", last_activity_at=mtime, truncated=True)
+    if result is None:
+        if not data.strip():
+            result = _empty("No log output yet.", last_activity_at=mtime, truncated=bool(offset))
+        else:
+            steps = _parse_text(data.decode("utf-8", "replace"))
+            notice = "" if steps else "No readable steps in the log yet."
+            result = {
+                "steps": steps,
+                "notice": notice,
+                "last_activity_at": mtime,
+                "truncated": bool(offset),
+            }
+    entry = _new_entry(result, size=size, mtime_ns=mtime_ns)
+    _cache_put(log_key if running else terminal_key, entry)
+    return entry
 
+
+def analyze(
+    root: Path,
+    mission: str,
+    role: str,
+    details: Mapping[str, Any] | None,
+    *,
+    window: int,
+    running: bool,
+) -> dict[str, Any]:
+    return _load_entry(root, mission, role, details, window=window, running=running)["analysis"]
 
 def _display_path(raw: str, clean: Any, work_dir: Any) -> str:
     text = str(raw)
@@ -764,32 +857,69 @@ def _display_path(raw: str, clean: Any, work_dir: Any) -> str:
                 if os.path.isabs(base):
                     rel = os.path.relpath(candidate, base)
                     if rel != ".." and not rel.startswith(".." + os.sep):
-                        return rel.replace(os.sep, "/")
+                        return clean(rel.replace(os.sep, "/"))
             else:
-                return candidate.replace(os.sep, "/")
+                return clean(candidate.replace(os.sep, "/"))
         except (OSError, ValueError):
             pass
-    return text
+    return clean(text)
+
+
+def _final_report(step: Mapping[str, Any]) -> tuple[str, str] | None:
+    if step.get("kind") != "message":
+        return None
+    raw = str(step.get("detail") or step.get("label") or "").strip()
+    if not raw.startswith("{"):
+        return None
+    try:
+        record = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, RecursionError, TypeError, OverflowError, MemoryError):
+        return None
+    if not isinstance(record, dict) or not {"role", "status", "summary", "claims"} <= set(record):
+        return None
+    status, summary = record.get("status"), record.get("summary")
+    if not isinstance(status, str) or not isinstance(summary, str):
+        return None
+    return status, summary
+
+
+_VERBS = {
+    "command": "Running ",
+    "read": "Reading ",
+    "edit": "Editing ",
+    "search": "Searching ",
+    "tool": "Running ",
+}
 
 
 def _project_label(step: Mapping[str, Any], clean: Any, work_dir: Any) -> str:
+    kind = step.get("kind")
+    report = _final_report(step) if kind == "message" else None
     paths = step.get("_label_paths") or []
-    if paths:
-        text = ", ".join(_display_path(path, clean, work_dir) for path in paths)
-        text = _plain(str(text), keep_newlines=False)
-    else:
+    if report is not None:
+        text = "Final report: " + _plain(clean(report[0]), keep_newlines=False)
+    elif kind == "message" or kind == "error":
         raw = str(step.get("label") or step.get("detail") or step.get("kind") or "")
         text = _plain(clean(raw), keep_newlines=False)
+    else:
+        if paths:
+            base = ", ".join(_display_path(path, clean, work_dir) for path in paths)
+            base = _plain(str(base), keep_newlines=False)
+        else:
+            raw = str(step.get("label") or step.get("detail") or step.get("kind") or "")
+            base = _plain(clean(raw), keep_newlines=False)
+        text = _VERBS.get(str(kind), "") + (base or str(kind or "step"))
     text = one_line(text)
     if len(text) > 200:
         text = text[:200]
-    return text or str(step.get("kind") or "step")
+    return text or str(kind or "step")
 
 
 def _project_detail(step: Mapping[str, Any], clean: Any) -> str:
-    raw = str(step.get("detail") or "")
+    report = _final_report(step)
+    raw = report[1] if report is not None else str(step.get("detail") or "")
     text = _plain(clean(raw))
-    if step.get("detail_mode") == "tail":
+    if step.get("detail_mode") == "tail" and report is None:
         if len(text) > 2000:
             text = text[-2000:]
     elif len(text) > 2000:
@@ -797,12 +927,14 @@ def _project_detail(step: Mapping[str, Any], clean: Any) -> str:
     return text
 
 
-def _project_step(step: Mapping[str, Any], clean: Any, work_dir: Any) -> dict[str, Any]:
+def _project_step(step: Mapping[str, Any], clean: Any, work_dir: Any, running: bool) -> dict[str, Any]:
     kind = step.get("kind")
     if kind not in KINDS:
         kind = "tool"
     status = step.get("status")
-    if status not in STATUSES:
+    if status == "running" and not running:
+        status = "unknown"
+    elif status not in STATUSES:
         status = "unknown"
     duration = step.get("duration_s")
     if not isinstance(duration, (int, float)) or isinstance(duration, bool) or not math.isfinite(duration) or duration < 0:
@@ -817,7 +949,6 @@ def _project_step(step: Mapping[str, Any], clean: Any, work_dir: Any) -> dict[st
         "status": status,
         "duration_s": duration,
     }
-
 
 def _current_internal(steps: list[dict[str, Any]], running: bool) -> dict[str, Any] | None:
     if not running or not steps:
@@ -856,6 +987,17 @@ def _counts_and_files(
     return counts, files[:MAX_FILES]
 
 
+def _redaction_key(redaction_values: Any) -> tuple[str, ...]:
+    if not redaction_values:
+        return ()
+    return tuple(str(value) for value in redaction_values)
+
+
+def _work_dir_key(details: Mapping[str, Any] | None) -> str | None:
+    work_dir = details.get("work_dir") if isinstance(details, Mapping) else None
+    return work_dir if isinstance(work_dir, str) else None
+
+
 def watch_progress(
     root: Path,
     mission: str,
@@ -864,16 +1006,24 @@ def watch_progress(
     clean: Any,
     *,
     running: bool,
+    redaction_values: Any = (),
 ) -> dict[str, Any]:
-    analysis = analyze(root, mission, role, details, window=WATCH_WINDOW, running=running)
-    current = None
-    internal = _current_internal(analysis["steps"], running)
-    if internal is not None:
-        current = {
-            "kind": internal.get("kind") if internal.get("kind") in KINDS else "tool",
-            "label": _project_label(internal, clean, details.get("work_dir") if isinstance(details, Mapping) else None),
-        }
-    return {"current_step": current, "last_activity_at": analysis["last_activity_at"]}
+    entry = _load_entry(root, mission, role, details, window=WATCH_WINDOW, running=running)
+    work_dir = _work_dir_key(details)
+    key = ("watch", bool(running), _redaction_key(redaction_values), work_dir)
+
+    def build() -> dict[str, Any]:
+        analysis = entry["analysis"]
+        current = None
+        internal = _current_internal(analysis["steps"], running)
+        if internal is not None:
+            current = {
+                "kind": internal.get("kind") if internal.get("kind") in KINDS else "tool",
+                "label": _project_label(internal, clean, work_dir),
+            }
+        return {"current_step": current, "last_activity_at": analysis["last_activity_at"]}
+
+    return _project_cached(entry, key, build)
 
 
 def detail_progress(
@@ -884,27 +1034,33 @@ def detail_progress(
     clean: Any,
     *,
     running: bool,
+    redaction_values: Any = (),
 ) -> dict[str, Any]:
-    analysis = analyze(root, mission, role, details, window=WORKER_WINDOW, running=running)
-    work_dir = details.get("work_dir") if isinstance(details, Mapping) else None
-    all_steps = analysis["steps"]
-    counts, files = _counts_and_files(all_steps, clean, work_dir)
-    current = None
-    internal = _current_internal(all_steps, running)
-    if internal is not None:
-        current = _project_step(internal, clean, work_dir)
-    visible = all_steps[-MAX_STEPS:]
-    steps = [_project_step(step, clean, work_dir) for step in visible]
-    return {
-        "current": current,
-        "steps": steps,
-        "steps_truncated": bool(analysis.get("truncated")) or len(all_steps) > MAX_STEPS,
-        "counts": counts,
-        "files": files,
-        "notice": analysis.get("notice") or "",
-        "last_activity_at": analysis.get("last_activity_at"),
-    }
+    entry = _load_entry(root, mission, role, details, window=WORKER_WINDOW, running=running)
+    work_dir = _work_dir_key(details)
+    key = ("detail", bool(running), _redaction_key(redaction_values), work_dir)
 
+    def build() -> dict[str, Any]:
+        analysis = entry["analysis"]
+        all_steps = analysis["steps"]
+        counts, files = _counts_and_files(all_steps, clean, work_dir)
+        current = None
+        internal = _current_internal(all_steps, running)
+        if internal is not None:
+            current = _project_step(internal, clean, work_dir, running)
+        visible = all_steps[-MAX_STEPS:]
+        steps = [_project_step(step, clean, work_dir, running) for step in visible]
+        return {
+            "current": current,
+            "steps": steps,
+            "steps_truncated": bool(analysis.get("truncated")) or len(all_steps) > MAX_STEPS,
+            "counts": counts,
+            "files": files,
+            "notice": analysis.get("notice") or "",
+            "last_activity_at": analysis.get("last_activity_at"),
+        }
+
+    return _project_cached(entry, key, build)
 
 def redact_task(raw: Any, clean: Any) -> tuple[str, bool]:
     text = clean(raw if isinstance(raw, str) else "")

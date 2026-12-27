@@ -145,7 +145,7 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
         raise
     state = cli.mission_state(events)
     now = utc_now()
-    clean, spellings, _ = _clean_for(state, events)
+    clean, spellings, redaction_values = _clean_for(state, events)
     evaluated = evidence.evaluate_claims(events)
     replayed = evaluated["replayed_keys"]
     superseded = evaluated["superseded_keys"]
@@ -205,6 +205,7 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
     result.update(_task_projection(
         root, requested, state, events, clean, replayed, superseded, needs_collect_by_worker,
         start, clock_end, lead_record, lead, aborted, finish_ts, now,
+        redaction_values=redaction_values,
     ))
 
     selected_lead = selected == "lead" and "lead" not in state.workers and lead is not None
@@ -293,7 +294,7 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
     store = LedgerStore(root)
     events = store.status_events(mission)
     state = cli.mission_state(events)
-    clean, _spellings, _values = _clean_for(state, events)
+    clean, _spellings, redaction_values = _clean_for(state, events)
     now = utc_now()
     aborted, _abort_ts = _is_aborted(events)
     replayed = evidence.evaluate_claims(events)["replayed_keys"]
@@ -316,7 +317,9 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
             ended_at = _iso_or_none(ctx["reap_ev"].timestamp, clean)
         task_raw = details.get("task")
         task, task_truncated = worker_progress.redact_task(task_raw if isinstance(task_raw, str) else "", clean)
-        progress = worker_progress.detail_progress(root, mission, role, details, clean, running=running)
+        progress = worker_progress.detail_progress(
+            root, mission, role, details, clean, running=running, redaction_values=redaction_values,
+        )
         return {
             "mission": clean(mission),
             "role": clean(role),
@@ -355,7 +358,9 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
         details = {"spawn_token": token}
         task_raw = lead_record.get("task") if isinstance(lead_record.get("task"), str) else state.objective
         task, task_truncated = worker_progress.redact_task(task_raw if isinstance(task_raw, str) else "", clean)
-        progress = worker_progress.detail_progress(root, mission, "lead", details, clean, running=running)
+        progress = worker_progress.detail_progress(
+            root, mission, "lead", details, clean, running=running, redaction_values=redaction_values,
+        )
         return {
             "mission": clean(mission),
             "role": "lead",
@@ -411,7 +416,8 @@ def _branch_tips(project: Path) -> dict[str, str]:
 def _task_projection(root: Path, mission: str, state: Any, events: list[Any], clean: Any,
                      replayed: set[str], superseded: set[str], needs_collect_by_worker: dict[int, bool],
                      start: str, clock_end: str, lead_record: dict | None,
-                     lead: dict | None, aborted: bool, finish_ts: str | None, now: str) -> dict:
+                     lead: dict | None, aborted: bool, finish_ts: str | None, now: str,
+                     redaction_values: Any = ()) -> dict:
     base_sha = state.defaults.get("base_sha") if isinstance(state.defaults.get("base_sha"), str) else None
     project = None
     toplevel = None
@@ -541,7 +547,13 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
         summary_raw = (worker.get("blocked_reason") or worker.get("summary")
                        or (worker["fail_reasons"][-1] if raw_state == "FAILED" and worker.get("fail_reasons") else ""))
         running = raw_state in ("SPAWNING", "RUNNING") and not needs_collect
-        progress = worker_progress.watch_progress(root, mission, role, details, clean, running=running)
+        progress = worker_progress.watch_progress(
+            root, mission, role, details, clean, running=running, redaction_values=redaction_values,
+        )
+        first_spawned_at = next(
+            (ev.timestamp for ev in ctx["rev"] if ev.event_type is EventType.WORKER_SPAWNING),
+            spawned_at,
+        )
         task = {
             "id": clean(role),
             "kind": "worker",
@@ -552,6 +564,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "provider": clean(details.get("provider_family") or details.get("provider") or ""),
             "harness": clean(details.get("harness") or ""),
             "model": clean(details.get("model") or ""),
+            "first_began_s": _elapsed(start, first_spawned_at),
             "work_began_s": _elapsed(start, work_begin_ts),
             "work_ended_s": _elapsed(start, work_end_ts),
             "wait_began_s": _elapsed(start, wait_begin_ts),
@@ -585,6 +598,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
         launch_seed = f"{mission}:lead:{token}:{started or ''}"
         lead_progress = worker_progress.watch_progress(
             root, mission, "lead", {"spawn_token": token}, clean, running=running,
+            redaction_values=redaction_values,
         )
         tasks.append({
             "id": "lead",
@@ -596,6 +610,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "provider": LEAD_PROVIDERS.get(lead["harness"], ""),
             "harness": lead["harness"],
             "model": lead["model"],
+            "first_began_s": _elapsed(start, started),
             "work_began_s": _elapsed(start, started),
             "work_ended_s": _elapsed(start, work_end),
             "wait_began_s": None,
@@ -631,6 +646,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "provider": "",
             "harness": "",
             "model": "",
+            "first_began_s": None,
             "work_began_s": None,
             "work_ended_s": None,
             "wait_began_s": None,

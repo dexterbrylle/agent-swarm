@@ -116,11 +116,11 @@ def test_codex_log_steps_statuses_current_and_files(tmp_path, monkeypatch):
     assert [step["status"] for step in view["steps"]] == [
         "ok", "failed", "ok", "ok", "running",
     ]
-    assert view["steps"][0]["label"] == "npm run test"
+    assert view["steps"][0]["label"] == "Running npm run test"
     assert view["steps"][0]["detail"] == "npm run test"
-    assert view["steps"][2]["label"] == "src/web.py"
+    assert view["steps"][2]["label"] == "Editing src/web.py"
     assert view["steps"][3]["detail"] == "Checking the layout at 390 px"
-    assert view["current"]["label"] == "pytest -q"
+    assert view["current"]["label"] == "Running pytest -q"
     assert view["files"] == [{"path": "src/web.py", "action": "edit", "count": 1}]
     assert view["counts"] == {
         "command": 3, "read": 0, "edit": 1, "search": 0,
@@ -158,11 +158,11 @@ def test_agy_log_steps_statuses_current_and_files(tmp_path, monkeypatch):
     view = _detail(root)
     assert [step["kind"] for step in view["steps"]] == ["read", "command", "edit"]
     assert [step["status"] for step in view["steps"]] == ["ok", "ok", "running"]
-    assert view["steps"][0]["label"] == "README.md"
+    assert view["steps"][0]["label"] == "Reading README.md"
     assert view["steps"][0]["detail"] == "10 lines"
     assert view["steps"][0]["duration_s"] == 1.5
-    assert view["steps"][1]["label"] == "ls -la"
-    assert view["current"]["label"] == "src/a.py"
+    assert view["steps"][1]["label"] == "Running ls -la"
+    assert view["current"]["label"] == "Editing src/a.py"
     assert view["files"] == [
         {"path": "src/a.py", "action": "edit", "count": 1},
         {"path": "README.md", "action": "read", "count": 1},
@@ -192,10 +192,10 @@ def test_pi_log_steps_statuses_current_and_files(tmp_path, monkeypatch):
     assert [step["kind"] for step in view["steps"]] == ["message", "command", "read", "edit"]
     assert [step["status"] for step in view["steps"]] == ["ok", "ok", "ok", "running"]
     assert view["steps"][0]["detail"] == "Looking at the parser"
-    assert view["steps"][1]["label"] == "pytest -q"
-    assert view["steps"][2]["label"] == "src/a.py"
+    assert view["steps"][1]["label"] == "Running pytest -q"
+    assert view["steps"][2]["label"] == "Reading src/a.py"
     assert view["steps"][2]["detail"] == "file body"
-    assert view["current"]["kind"] == "edit" and view["current"]["label"] == "src/a.py"
+    assert view["current"]["kind"] == "edit" and view["current"]["label"] == "Editing src/a.py"
     assert view["files"] == [
         {"path": "src/a.py", "action": "edit", "count": 1},
         {"path": "src/a.py", "action": "read", "count": 1},
@@ -229,9 +229,9 @@ def test_claude_log_steps_statuses_current_and_files(tmp_path, monkeypatch):
     view = _detail(root)
     assert [step["kind"] for step in view["steps"]] == ["message", "command", "read", "edit"]
     assert [step["status"] for step in view["steps"]] == ["ok", "ok", "failed", "running"]
-    assert view["steps"][1]["label"] == "npm run typecheck"
+    assert view["steps"][1]["label"] == "Running npm run typecheck"
     assert view["steps"][2]["detail"] == "permission denied"
-    assert view["current"]["kind"] == "edit" and view["current"]["label"] == "src/a.ts"
+    assert view["current"]["kind"] == "edit" and view["current"]["label"] == "Editing src/a.ts"
     assert view["files"] == [
         {"path": "src/a.ts", "action": "edit", "count": 1},
         {"path": "src/a.ts", "action": "read", "count": 1},
@@ -278,7 +278,7 @@ def test_partial_first_record_and_oversize_record(tmp_path, monkeypatch):
     log.write_text(json.dumps(huge) + "\n" + json.dumps(good) + "\n")
     snap = web.snapshot(root, "m1", None)
     task = next(t for t in snap["tasks"] if t["id"] == "w")
-    assert task["current_step"] == {"kind": "read", "label": "later.py"}
+    assert task["current_step"] == {"kind": "read", "label": "Reading later.py"}
 
     # One record larger than the whole worker window: notice, never an error.
     token2 = "b" * 32
@@ -344,7 +344,7 @@ def test_http_worker_auth_errors_art_and_watch_rows(tmp_path, monkeypatch):
         request = _client(server)
         try:
             code, body, _ = request("/api/worker?mission=m1&role=w")
-            assert code == 200 and body["role"] == "w" and body["steps"][0]["label"] == "echo hi"
+            assert code == 200 and body["role"] == "w" and body["steps"][0]["label"] == "Running echo hi"
             no_auth = HTTPConnection(*server.server_address, timeout=20)
             try:
                 no_auth.request("GET", "/api/worker?mission=m1&role=w")
@@ -366,10 +366,11 @@ def test_http_worker_auth_errors_art_and_watch_rows(tmp_path, monkeypatch):
             assert code == 200
             rows = {row["id"]: row for row in snap["tasks"]}
             for row in rows.values():
-                assert {"current_step", "last_activity_at", "tokens_used", "cost_usd", "effort"} <= set(row)
-            assert rows["w"]["current_step"] == {"kind": "command", "label": "echo hi"}
+                assert {"first_began_s", "current_step", "last_activity_at", "tokens_used", "cost_usd", "effort"} <= set(row)
+            assert rows["w"]["current_step"] == {"kind": "command", "label": "Running echo hi"}
             assert rows["w"]["effort"] == "high"
             assert rows["check-1"]["current_step"] is None
+            assert rows["check-1"]["first_began_s"] is None
             assert rows["check-1"]["last_activity_at"] is None
             assert rows["check-1"]["tokens_used"] is None
             assert rows["check-1"]["cost_usd"] is None
@@ -511,3 +512,244 @@ def test_lead_row_and_worker_named_lead_audit_fix(tmp_path, monkeypatch):
     detail = web.worker_detail(root, "m1", "lead")
     assert detail["kind"] == "worker" and detail["steps"][0]["detail"] == "worker step"
     assert not any(row["kind"] == "lead" for row in snap["tasks"] if row["id"] == "lead")
+
+
+def _reset_cache():
+    with worker_progress._CACHE_LOCK:
+        worker_progress._CACHE.clear()
+        worker_progress._CACHE_BYTES = 0
+
+
+def test_growing_log_keeps_one_cache_entry_and_cache_is_byte_bounded(tmp_path, monkeypatch):
+    _reset_cache()
+    root, store = _mission(tmp_path, monkeypatch)
+    token, work_dir, log = _running_worker(root, store)
+    log.write_text(json.dumps({
+        "type": "tool_execution_start", "toolCallId": "c0", "toolName": "bash",
+        "args": {"command": "echo 0"},
+    }) + "\n")
+    for index in range(1, 41):
+        with log.open("a") as handle:
+            handle.write(json.dumps({
+                "type": "tool_execution_start", "toolCallId": f"c{index}", "toolName": "bash",
+                "args": {"command": f"echo {index}"},
+            }) + "\n")
+        view = _detail(root)
+        assert view["steps"][-1]["label"] == f"Running echo {index}"
+    keys = [
+        key for key in worker_progress._CACHE
+        if key[0] == "log" and key[1] == str(root) and key[2] == "m1"
+    ]
+    assert len(keys) == 1
+    assert keys[0][4] == worker_progress.WORKER_WINDOW
+    assert worker_progress._CACHE_BYTES <= worker_progress.MAX_CACHE_BYTES
+
+    _reset_cache()
+    monkeypatch.setattr(worker_progress, "MAX_CACHE_BYTES", 12_000)
+    for index in range(6):
+        sub = tmp_path / f"bounded-{index}"
+        sub.mkdir()
+        sub_root, sub_store = _mission(sub, monkeypatch)
+        _token, _work_dir, sub_log = _running_worker(sub_root, sub_store)
+        sub_log.write_text(json.dumps({
+            "type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash",
+            "args": {"command": "x" * 1000},
+        }) + "\n")
+        _detail(sub_root)
+        assert worker_progress._CACHE_BYTES <= 12_000
+    assert 0 < len(worker_progress._CACHE) < 6
+    assert worker_progress._CACHE_BYTES <= 12_000
+
+
+def test_projection_cache_keys_on_redaction_values_and_work_dir(tmp_path, monkeypatch):
+    _reset_cache()
+    root, store = _mission(tmp_path, monkeypatch)
+    token, work_dir, log = _running_worker(root, store)
+    log.write_text(json.dumps({
+        "type": "tool_execution_start", "toolCallId": "c1", "toolName": "read",
+        "args": {"path": str(work_dir / "a.py")},
+    }) + "\n")
+    details = {"spawn_token": token, "work_dir": str(work_dir)}
+    calls = []
+
+    def clean(value):
+        calls.append(str(value))
+        return str(value)
+
+    first = worker_progress.detail_progress(
+        root, "m1", "w", details, clean, running=True, redaction_values=("one",),
+    )
+    count = len(calls)
+    assert count > 0
+    second = worker_progress.detail_progress(
+        root, "m1", "w", details, clean, running=True, redaction_values=("one",),
+    )
+    assert second == first and len(calls) == count
+    worker_progress.detail_progress(
+        root, "m1", "w", details, clean, running=True, redaction_values=("two",),
+    )
+    assert len(calls) > count
+    count = len(calls)
+    other_details = {**details, "work_dir": str(tmp_path / "other")}
+    worker_progress.detail_progress(
+        root, "m1", "w", other_details, clean, running=True, redaction_values=("two",),
+    )
+    assert len(calls) > count
+
+    first_watch = worker_progress.watch_progress(
+        root, "m1", "w", details, clean, running=True, redaction_values=("one",),
+    )
+    count = len(calls)
+    second_watch = worker_progress.watch_progress(
+        root, "m1", "w", details, clean, running=True, redaction_values=("one",),
+    )
+    assert second_watch == first_watch and len(calls) == count
+
+
+def test_held_out_normalised_paths_are_redacted(tmp_path, monkeypatch):
+    root, store = _mission(tmp_path, monkeypatch)
+    held = "tests/held_out.py"
+    store.append("m1", EventType.MISSION_PLAN, {"defaults": {"held_out_bundle": held}})
+    token, work_dir, log = _running_worker(root, store)
+    log.write_text("\n".join(json.dumps(line) for line in [
+        {"type": "tool_execution_start", "toolCallId": "c1", "toolName": "read",
+         "args": {"path": "tests//held_out.py"}},
+        {"type": "tool_execution_start", "toolCallId": "c2", "toolName": "edit",
+         "args": {"path": f"{work_dir}/tests/./held_out.py"}},
+    ]) + "\n")
+    view = _detail(root)
+    dumped = json.dumps(view)
+    assert held not in dumped
+    assert "tests//held_out.py" not in dumped
+    placeholder = "[REDACTED_SECRET]"
+    assert view["steps"][0]["label"] == f"Reading {placeholder}"
+    assert view["steps"][1]["label"] == f"Editing {placeholder}"
+    assert view["current"]["label"] == f"Editing {placeholder}"
+    assert {row["path"] for row in view["files"]} == {placeholder}
+
+
+def test_finished_worker_running_step_projects_unknown(tmp_path, monkeypatch):
+    root, store = _mission(tmp_path, monkeypatch)
+    token, work_dir, log = _running_worker(root, store)
+    log.write_text(json.dumps({
+        "type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash",
+        "args": {"command": "sleep 100"},
+    }) + "\n")
+    store.append("m1", EventType.WORKER_REAP, {"reason": "stopped"}, "w")
+    view = _detail(root)
+    assert view["running"] is False and view["current"] is None
+    assert view["steps"][0]["status"] == "unknown"
+    row = next(t for t in web.snapshot(root, "m1", None)["tasks"] if t["id"] == "w")
+    assert row["current_step"] is None
+
+
+def test_codex_failed_file_change_and_tool_call_are_failed(tmp_path, monkeypatch):
+    root, store = _mission(tmp_path, monkeypatch)
+    token, work_dir, log = _running_worker(root, store, harness="codex")
+    lines = [
+        {"type": "item.started", "item": {
+            "id": "f1", "type": "file_change", "changes": [{"path": str(work_dir / "src/a.py")}]}},
+        {"type": "item.completed", "item": {
+            "id": "f1", "type": "file_change", "status": "failed",
+            "changes": [{"path": str(work_dir / "src/a.py")}]}},
+        {"type": "item.started", "item": {
+            "id": "t1", "type": "tool_call", "name": "read",
+            "arguments": {"path": str(work_dir / "src/b.py")}}},
+        {"type": "item.completed", "item": {
+            "id": "t1", "type": "tool_call", "name": "read", "status": "failed",
+            "arguments": {"path": str(work_dir / "src/b.py")}}},
+    ]
+    log.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    view = _detail(root)
+    assert [step["status"] for step in view["steps"]] == ["failed", "failed"]
+    assert [step["label"] for step in view["steps"]] == ["Editing src/a.py", "Reading src/b.py"]
+    assert all(not (row["path"] == "src/a.py" and row["action"] == "edit") for row in view["files"])
+
+
+def test_untrusted_step_ids_are_hashed_and_short(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPORT_API_KEY", "private-id-secret")
+    root, store = _mission(tmp_path, monkeypatch)
+    token, work_dir, log = _running_worker(root, store)
+    pi_id = "pi-private-id-secret-" + "x" * 500
+    codex_id = "codex-private-id-secret-" + "y" * 500
+    claude_id = "claude-private-id-secret-" + "z" * 500
+    lines = [
+        {"type": "tool_execution_start", "toolCallId": pi_id, "toolName": "bash",
+         "args": {"command": "echo pi"}},
+        {"type": "tool_execution_end", "toolCallId": pi_id, "toolName": "bash",
+         "result": {"content": [{"type": "text", "text": "pi"}]}},
+        {"type": "item.started", "item": {
+            "id": codex_id, "type": "command_execution", "command": "echo codex"}},
+        {"type": "item.completed", "item": {
+            "id": codex_id, "type": "command_execution", "command": "echo codex",
+            "aggregated_output": "codex", "exit_code": 0, "status": "completed"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": claude_id, "name": "Bash",
+             "input": {"command": "echo claude"}}]}},
+        {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": claude_id, "content": "claude"}]}},
+    ]
+    log.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    view = _detail(root)
+    dumped = json.dumps(view)
+    assert "private-id-secret" not in dumped
+    ids = [step["id"] for step in view["steps"]]
+    assert len(ids) == 3
+    assert all(len(step_id) <= 32 for step_id in ids)
+    assert len(set(ids)) == 3
+    assert [step["id"] for step in _detail(root)["steps"]] == ids
+
+
+def test_message_verbs_and_final_report_label(tmp_path, monkeypatch):
+    root, store = _mission(tmp_path, monkeypatch)
+    token, work_dir, log = _running_worker(root, store)
+    report = {"role": "w", "status": "PASS", "summary": "Everything green", "claims": []}
+    lines = [
+        {"type": "tool_execution_start", "toolCallId": "s1", "toolName": "grep",
+         "args": {"pattern": "needle", "path": "src"}},
+        {"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash",
+         "args": {"command": "npm run test"}},
+        {"type": "tool_execution_start", "toolCallId": "r1", "toolName": "read",
+         "args": {"path": str(work_dir / "a.py")}},
+        {"type": "tool_execution_start", "toolCallId": "e1", "toolName": "edit",
+         "args": {"path": str(work_dir / "b.py")}},
+        {"type": "message_end", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": json.dumps(report)}]}},
+    ]
+    log.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    view = _detail(root)
+    assert [step["label"] for step in view["steps"]] == [
+        "Searching src",
+        "Running npm run test",
+        "Reading a.py",
+        "Editing b.py",
+        "Final report: PASS",
+    ]
+    assert view["steps"][-1]["kind"] == "message"
+    assert view["steps"][-1]["detail"] == "Everything green"
+
+
+def test_watch_first_began_s_is_unchanged_by_respawn(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    times = iter([
+        "2026-01-01T00:00:00Z", "2026-01-01T00:00:10Z", "2026-01-01T00:00:20Z",
+        "2026-01-01T00:00:30Z", "2026-01-01T00:00:35Z",
+    ])
+    root = tmp_path / ".agent-swarm"
+    store = LedgerStore.init(root, clock=lambda: next(times))
+    store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m1", EventType.WORKER_SPAWNING, {
+        "spawn_token": "a" * 32, "harness": "pi", "streams_output": True,
+    }, "w")
+    store.append("m1", EventType.WORKER_FAIL, {"reason": "broke"}, "w")
+    store.append("m1", EventType.WORKER_SPAWNING, {
+        "spawn_token": "b" * 32, "harness": "pi", "streams_output": True,
+    }, "w")
+    store.append("m1", EventType.WORKER_RUNNING, {
+        "pid": os.getpid(), "pgid": os.getpgid(0), "spawn_token": "b" * 32,
+    }, "w")
+    monkeypatch.setattr(web, "utc_now", lambda: "2026-01-01T00:00:50Z")
+    view = web.snapshot(root, "m1", None)
+    task = next(row for row in view["tasks"] if row["id"] == "w")
+    assert task["first_began_s"] == 10
+    assert task["work_began_s"] == 30
