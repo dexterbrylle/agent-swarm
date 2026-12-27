@@ -20,6 +20,7 @@ export function makeSetupFixture(overrides: Partial<SetupInfo> = {}): SetupInfo 
       max_waves: 4,
       wall_timeout_s: 1800,
     },
+    default_allowed_prefixes: ["src/", "tests/"],
     is_git_repo: true,
     branch: "main",
     dirty: false,
@@ -273,7 +274,7 @@ export function makeMissionFixture(overrides: Partial<WatchMission> = {}): Watch
     ],
     events: [
       {
-        timestamp: "10:00:10",
+        timestamp: "2026-12-27T07:50:10.837322Z",
         role_kind: "worker",
         role_name: "coder-1",
         kind: "DONE",

@@ -1,7 +1,19 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { computeTimelineSpan, describeTaskTiming, formatDuration, type ReapWorkerTarget } from "../format";
-import type { TaskLane, TaskRow, ViewMode, WorkerOption } from "../types";
+import type {
+  ChecklistResolutionDraft,
+  TaskLane,
+  TaskRow,
+  ViewMode,
+  WorkerOption,
+} from "../types";
 import { InlineReviewCard, type ReviewDraft } from "./InlineReviewCard";
+
+export interface TaskFocusRequest {
+  readonly missionId: string;
+  readonly taskId: string;
+  readonly seq: number;
+}
 
 interface TaskTimelineProps {
   readonly missionId: string;
@@ -12,17 +24,24 @@ interface TaskTimelineProps {
   readonly selectedRole: string | null;
   readonly expandedTaskIds: Readonly<Record<string, true>>;
   readonly drafts: Readonly<Record<string, ReviewDraft>>;
+  readonly checklistDrafts: Readonly<Record<string, ChecklistResolutionDraft>>;
   readonly busyByTask: Readonly<Record<string, "approve" | "request-changes" | "reap" | "resolve">>;
   readonly missionActive: boolean;
   readonly options: readonly WorkerOption[];
   readonly search: string;
+  readonly focusRequest: TaskFocusRequest | null;
+  readonly onClearFocusRequest: () => void;
   readonly onToggleTask: (task: TaskRow) => void;
   readonly onUpdateDraft: (taskId: string, updater: (prev: ReviewDraft) => ReviewDraft) => void;
+  readonly onUpdateChecklistDraft: (
+    itemId: string,
+    patch: Partial<ChecklistResolutionDraft>,
+  ) => void;
   readonly onAcknowledgeChanges: (task: TaskRow) => void;
   readonly onApprove: (task: TaskRow) => void;
   readonly onRequestChanges: (task: TaskRow) => void;
   readonly onViewDiff: (role: string) => void;
-  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<void>;
+  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<boolean>;
   readonly onResolveChecklist: (
     missionId: string,
     itemId: string,
@@ -31,12 +50,21 @@ interface TaskTimelineProps {
   ) => Promise<boolean>;
 }
 
+const EMPTY_CHECKLIST_DRAFT: ChecklistResolutionDraft = { why: "", evidence: "" };
+
 const LANE_META: readonly { readonly id: TaskLane; readonly label: string }[] = [
   { id: "review", label: "Review" },
   { id: "in_progress", label: "In progress" },
   { id: "todo", label: "To do" },
   { id: "done", label: "Done" },
 ];
+
+const LANE_EMPTY_TEXT: Readonly<Record<TaskLane, string>> = {
+  review: "Nothing waiting for review.",
+  in_progress: "No tasks in progress.",
+  todo: "No tasks to do.",
+  done: "No completed tasks yet.",
+};
 
 function laneSummary(lane: TaskLane, count: number): string {
   if (count === 0) {
@@ -74,12 +102,16 @@ export function TaskTimeline({
   selectedRole,
   expandedTaskIds,
   drafts,
+  checklistDrafts,
   busyByTask,
   missionActive,
   options,
   search,
+  focusRequest,
+  onClearFocusRequest,
   onToggleTask,
   onUpdateDraft,
+  onUpdateChecklistDraft,
   onAcknowledgeChanges,
   onApprove,
   onRequestChanges,
@@ -93,6 +125,29 @@ export function TaskTimeline({
     todo: false,
     done: false,
   });
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const rowButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  useEffect(() => {
+    if (!focusRequest || focusRequest.missionId !== missionId) {
+      return;
+    }
+    const targetButton = rowButtonRefs.current.get(focusRequest.taskId);
+    if (targetButton && targetButton.isConnected) {
+      targetButton.focus();
+    } else {
+      headingRef.current?.focus();
+    }
+    onClearFocusRequest();
+  }, [focusRequest, missionId, tasks, viewMode, onClearFocusRequest]);
+
+  function registerRowButton(taskId: string, el: HTMLButtonElement | null) {
+    if (el) {
+      rowButtonRefs.current.set(taskId, el);
+    } else {
+      rowButtonRefs.current.delete(taskId);
+    }
+  }
 
   const query = search.trim().toLowerCase();
   const visibleTasks = query
@@ -123,7 +178,7 @@ export function TaskTimeline({
     <section className="panel" aria-labelledby="timeline-heading">
       <div className="panel-header">
         <div className="panel-title-group">
-          <h2 id="timeline-heading" className="panel-title">
+          <h2 id="timeline-heading" ref={headingRef} tabIndex={-1} className="panel-title">
             Where each task waits
           </h2>
           <span className="panel-meta">
@@ -222,7 +277,7 @@ export function TaskTimeline({
 
                 {!isCollapsed && laneTasks.length === 0 && (
                   <p className="text-muted" style={{ padding: "8px 14px", fontSize: "12px" }}>
-                    No tasks in {label.toLowerCase()}.
+                    {LANE_EMPTY_TEXT[id]}
                   </p>
                 )}
 
@@ -248,6 +303,7 @@ export function TaskTimeline({
                         className={`timeline-row-wrap${isExpanded ? " expanded" : ""}`}
                       >
                         <button
+                          ref={(el) => registerRowButton(task.id, el)}
                           type="button"
                           className="timeline-row"
                           aria-expanded={isExpanded}
@@ -326,10 +382,14 @@ export function TaskTimeline({
                             missionId={missionId}
                             task={task}
                             draft={draft}
+                            checklistDraft={checklistDrafts[task.id] ?? EMPTY_CHECKLIST_DRAFT}
                             missionActive={missionActive}
                             options={options}
                             busyAction={busyByTask[task.id] ?? null}
                             onUpdateDraft={(updater) => onUpdateDraft(task.id, updater)}
+                            onUpdateChecklistDraft={(patch) =>
+                              onUpdateChecklistDraft(task.id, patch)
+                            }
                             onAcknowledgeChanges={() => onAcknowledgeChanges(task)}
                             onApprove={() => onApprove(task)}
                             onRequestChanges={() => onRequestChanges(task)}
@@ -369,6 +429,7 @@ export function TaskTimeline({
                       return (
                         <div key={task.id}>
                           <button
+                            ref={(el) => registerRowButton(task.id, el)}
                             type="button"
                             className={`board-card${
                               isExpanded
@@ -419,10 +480,14 @@ export function TaskTimeline({
                                 missionId={missionId}
                                 task={task}
                                 draft={draft}
+                                checklistDraft={checklistDrafts[task.id] ?? EMPTY_CHECKLIST_DRAFT}
                                 missionActive={missionActive}
                                 options={options}
                                 busyAction={busyByTask[task.id] ?? null}
                                 onUpdateDraft={(updater) => onUpdateDraft(task.id, updater)}
+                                onUpdateChecklistDraft={(patch) =>
+                                  onUpdateChecklistDraft(task.id, patch)
+                                }
                                 onAcknowledgeChanges={() => onAcknowledgeChanges(task)}
                                 onApprove={() => onApprove(task)}
                                 onRequestChanges={() => onRequestChanges(task)}

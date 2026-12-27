@@ -77,6 +77,284 @@ export function formatMissionLabel(id: string): string {
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
+export interface MissionDisplayLabel {
+  readonly label: string;
+  readonly disambiguator: string | null;
+}
+
+function missionShortId(id: string): string {
+  const hexMatch = id.match(/-([a-f0-9]{6,12})$/i);
+  if (hexMatch?.[1]) {
+    return hexMatch[1];
+  }
+  const parts = id.split("-");
+  const tail = parts[parts.length - 1];
+  if (tail && tail.length >= 4 && tail !== id) {
+    return tail;
+  }
+  return id.length > 10 ? id.slice(-8) : id;
+}
+
+export function disambiguateMissionLabels(
+  ids: readonly string[],
+): Readonly<Record<string, MissionDisplayLabel>> {
+  const counts = new Map<string, number>();
+  const baseLabels = new Map<string, string>();
+
+  for (const id of ids) {
+    const label = formatMissionLabel(id);
+    baseLabels.set(id, label);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+
+  const out: Record<string, MissionDisplayLabel> = {};
+  for (const id of ids) {
+    const label = baseLabels.get(id) ?? id;
+    const repeats = (counts.get(label) ?? 0) > 1;
+    out[id] = {
+      label,
+      disambiguator: repeats ? missionShortId(id) : null,
+    };
+  }
+  return out;
+}
+
+export interface FormattedLocalTime {
+  readonly text: string;
+  readonly title: string;
+  readonly dateTime: string | null;
+}
+
+const ISO_DATETIME_RE =
+  /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i;
+
+function parseIsoTimestamp(raw: string): Date | null {
+  const trimmed = raw.trim();
+  const match = trimmed.match(ISO_DATETIME_RE);
+  if (!match) {
+    return null;
+  }
+  const [, datePart, timePart, fracPart, tzPart] = match;
+  const msPart = fracPart ? `.${fracPart.slice(0, 3).padEnd(3, "0")}` : "";
+  const tz = tzPart
+    ? tzPart.toUpperCase() === "Z"
+      ? "Z"
+      : tzPart.includes(":")
+        ? tzPart
+        : `${tzPart.slice(0, 3)}:${tzPart.slice(3)}`
+    : "Z";
+  const parsed = new Date(`${datePart}T${timePart}${msPart}${tz}`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function calendarPartsInZone(
+  date: Date,
+  timeZone?: string,
+): { readonly year: string; readonly month: string; readonly day: string } {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    ...(timeZone ? { timeZone } : {}),
+  }).formatToParts(date);
+  let year = "";
+  let month = "";
+  let day = "";
+  for (const part of parts) {
+    if (part.type === "year") year = part.value;
+    else if (part.type === "month") month = part.value;
+    else if (part.type === "day") day = part.value;
+  }
+  return { year, month, day };
+}
+
+export function formatLocalTime(
+  raw: string | null | undefined,
+  now: Date = new Date(),
+  timeZone?: string,
+): FormattedLocalTime | null {
+  if (!raw || !raw.trim()) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  const date = parseIsoTimestamp(trimmed);
+  if (date === null) {
+    return {
+      text: trimmed,
+      title: trimmed,
+      dateTime: null,
+    };
+  }
+
+  const targetCal = calendarPartsInZone(date, timeZone);
+  const nowCal = calendarPartsInZone(now, timeZone);
+  const isToday =
+    targetCal.year === nowCal.year &&
+    targetCal.month === nowCal.month &&
+    targetCal.day === nowCal.day;
+  const sameYear = targetCal.year === nowCal.year;
+
+  const tzOpt = timeZone ? { timeZone } : {};
+  const text = isToday
+    ? new Intl.DateTimeFormat(undefined, {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        ...tzOpt,
+      }).format(date)
+    : new Intl.DateTimeFormat(undefined, {
+        ...(sameYear ? {} : { year: "numeric" }),
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        ...tzOpt,
+      }).format(date);
+
+  const title = new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    timeZoneName: "short",
+    ...tzOpt,
+  }).format(date);
+
+  return {
+    text,
+    title,
+    dateTime: date.toISOString(),
+  };
+}
+
+export interface HiddenCharFinding {
+  readonly codePoint: number;
+  readonly hex: string;
+  readonly name: string;
+  readonly shortTag: string;
+  readonly count: number;
+  readonly kind: "cr" | "bidi" | "control";
+}
+
+const BIDI_CHAR_NAMES: Readonly<Record<number, readonly [string, string]>> = {
+  0x061c: ["Arabic Letter Mark", "ALM"],
+  0x200e: ["Left-to-Right Mark", "LRM"],
+  0x200f: ["Right-to-Left Mark", "RLM"],
+  0x202a: ["Left-to-Right Embedding", "LRE"],
+  0x202b: ["Right-to-Left Embedding", "RLE"],
+  0x202c: ["Pop Directional Formatting", "PDF"],
+  0x202d: ["Left-to-Right Override", "LRO"],
+  0x202e: ["Right-to-Left Override", "RLO"],
+  0x2066: ["Left-to-Right Isolate", "LRI"],
+  0x2067: ["Right-to-Left Isolate", "RLI"],
+  0x2068: ["First Strong Isolate", "FSI"],
+  0x2069: ["Pop Directional Isolate", "PDI"],
+};
+
+const SPECIAL_HIDDEN_NAMES: Readonly<Record<number, readonly [string, string]>> = {
+  0x0000: ["Null", "NUL"],
+  0x0007: ["Bell", "BEL"],
+  0x0008: ["Backspace", "BS"],
+  0x000b: ["Vertical Tab", "VT"],
+  0x000c: ["Form Feed", "FF"],
+  0x001b: ["Escape", "ESC"],
+  0x007f: ["Delete", "DEL"],
+  0x00ad: ["Soft Hyphen", "SHY"],
+  0x200b: ["Zero-Width Space", "ZWSP"],
+  0x200c: ["Zero-Width Non-Joiner", "ZWNJ"],
+  0x200d: ["Zero-Width Joiner", "ZWJ"],
+  0x2028: ["Line Separator", "LS"],
+  0x2029: ["Paragraph Separator", "PS"],
+  0x2060: ["Word Joiner", "WJ"],
+  0xfeff: ["Byte Order Mark", "BOM"],
+};
+
+function classifyHiddenCodePoint(
+  code: number,
+): { readonly kind: "cr" | "bidi" | "control"; readonly name: string; readonly shortTag: string } | null {
+  if (code === 0x0d) {
+    return { kind: "cr", name: "Carriage return", shortTag: "CR" };
+  }
+  const bidi = BIDI_CHAR_NAMES[code];
+  if (bidi) {
+    return { kind: "bidi", name: bidi[0], shortTag: bidi[1] };
+  }
+  const special = SPECIAL_HIDDEN_NAMES[code];
+  if (special) {
+    return { kind: "control", name: special[0], shortTag: special[1] };
+  }
+  if ((code >= 0x00 && code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x80 && code <= 0x9f)) {
+    return { kind: "control", name: "Control character", shortTag: `U+${code.toString(16).toUpperCase().padStart(4, "0")}` };
+  }
+  return null;
+}
+
+export function inspectHiddenCommandChars(text: string): readonly HiddenCharFinding[] {
+  const byCode = new Map<number, { kind: "cr" | "bidi" | "control"; name: string; shortTag: string; count: number }>();
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    if (code === undefined) continue;
+    const info = classifyHiddenCodePoint(code);
+    if (!info) continue;
+    const existing = byCode.get(code);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      byCode.set(code, { ...info, count: 1 });
+    }
+  }
+  const out: HiddenCharFinding[] = [];
+  for (const [codePoint, info] of byCode.entries()) {
+    const hex = `U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}`;
+    out.push({
+      codePoint,
+      hex,
+      name: `${info.name} (${info.shortTag === hex ? hex : `${info.shortTag}, ${hex}`})`,
+      shortTag: info.shortTag,
+      count: info.count,
+      kind: info.kind,
+    });
+  }
+  return out;
+}
+
+export function escapeHiddenCharsForDisplay(text: string): string {
+  let out = "";
+  let changed = false;
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    if (code === undefined) continue;
+    const info = classifyHiddenCodePoint(code);
+    if (!info) {
+      out += ch;
+      continue;
+    }
+    changed = true;
+    const hex = `U+${code.toString(16).toUpperCase().padStart(4, "0")}`;
+    if (info.shortTag === hex) {
+      out += `[${hex}]`;
+    } else {
+      out += `[${info.shortTag} ${hex}]`;
+    }
+  }
+  return changed ? out : text;
+}
+
+export function normalizeCarriageReturns(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+export function isUnmergedTargetMissing(task: TaskRow): boolean {
+  return (
+    task.branch_status !== null &&
+    !task.branch_status.merged &&
+    !task.branch_status.target_branch.trim()
+  );
+}
+
 export function shortSha(sha: string | null): string {
   if (!sha) {
     return "—";
@@ -337,6 +615,16 @@ export function reconcileClaimCommands(
       }
     } else {
       next[id] = recordedCommand;
+    }
+  }
+
+  // Preserve optional user-typed commands for still-commandless VERIFIED claims.
+  for (const claim of currentTask.claims) {
+    if (isClaimMissingCommand(claim)) {
+      const draftValue = draftClaimCommands[claim.id];
+      if (draftValue !== undefined && draftValue.length > 0) {
+        next[claim.id] = draftValue;
+      }
     }
   }
 

@@ -23,6 +23,7 @@ export interface SetupInfo {
   readonly mission: string;
   readonly interval: number;
   readonly default_budget: DefaultBudget;
+  readonly default_allowed_prefixes: readonly string[];
   readonly is_git_repo: boolean;
   readonly branch: string | null;
   readonly dirty: boolean;
@@ -270,6 +271,7 @@ interface StartCommonRequest {
   readonly objective: string;
   readonly done: string;
   readonly test?: string;
+  readonly allowed_prefixes?: readonly string[];
   readonly held_out?: readonly string[];
   readonly budget?: StartBudget;
 }
@@ -300,6 +302,7 @@ export interface ApproveRequest {
   readonly head_sha: string | null;
   readonly target_branch?: string | null;
   readonly claim_commands: Readonly<Record<string, string>>;
+  readonly accept_ignored?: readonly string[];
   readonly why?: string;
 }
 
@@ -366,6 +369,18 @@ export interface FinishResponse {
 export interface FailedClaimDetail {
   readonly id: string;
   readonly reason: string;
+}
+
+export interface ChecklistResolutionDraft {
+  readonly why: string;
+  readonly evidence: string;
+}
+
+export interface FinishErrorInfo {
+  readonly message: string;
+  readonly blockers: readonly string[];
+  readonly outsidePaths: readonly string[];
+  readonly gates: Readonly<Record<string, unknown>> | null;
 }
 
 export type SidebarSection = "tasks" | "agents" | "codebase" | "gates";

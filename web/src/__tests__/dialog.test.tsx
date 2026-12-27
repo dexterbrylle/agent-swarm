@@ -344,4 +344,120 @@ describe("NewSwarmDialog", () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
     expect(onStarted).toHaveBeenCalledWith({ mission: "web-lead-retry-9999", errors: [] });
   });
+
+  it("preserves unresolved ambiguous start attempt across dialog close and reopen (launch-ambiguous-retry)", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const onRefreshHistory = vi.fn(async () => ["web-old-11111111"]);
+    const baseProps = {
+      setup: makeSetupFixture(),
+      options: makeOptionsFixture(),
+      optionsError: null,
+      history: ["web-old-11111111"],
+      onLoadOptions: vi.fn(async () => {}),
+      onRefreshHistory,
+      onSelectMission: vi.fn(),
+      onSubmit,
+      onStarted: vi.fn(),
+      onClose: vi.fn(),
+    };
+
+    const { rerender } = render(<NewSwarmDialog open={true} {...baseProps} />);
+
+    await user.type(screen.getByLabelText(/^objective$/i), "Avoid duplicate start");
+    await user.type(screen.getByLabelText(/done predicate/i), "Single mission launched");
+    await user.click(screen.getByRole("button", { name: /confirm and start lead/i }));
+
+    expect(await screen.findByText(/the mission may have started/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("checkbox", {
+        name: /i checked the mission list and confirmed this swarm did not start/i,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /confirm and start lead/i })).toBeDisabled();
+
+    // Close and reopen the dialog without reconciling
+    rerender(<NewSwarmDialog open={false} {...baseProps} />);
+    rerender(<NewSwarmDialog open={true} {...baseProps} />);
+
+    // Unresolved attempt warning must still be visible and Start must remain disabled
+    expect(screen.getByText(/the mission may have started/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /confirm and start lead/i })).toBeDisabled();
+    expect((screen.getByLabelText(/^objective$/i) as HTMLTextAreaElement).value).toBe(
+      "Avoid duplicate start",
+    );
+  });
+
+  it("shows Paths the swarm may change with default_allowed_prefixes placeholder and submits allowed_prefixes on both tabs (allowed-paths-at-launch)", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn(async () => ({ mission: "web-scoped-11112222", errors: [] }));
+    const setup = makeSetupFixture({ default_allowed_prefixes: ["src/", "tests/"] });
+
+    const { rerender } = render(
+      <NewSwarmDialog
+        open={true}
+        setup={setup}
+        options={makeOptionsFixture()}
+        optionsError={null}
+        onLoadOptions={vi.fn(async () => {})}
+        onSubmit={onSubmit}
+        onStarted={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Lead tab: field present with placeholder and help text
+    const pathsInput = screen.getByLabelText(/paths the swarm may change/i);
+    expect(pathsInput).toHaveAttribute("placeholder", "src/, tests/");
+    expect(screen.getByText(/finish refuses changes elsewhere\./i)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/^objective$/i), "Scoped lead");
+    await user.type(screen.getByLabelText(/done predicate/i), "Only web changes");
+    await user.type(pathsInput, "web/, src/asw/data/web/");
+    await user.click(screen.getByRole("button", { name: /confirm and start lead/i }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        mode: "lead",
+        allowed_prefixes: ["web/", "src/asw/data/web/"],
+      }),
+    );
+
+    // Reopen and switch to Custom wave tab: field also present and submits allowed_prefixes
+    rerender(
+      <NewSwarmDialog
+        open={true}
+        setup={setup}
+        options={makeOptionsFixture()}
+        optionsError={null}
+        onLoadOptions={vi.fn(async () => {})}
+        onSubmit={onSubmit}
+        onStarted={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByRole("tab", { name: /custom wave/i }));
+    const wavePathsInput = screen.getByLabelText(/paths the swarm may change/i);
+    expect(wavePathsInput).toHaveAttribute("placeholder", "src/, tests/");
+    expect(screen.getByText(/finish refuses changes elsewhere\./i)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/^objective$/i), "Scoped wave");
+    await user.type(screen.getByLabelText(/done predicate/i), "Only api changes");
+    const assignments = screen.getAllByLabelText(/assignment/i);
+    await user.type(assignments[0]!, "Inspect api");
+    await user.type(assignments[1]!, "Patch api");
+    await user.type(wavePathsInput, "src/api/, tests/api/");
+    await user.click(screen.getByRole("button", { name: /start wave/i }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    expect(onSubmit).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        mode: "wave",
+        allowed_prefixes: ["src/api/", "tests/api/"],
+      }),
+    );
+  });
 });

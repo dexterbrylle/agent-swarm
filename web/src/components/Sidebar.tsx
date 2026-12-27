@@ -1,5 +1,5 @@
 import { useEffect, useRef, type RefObject } from "react";
-import { formatMissionLabel } from "../format";
+import { disambiguateMissionLabels } from "../format";
 import type { SetupInfo, SidebarSection } from "../types";
 import { useFocusTrap } from "./useFocusTrap";
 
@@ -87,6 +87,7 @@ export function Sidebar({
   const missionIds = Array.from(
     new Set([selectedMission, ...history].filter((id) => id.length > 0)),
   );
+  const missionLabels = disambiguateMissionLabels(missionIds);
   const itemTabIndex = isMobileHidden ? -1 : undefined;
 
   return (
@@ -164,6 +165,7 @@ export function Sidebar({
               </button>
               {missionIds.map((id) => {
                 const isSelected = selectedMission === id || (selectedMission === "" && activeMissionId === id);
+                const display = missionLabels[id] ?? { label: id, disambiguator: null };
                 return (
                   <button
                     key={id}
@@ -177,7 +179,10 @@ export function Sidebar({
                       onCloseMobile();
                     }}
                   >
-                    <span className="sidebar-item-label">{formatMissionLabel(id)}</span>
+                    <span className="sidebar-item-label">{display.label}</span>
+                    {display.disambiguator && (
+                      <span className="sidebar-badge mono">{display.disambiguator}</span>
+                    )}
                   </button>
                 );
               })}

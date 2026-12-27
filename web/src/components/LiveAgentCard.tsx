@@ -10,6 +10,7 @@ import {
 import type { LeadState, TaskRow, WorkerLegacyRow } from "../types";
 import { ConfirmInline } from "./ConfirmInline";
 import { ExpandableText } from "./ExpandableText";
+import { LocalTime } from "./LocalTime";
 
 interface LiveAgentCardProps {
   readonly missionId: string;
@@ -23,8 +24,8 @@ interface LiveAgentCardProps {
   readonly missionActive: boolean;
   readonly reaping: boolean;
   readonly onSelectRole: (role: string) => void;
-  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<void>;
-  readonly onStopLead: (target: ReapLeadTarget, reason: string) => Promise<void>;
+  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<boolean>;
+  readonly onStopLead: (target: ReapLeadTarget, reason: string) => Promise<boolean>;
 }
 
 interface PausedLogSnapshot {
@@ -233,13 +234,15 @@ export function LiveAgentCard({
             <span className="agent-meta-label">
               {showingLead ? "Started" : "Work / wait"}
             </span>
-            <span className={showingLead ? "mono" : ""}>
-              {showingLead
-                ? lead?.started_at || "—"
-                : selectedTask
+            {showingLead ? (
+              <LocalTime value={lead?.started_at} className="mono" />
+            ) : (
+              <span>
+                {selectedTask
                   ? `${formatDuration(selectedTask.work_s)} / ${formatDuration(selectedTask.wait_s)}`
                   : selectedWorker?.elapsed || "—"}
-            </span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -320,13 +323,14 @@ export function LiveAgentCard({
             onReasonChange={setStopReason}
             onConfirm={async () => {
               const target = confirmTarget;
-              if (target.kind === "lead") {
-                await onStopLead(target, stopReason);
-              } else {
-                await onReapRole(target, stopReason);
+              const ok =
+                target.kind === "lead"
+                  ? await onStopLead(target, stopReason)
+                  : await onReapRole(target, stopReason);
+              if (ok) {
+                setConfirmTarget(null);
+                setStopReason("");
               }
-              setConfirmTarget(null);
-              setStopReason("");
             }}
             onCancel={() => {
               restoreReapFocusRef.current = true;

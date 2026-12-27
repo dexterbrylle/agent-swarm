@@ -60,6 +60,9 @@ export class ApiError extends Error {
   readonly status: number;
   readonly failedClaims: readonly FailedClaimDetail[];
   readonly conflicts: readonly string[];
+  readonly ignoredFiles: readonly string[];
+  readonly blockers: readonly string[];
+  readonly outsidePaths: readonly string[];
   readonly gates: Readonly<Record<string, unknown>> | null;
   readonly errors: readonly string[];
 
@@ -69,6 +72,9 @@ export class ApiError extends Error {
     details?: {
       readonly failedClaims?: readonly FailedClaimDetail[];
       readonly conflicts?: readonly string[];
+      readonly ignoredFiles?: readonly string[];
+      readonly blockers?: readonly string[];
+      readonly outsidePaths?: readonly string[];
       readonly gates?: Readonly<Record<string, unknown>> | null;
       readonly errors?: readonly string[];
     },
@@ -78,6 +84,9 @@ export class ApiError extends Error {
     this.status = status;
     this.failedClaims = details?.failedClaims ?? [];
     this.conflicts = details?.conflicts ?? [];
+    this.ignoredFiles = details?.ignoredFiles ?? [];
+    this.blockers = details?.blockers ?? [];
+    this.outsidePaths = details?.outsidePaths ?? [];
     this.gates = details?.gates ?? null;
     this.errors = details?.errors ?? [];
   }
@@ -232,11 +241,17 @@ export function parseSetup(raw: unknown): SetupInfo {
     };
   });
 
+  const default_allowed_prefixes =
+    obj.default_allowed_prefixes === undefined || obj.default_allowed_prefixes === null
+      ? []
+      : expectStringArray(obj.default_allowed_prefixes, "setup.default_allowed_prefixes");
+
   return {
     project: expectString(obj.project, "setup.project"),
     mission: expectStringOrEmpty(obj.mission, "setup.mission"),
     interval: expectNumber(obj.interval, "setup.interval"),
     default_budget,
+    default_allowed_prefixes,
     is_git_repo: expectBoolean(obj.is_git_repo, "setup.is_git_repo"),
     branch: expectNullableString(obj.branch, "setup.branch"),
     dirty: expectBoolean(obj.dirty, "setup.dirty"),
@@ -624,6 +639,33 @@ function parseErrorPayload(raw: unknown, status: number): ApiError {
     }
   }
 
+  const ignoredFiles: string[] = [];
+  if (Array.isArray(raw.ignored_files)) {
+    for (const item of raw.ignored_files) {
+      if (typeof item === "string") {
+        ignoredFiles.push(item);
+      }
+    }
+  }
+
+  const blockers: string[] = [];
+  if (Array.isArray(raw.blockers)) {
+    for (const item of raw.blockers) {
+      if (typeof item === "string" && item.trim()) {
+        blockers.push(item);
+      }
+    }
+  }
+
+  const outsidePaths: string[] = [];
+  if (Array.isArray(raw.outside_paths)) {
+    for (const item of raw.outside_paths) {
+      if (typeof item === "string" && item.trim()) {
+        outsidePaths.push(item);
+      }
+    }
+  }
+
   const errors: string[] = [];
   if (Array.isArray(raw.errors)) {
     for (const item of raw.errors) {
@@ -635,7 +677,15 @@ function parseErrorPayload(raw: unknown, status: number): ApiError {
 
   const gates = isRecord(raw.gates) ? raw.gates : null;
 
-  return new ApiError(message, status, { failedClaims, conflicts, gates, errors });
+  return new ApiError(message, status, {
+    failedClaims,
+    conflicts,
+    ignoredFiles,
+    blockers,
+    outsidePaths,
+    gates,
+    errors,
+  });
 }
 
 export interface TokenEnvironment {
@@ -730,7 +780,7 @@ export interface ApiClient {
   requestChanges(payload: RequestChangesRequest): Promise<RequestChangesResponse>;
   resolveItem(payload: ResolveRequest): Promise<OkResponse>;
   reap(payload: ReapRequest): Promise<OkResponse>;
-  finishMission(mission: string): Promise<FinishResponse>;
+  finishMission(mission: string, allowedPrefixes?: readonly string[]): Promise<FinishResponse>;
 }
 
 export function createApiClient(
@@ -820,8 +870,16 @@ export function createApiClient(
     reap(payload) {
       return request("reap", (raw) => parseOkResponse(raw, "reap"), { method: "POST", body: payload });
     },
-    finishMission(mission) {
-      return request("finish", parseFinishResponse, { method: "POST", body: { mission } });
+    finishMission(mission, allowedPrefixes) {
+      return request("finish", parseFinishResponse, {
+        method: "POST",
+        body: {
+          mission,
+          ...(allowedPrefixes && allowedPrefixes.length > 0
+            ? { allowed_prefixes: [...allowedPrefixes] }
+            : {}),
+        },
+      });
     },
   };
 }

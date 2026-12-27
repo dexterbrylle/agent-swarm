@@ -1,19 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import {
   detectReviewChanges,
+  escapeHiddenCharsForDisplay,
   findConflictingClaimEdits,
   formatDuration,
+  inspectHiddenCommandChars,
   isClaimMissingCommand,
   isClaimReplayEligible,
   isConfirmationTargetValid,
   isTaskReviewActionable,
+  isUnmergedTargetMissing,
   isWorkerReapable,
+  normalizeCarriageReturns,
   shortSha,
   type ClaimConflictResolution,
   type ReapWorkerTarget,
   type ReviewBaseline,
 } from "../format";
 import type {
+  ChecklistResolutionDraft,
   FailedClaimDetail,
   TaskRow,
   WorkerOption,
@@ -24,6 +29,10 @@ export interface ReviewDraft {
   readonly baseline: ReviewBaseline;
   readonly claimCommands: Readonly<Record<string, string>>;
   readonly conflictResolutions: Readonly<Record<string, ClaimConflictResolution>>;
+  readonly confirmedHiddenCommands: Readonly<Record<string, string>>;
+  readonly observedDiffHeadSha: string | null;
+  readonly ignoredFiles: readonly string[];
+  readonly acceptIgnored: boolean;
   readonly why: string;
   readonly feedbackOpen: boolean;
   readonly feedback: string;
@@ -33,6 +42,7 @@ export interface ReviewDraft {
     readonly message: string;
     readonly failedClaims: readonly FailedClaimDetail[];
     readonly conflicts: readonly string[];
+    readonly ignoredFiles: readonly string[];
   } | null;
 }
 
@@ -40,15 +50,17 @@ interface InlineReviewCardProps {
   readonly missionId: string;
   readonly task: TaskRow;
   readonly draft: ReviewDraft;
+  readonly checklistDraft: ChecklistResolutionDraft;
   readonly missionActive: boolean;
   readonly options: readonly WorkerOption[];
   readonly busyAction: "approve" | "request-changes" | "reap" | "resolve" | null;
   readonly onUpdateDraft: (updater: (prev: ReviewDraft) => ReviewDraft) => void;
+  readonly onUpdateChecklistDraft: (patch: Partial<ChecklistResolutionDraft>) => void;
   readonly onAcknowledgeChanges: () => void;
   readonly onApprove: () => void;
   readonly onRequestChanges: () => void;
   readonly onViewDiff: (role: string) => void;
-  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<void>;
+  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<boolean>;
   readonly onResolveChecklist: (
     missionId: string,
     itemId: string,
@@ -74,10 +86,12 @@ export function InlineReviewCard({
   missionId,
   task,
   draft,
+  checklistDraft,
   missionActive,
   options,
   busyAction,
   onUpdateDraft,
+  onUpdateChecklistDraft,
   onAcknowledgeChanges,
   onApprove,
   onRequestChanges,
@@ -87,12 +101,23 @@ export function InlineReviewCard({
 }: InlineReviewCardProps) {
   const [confirmReapTarget, setConfirmReapTarget] = useState<ReapWorkerTarget | null>(null);
   const [reapReason, setReapReason] = useState("");
-  const [resolveWhy, setResolveWhy] = useState("");
-  const [resolveEvidence, setResolveEvidence] = useState("");
   const reapTriggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreReapFocusRef = useRef(false);
 
-  const changeReasons = detectReviewChanges(draft.baseline, task, missionId);
+  const liveChangeReasons = detectReviewChanges(draft.baseline, task, missionId);
+  const hasDiffRevisionMismatch = Boolean(
+    draft.observedDiffHeadSha && draft.observedDiffHeadSha !== draft.baseline.head_sha,
+  );
+  const snapshotMatchesObservedDiff =
+    !hasDiffRevisionMismatch ||
+    (task.branch_status?.head_sha ?? null) === draft.observedDiffHeadSha;
+  const changeReasons =
+    hasDiffRevisionMismatch && !snapshotMatchesObservedDiff
+      ? [
+          ...liveChangeReasons,
+          `Diff returned commit ${shortSha(draft.observedDiffHeadSha)}, which differs from the reviewed commit ${shortSha(draft.baseline.head_sha)}. Refresh and review before approving.`,
+        ]
+      : liveChangeReasons;
   const hasChanges = changeReasons.length > 0;
   const conflicts = findConflictingClaimEdits(draft.baseline, draft.claimCommands, task);
   const hasUnresolvedConflicts = conflicts.some((conflict) => {
@@ -105,6 +130,9 @@ export function InlineReviewCard({
   const canRequestChanges = isCompletedWorker;
   const canReap = isWorkerReapable(missionActive, task);
   const isChecklistTodo = task.kind === "checklist" && task.lane === "todo" && missionActive;
+  const unmergedTargetMissing =
+    isUnmergedTargetMissing(task) ||
+    (task.branch_status !== null && !task.branch_status.merged && !draft.baseline.target_branch);
 
   const reapConfirmationValid = isConfirmationTargetValid(
     confirmReapTarget,
@@ -130,8 +158,101 @@ export function InlineReviewCard({
 
   const pendingCommandClaims = task.claims.filter((c) => isClaimReplayEligible(c));
   const skippedCommandClaims = task.claims.filter((c) => isClaimMissingCommand(c));
+  const stillSkippedClaims = skippedCommandClaims.filter(
+    (c) => !(draft.claimCommands[c.id] ?? "").trim(),
+  );
+  const hasExecutableCommands =
+    pendingCommandClaims.length > 0 ||
+    skippedCommandClaims.some((c) => (draft.claimCommands[c.id] ?? "").trim().length > 0);
+
+  const hasUnconfirmedHiddenChars = [
+    ...pendingCommandClaims.map((c) => ({
+      id: c.id,
+      value: draft.claimCommands[c.id] ?? c.command ?? "",
+    })),
+    ...skippedCommandClaims
+      .map((c) => ({
+        id: c.id,
+        value: draft.claimCommands[c.id] ?? "",
+      }))
+      .filter((entry) => entry.value.trim().length > 0),
+  ].some(
+    ({ id, value }) =>
+      inspectHiddenCommandChars(value).length > 0 &&
+      draft.confirmedHiddenCommands[id] !== value,
+  );
 
   const anyBusy = busyAction !== null;
+
+  function renderHiddenCharsWarning(claimId: string, value: string) {
+    const findings = inspectHiddenCommandChars(value);
+    if (findings.length === 0) {
+      return null;
+    }
+    const hasCr = findings.some((f) => f.kind === "cr");
+    const confirmed = draft.confirmedHiddenCommands[claimId] === value;
+    return (
+      <div className="hidden-chars-warning" role="alert">
+        <div>
+          <strong>Hidden characters in claim {claimId}:</strong>{" "}
+          {findings.map((f, idx) => (
+            <span key={f.codePoint}>
+              {idx > 0 ? ", " : ""}
+              <span className="mono">
+                {f.name} ×{f.count}
+              </span>
+            </span>
+          ))}
+          .
+        </div>
+        <pre className="log-tail hidden-chars-preview">
+          {escapeHiddenCharsForDisplay(value)}
+        </pre>
+        <div className="hidden-chars-actions">
+          {hasCr && (
+            <button
+              type="button"
+              disabled={anyBusy}
+              onClick={() => {
+                const normalized = normalizeCarriageReturns(value);
+                onUpdateDraft((prev) => ({
+                  ...prev,
+                  claimCommands: {
+                    ...prev.claimCommands,
+                    [claimId]: normalized,
+                  },
+                }));
+              }}
+            >
+              Convert CR to LF ({claimId})
+            </button>
+          )}
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={confirmed}
+              disabled={anyBusy}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                onUpdateDraft((prev) => {
+                  const nextConfirmed = { ...prev.confirmedHiddenCommands };
+                  if (checked) {
+                    nextConfirmed[claimId] = value;
+                  } else {
+                    delete nextConfirmed[claimId];
+                  }
+                  return { ...prev, confirmedHiddenCommands: nextConfirmed };
+                });
+              }}
+            />
+            <span>
+              I reviewed the hidden characters in claim {claimId} and want to run this exact command
+            </span>
+          </label>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="inline-review" data-testid={`review-card-${task.id}`}>
@@ -214,7 +335,7 @@ export function InlineReviewCard({
             onClick={onAcknowledgeChanges}
             disabled={anyBusy || hasUnresolvedConflicts}
           >
-            Review updated details
+            {snapshotMatchesObservedDiff ? "Review updated details" : "Refresh review details"}
           </button>
         </div>
       )}
@@ -242,6 +363,36 @@ export function InlineReviewCard({
                 </ul>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {draft.ignoredFiles.length > 0 && (
+        <div className="banner banner-amber" role="alert">
+          <div style={{ width: "100%" }}>
+            <strong>
+              Untracked ignored files in worker worktree ({draft.ignoredFiles.length})
+            </strong>
+            <ul className="structured-error-list mono">
+              {draft.ignoredFiles.map((path) => (
+                <li key={path}>{path}</li>
+              ))}
+            </ul>
+            <label className="checkbox-row" style={{ marginTop: "8px" }}>
+              <input
+                type="checkbox"
+                checked={draft.acceptIgnored}
+                disabled={anyBusy}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  onUpdateDraft((prev) => ({
+                    ...prev,
+                    acceptIgnored: checked,
+                  }));
+                }}
+              />
+              <span>Replay with these untracked files present</span>
+            </label>
           </div>
         </div>
       )}
@@ -318,10 +469,15 @@ export function InlineReviewCard({
                     Branch <span className="mono">{task.branch_status.branch}</span> merged into{" "}
                     <span className="mono">{task.branch_status.target_branch || "HEAD"}</span>
                   </>
+                ) : unmergedTargetMissing ? (
+                  <>
+                    Branch <span className="mono">{task.branch_status.branch}</span> has no named
+                    target branch (project is at detached HEAD)
+                  </>
                 ) : (
                   <>
                     Merges <span className="mono">{task.branch_status.branch}</span> into{" "}
-                    <span className="mono">{task.branch_status.target_branch || "current branch"}</span>
+                    <span className="mono">{task.branch_status.target_branch}</span>
                   </>
                 )}
               </div>
@@ -330,6 +486,11 @@ export function InlineReviewCard({
                 {task.branch_status.ahead_commits} ahead · {task.branch_status.changed_files} changed{" "}
                 {task.branch_status.changed_files === 1 ? "file" : "files"}
               </div>
+              {unmergedTargetMissing && (
+                <div className="text-amber" role="status" style={{ fontSize: "11px" }}>
+                  Approve is disabled until a target branch is checked out and shown on this card.
+                </div>
+              )}
               {task.branch_status.dirty && (
                 <div className="text-amber" style={{ fontSize: "11px" }}>
                   Worktree has uncommitted changes. Commit or clean before approving.
@@ -342,14 +503,14 @@ export function InlineReviewCard({
             <div>
               <h3 className="review-section-label">Commands Approve will run</h3>
               {pendingCommandClaims.length > 0 ? (
-                <>
-                  <div className="command-editor-list">
-                    {pendingCommandClaims.map((claim) => {
-                      const value = draft.claimCommands[claim.id] ?? claim.command ?? "";
-                      const inputId = `cmd-${task.id}-${claim.id}`;
-                      const lineCount = value.split("\n").length;
-                      return (
-                        <label key={claim.id} htmlFor={inputId} className="command-editor-field">
+                <div className="command-editor-list">
+                  {pendingCommandClaims.map((claim) => {
+                    const value = draft.claimCommands[claim.id] ?? claim.command ?? "";
+                    const inputId = `cmd-${task.id}-${claim.id}`;
+                    const lineCount = value.split("\n").length;
+                    return (
+                      <div key={claim.id} className="command-editor-group">
+                        <label htmlFor={inputId} className="command-editor-field">
                           <span>
                             Claim <span className="mono">{claim.id}</span>
                           </span>
@@ -371,38 +532,82 @@ export function InlineReviewCard({
                             }}
                           />
                         </label>
-                      );
-                    })}
-                  </div>
-                  <p className="unsandboxed-note">
-                    Replay commands run unsandboxed on this computer. Review every command before approving.
-                  </p>
-                </>
+                        {renderHiddenCharsWarning(claim.id, value)}
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
                 <p className="text-secondary" style={{ fontSize: "12px" }}>
                   No pending replay commands.
                 </p>
               )}
+
               {skippedCommandClaims.length > 0 && (
-                <div className="banner banner-neutral" role="note" style={{ marginTop: "8px" }}>
-                  <div>
-                    <strong>
-                      {skippedCommandClaims.length === 1
-                        ? "1 verified claim has no replay command."
-                        : `${skippedCommandClaims.length} verified claims have no replay command.`}
-                    </strong>
-                    <p className="text-secondary" style={{ marginTop: "3px" }}>
-                      Approve will skip{" "}
-                      {skippedCommandClaims.map((claim, idx) => (
-                        <span key={claim.id}>
-                          {idx > 0 ? ", " : ""}
-                          <span className="mono">{claim.id}</span>
-                        </span>
-                      ))}
-                      , which will block the finish gate until verified or superseded.
-                    </p>
-                  </div>
+                <div className="command-editor-list" style={{ marginTop: "8px" }}>
+                  {stillSkippedClaims.length > 0 && (
+                    <div className="banner banner-neutral" role="note">
+                      <div>
+                        <strong>
+                          {stillSkippedClaims.length === 1
+                            ? "1 verified claim has no replay command."
+                            : `${stillSkippedClaims.length} verified claims have no replay command.`}
+                        </strong>
+                        <p className="text-secondary" style={{ marginTop: "3px" }}>
+                          Approve will skip{" "}
+                          {stillSkippedClaims.map((claim, idx) => (
+                            <span key={claim.id}>
+                              {idx > 0 ? ", " : ""}
+                              <span className="mono">{claim.id}</span>
+                            </span>
+                          ))}
+                          , which will block the finish gate until a command is provided, verified,
+                          or superseded.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {skippedCommandClaims.map((claim) => {
+                    const value = draft.claimCommands[claim.id] ?? "";
+                    const inputId = `cmd-${task.id}-${claim.id}`;
+                    const lineCount = value ? value.split("\n").length : 2;
+                    return (
+                      <div key={claim.id} className="command-editor-group">
+                        <label htmlFor={inputId} className="command-editor-field">
+                          <span>
+                            Optional command for claim <span className="mono">{claim.id}</span>
+                          </span>
+                          <textarea
+                            id={inputId}
+                            rows={Math.min(6, Math.max(2, lineCount))}
+                            spellCheck={false}
+                            value={value}
+                            disabled={anyBusy}
+                            placeholder="Add a command to replay this claim on Approve (optional)"
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              onUpdateDraft((prev) => ({
+                                ...prev,
+                                claimCommands: {
+                                  ...prev.claimCommands,
+                                  [claim.id]: nextVal,
+                                },
+                              }));
+                            }}
+                          />
+                        </label>
+                        {value.trim().length > 0 && renderHiddenCharsWarning(claim.id, value)}
+                      </div>
+                    );
+                  })}
                 </div>
+              )}
+
+              {hasExecutableCommands && (
+                <p className="unsandboxed-note">
+                  Replay commands run unsandboxed on this computer. Review every command before approving.
+                </p>
               )}
             </div>
           )}
@@ -415,7 +620,7 @@ export function InlineReviewCard({
             type="button"
             className="btn-approve"
             onClick={onApprove}
-            disabled={anyBusy || hasChanges}
+            disabled={anyBusy || hasChanges || unmergedTargetMissing || hasUnconfirmedHiddenChars}
           >
             {busyAction === "approve" ? "Approving..." : "Approve"}
           </button>
@@ -546,9 +751,11 @@ export function InlineReviewCard({
           onReasonChange={setReapReason}
           onConfirm={async () => {
             const target = confirmReapTarget;
-            await onReapRole(target, reapReason);
-            setConfirmReapTarget(null);
-            setReapReason("");
+            const ok = await onReapRole(target, reapReason);
+            if (ok) {
+              setConfirmReapTarget(null);
+              setReapReason("");
+            }
           }}
           onCancel={() => {
             restoreReapFocusRef.current = true;
@@ -563,27 +770,23 @@ export function InlineReviewCard({
           className="checklist-resolve-form"
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!resolveWhy.trim() || anyBusy) {
+            if (!checklistDraft.why.trim() || anyBusy) {
               return;
             }
-            const ok = await onResolveChecklist(
+            await onResolveChecklist(
               missionId,
               task.id,
-              resolveWhy.trim(),
-              resolveEvidence.trim(),
+              checklistDraft.why.trim(),
+              checklistDraft.evidence.trim(),
             );
-            if (ok) {
-              setResolveWhy("");
-              setResolveEvidence("");
-            }
           }}
         >
           <input
             type="text"
             aria-label={`Reason to resolve ${task.id}`}
             placeholder="Reason to resolve this checklist item"
-            value={resolveWhy}
-            onChange={(e) => setResolveWhy(e.target.value)}
+            value={checklistDraft.why}
+            onChange={(e) => onUpdateChecklistDraft({ why: e.target.value })}
             required
             disabled={anyBusy}
           />
@@ -591,11 +794,11 @@ export function InlineReviewCard({
             type="text"
             aria-label={`Evidence for ${task.id}`}
             placeholder="Evidence (optional)"
-            value={resolveEvidence}
-            onChange={(e) => setResolveEvidence(e.target.value)}
+            value={checklistDraft.evidence}
+            onChange={(e) => onUpdateChecklistDraft({ evidence: e.target.value })}
             disabled={anyBusy}
           />
-          <button type="submit" disabled={anyBusy || !resolveWhy.trim()}>
+          <button type="submit" disabled={anyBusy || !checklistDraft.why.trim()}>
             {busyAction === "resolve" ? "Resolving..." : "Resolve item"}
           </button>
         </form>

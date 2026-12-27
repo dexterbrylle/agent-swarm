@@ -19,21 +19,25 @@ import {
   CodebaseView,
   EmptyMissionScreen,
   ErrorStateScreen,
+  FinishErrorBanner,
   GatesView,
   NoTokenScreen,
   WaitingMissionScreen,
 } from "./components/SecondaryViews";
 import { Sidebar } from "./components/Sidebar";
-import { TaskTimeline } from "./components/TaskTimeline";
+import { TaskTimeline, type TaskFocusRequest } from "./components/TaskTimeline";
 import { TopBar } from "./components/TopBar";
 import { WaitBreakdownCard } from "./components/WaitBreakdownCard";
 import {
   buildInitialClaimCommands,
   captureReviewBaseline,
   detectReviewChanges,
+  inspectHiddenCommandChars,
+  isClaimMissingCommand,
   isConfirmationTargetValid,
   isMissionActionable,
   isTaskReviewActionable,
+  isUnmergedTargetMissing,
   reconcileClaimCommands,
   taskScopeKey,
   type AbortMissionTarget,
@@ -41,8 +45,10 @@ import {
   type ReapWorkerTarget,
 } from "./format";
 import type {
+  ChecklistResolutionDraft,
   ConnectionState,
   DiffPayload,
+  FinishErrorInfo,
   SetupInfo,
   SidebarSection,
   StartRequest,
@@ -70,6 +76,10 @@ function createInitialDraft(task: TaskRow, missionId: string): ReviewDraft {
     baseline: captureReviewBaseline(task, missionId),
     claimCommands: buildInitialClaimCommands(task),
     conflictResolutions: {},
+    confirmedHiddenCommands: {},
+    observedDiffHeadSha: null,
+    ignoredFiles: [],
+    acceptIgnored: false,
     why: "",
     feedbackOpen: false,
     feedback: "",
@@ -130,14 +140,21 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
   // Mission-scoped persistent interactive UI state across polls (keyed by taskScopeKey(missionId, taskId))
   const [expandedTaskKeys, setExpandedTaskKeys] = useState<Readonly<Record<string, true>>>({});
   const [draftsByKey, setDraftsByKey] = useState<Readonly<Record<string, ReviewDraft>>>({});
+  const [checklistDraftsByKey, setChecklistDraftsByKey] = useState<
+    Readonly<Record<string, ChecklistResolutionDraft>>
+  >({});
   const [busyByKey, setBusyByKey] = useState<
     Readonly<Record<string, "approve" | "request-changes" | "reap" | "resolve">>
   >({});
+  const [pendingTaskFocus, setPendingTaskFocus] = useState<TaskFocusRequest | null>(null);
 
   // Diff drawer state
   const [diffTarget, setDiffTarget] = useState<{
     readonly mission: string;
     readonly role: string;
+    readonly taskId: string | null;
+    readonly expectedHeadSha: string | null;
+    readonly hasReviewBaseline: boolean;
   } | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
@@ -147,12 +164,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
   const [newSwarmOpen, setNewSwarmOpen] = useState(false);
   const [finishingByMission, setFinishingByMission] = useState<Readonly<Record<string, true>>>({});
   const [finishErrorByMission, setFinishErrorByMission] = useState<
-    Readonly<
-      Record<
-        string,
-        { readonly message: string; readonly gates: Readonly<Record<string, unknown>> | null }
-      >
-    >
+    Readonly<Record<string, FinishErrorInfo>>
   >({});
   const [confirmHeaderAbortTarget, setConfirmHeaderAbortTarget] =
     useState<AbortMissionTarget | null>(null);
@@ -181,6 +193,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
   const pollVersionRef = useRef(0);
   const diffAbortRef = useRef<AbortController | null>(null);
   const diffRequestIdRef = useRef(0);
+  const focusSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const activeMutationsRef = useRef<Set<string>>(new Set());
 
@@ -431,7 +444,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
   }, []);
 
   const fetchDiff = useCallback(
-    async (missionId: string, role: string) => {
+    async (missionId: string, role: string, taskId: string | null) => {
       if (!client || sessionExpiredRef.current) return;
       const reqId = ++diffRequestIdRef.current;
       diffAbortRef.current?.abort();
@@ -446,6 +459,26 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
           return;
         }
         setDiffData(data);
+        if (taskId) {
+          const scopeKey = taskScopeKey(missionId, taskId);
+          setDraftsByKey((prev) => {
+            const current = prev[scopeKey];
+            if (!current) return prev;
+            const diffHead = data.head_sha || null;
+            const nextObserved =
+              diffHead && diffHead !== current.baseline.head_sha ? diffHead : null;
+            if (current.observedDiffHeadSha === nextObserved) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [scopeKey]: {
+                ...current,
+                observedDiffHeadSha: nextObserved,
+              },
+            };
+          });
+        }
       } catch (err) {
         if (!mountedRef.current || reqId !== diffRequestIdRef.current) {
           return;
@@ -524,8 +557,28 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     });
   }
 
+  function handleUpdateChecklistDraft(
+    missionId: string,
+    itemId: string,
+    patch: Partial<ChecklistResolutionDraft>,
+  ) {
+    const key = taskScopeKey(missionId, itemId);
+    setChecklistDraftsByKey((prev) => {
+      const current = prev[key] ?? { why: "", evidence: "" };
+      return { ...prev, [key]: { ...current, ...patch } };
+    });
+  }
+
   function handleAcknowledgeChanges(missionId: string, task: TaskRow) {
     const key = taskScopeKey(missionId, task.id);
+    const existingDraft = draftsByKey[key];
+    if (
+      existingDraft?.observedDiffHeadSha &&
+      (task.branch_status?.head_sha ?? null) !== existingDraft.observedDiffHeadSha
+    ) {
+      void pollOnce(true);
+      return;
+    }
     setDraftsByKey((prev) => {
       const current = prev[key];
       const nextBaseline = captureReviewBaseline(task, missionId);
@@ -545,10 +598,24 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
           baseline: nextBaseline,
           claimCommands: nextCommands,
           conflictResolutions: {},
+          confirmedHiddenCommands: {},
+          observedDiffHeadSha: null,
+          ignoredFiles: [],
+          acceptIgnored: false,
           error: null,
         },
       };
     });
+  }
+
+  function shouldRestoreTaskFocus(): boolean {
+    const active = document.activeElement;
+    if (!active || active === document.body) {
+      return true;
+    }
+    return (
+      active.closest(".topbar, .sidebar, .modal-panel, .drawer-panel, .cockpit-rail") === null
+    );
   }
 
   async function handleApprove(missionId: string, task: TaskRow) {
@@ -564,9 +631,37 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     if (
       !draft.baseline.role ||
       !draft.baseline.launch ||
-      detectReviewChanges(draft.baseline, liveTask, missionId).length > 0
+      detectReviewChanges(draft.baseline, liveTask, missionId).length > 0 ||
+      (draft.observedDiffHeadSha !== null &&
+        draft.observedDiffHeadSha !== draft.baseline.head_sha) ||
+      isUnmergedTargetMissing(liveTask) ||
+      (liveTask.branch_status !== null &&
+        !liveTask.branch_status.merged &&
+        !draft.baseline.target_branch)
     ) {
       return;
+    }
+
+    const claimCommands: Record<string, string> = {};
+    for (const [claimId, baselineCmd] of Object.entries(draft.baseline.executableClaims)) {
+      claimCommands[claimId] = draft.claimCommands[claimId] ?? baselineCmd;
+    }
+    for (const claim of liveTask.claims) {
+      if (isClaimMissingCommand(claim)) {
+        const optionalCmd = draft.claimCommands[claim.id];
+        if (optionalCmd !== undefined && optionalCmd.trim().length > 0) {
+          claimCommands[claim.id] = optionalCmd;
+        }
+      }
+    }
+
+    for (const [claimId, cmd] of Object.entries(claimCommands)) {
+      if (
+        inspectHiddenCommandChars(cmd).length > 0 &&
+        draft.confirmedHiddenCommands[claimId] !== cmd
+      ) {
+        return;
+      }
     }
 
     const lockKey = `task:${scopeKey}`;
@@ -575,15 +670,12 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     }
     activeMutationsRef.current.add(lockKey);
 
-    const claimCommands: Record<string, string> = {};
-    for (const [claimId, baselineCmd] of Object.entries(draft.baseline.executableClaims)) {
-      claimCommands[claimId] = draft.claimCommands[claimId] ?? baselineCmd;
-    }
-
     const role = draft.baseline.role;
     const launch = draft.baseline.launch;
     const headSha = draft.baseline.head_sha;
     const targetBranch = draft.baseline.target_branch;
+    const acceptIgnored =
+      draft.acceptIgnored && draft.ignoredFiles.length > 0 ? [...draft.ignoredFiles] : undefined;
 
     setBusyByKey((prev) => ({ ...prev, [scopeKey]: "approve" }));
     handleUpdateDraft(missionId, task.id, (prev) => ({ ...prev, error: null }));
@@ -596,9 +688,12 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         head_sha: headSha,
         target_branch: targetBranch,
         claim_commands: claimCommands,
+        ...(acceptIgnored ? { accept_ignored: acceptIgnored } : {}),
         ...(draft.why.trim() ? { why: draft.why.trim() } : {}),
       });
       if (!mountedRef.current) return;
+
+      const restoreFocus = isViewingMission(missionId) && shouldRestoreTaskFocus();
 
       setExpandedTaskKeys((prev) => {
         if (!prev[scopeKey]) return prev;
@@ -606,6 +701,12 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         delete next[scopeKey];
         return next;
       });
+      handleUpdateDraft(missionId, task.id, (prev) => ({
+        ...prev,
+        ignoredFiles: [],
+        acceptIgnored: false,
+        error: null,
+      }));
 
       if (isViewingMission(missionId)) {
         const parts = [`Approved ${role}.`];
@@ -616,6 +717,13 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         }
         setNotice(parts.join(" "));
         await pollOnce(true);
+        if (mountedRef.current && restoreFocus && isViewingMission(missionId)) {
+          setPendingTaskFocus({
+            missionId,
+            taskId: task.id,
+            seq: ++focusSeqRef.current,
+          });
+        }
       }
     } catch (err) {
       if (!mountedRef.current) return;
@@ -626,10 +734,14 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       if (err instanceof ApiError) {
         handleUpdateDraft(missionId, task.id, (prev) => ({
           ...prev,
+          ...(err.ignoredFiles.length > 0
+            ? { ignoredFiles: err.ignoredFiles, acceptIgnored: false }
+            : {}),
           error: {
             message: err.message,
             failedClaims: err.failedClaims,
             conflicts: err.conflicts,
+            ignoredFiles: err.ignoredFiles,
           },
         }));
       } else {
@@ -639,6 +751,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
             message: err instanceof Error ? err.message : "Approval failed.",
             failedClaims: [],
             conflicts: [],
+            ignoredFiles: [],
           },
         }));
       }
@@ -670,7 +783,9 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       !draft.feedback.trim() ||
       !draft.baseline.role ||
       !draft.baseline.launch ||
-      detectReviewChanges(draft.baseline, liveTask, missionId).length > 0
+      detectReviewChanges(draft.baseline, liveTask, missionId).length > 0 ||
+      (draft.observedDiffHeadSha !== null &&
+        draft.observedDiffHeadSha !== draft.baseline.head_sha)
     ) {
       return;
     }
@@ -698,6 +813,8 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       });
       if (!mountedRef.current) return;
 
+      const restoreFocus = isViewingMission(missionId) && shouldRestoreTaskFocus();
+
       setExpandedTaskKeys((prev) => {
         if (!prev[scopeKey]) return prev;
         const next = { ...prev };
@@ -714,6 +831,13 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       if (isViewingMission(missionId)) {
         setNotice(`Requested changes from ${role}. Started revision ${res.role}.`);
         await pollOnce(true);
+        if (mountedRef.current && restoreFocus && isViewingMission(missionId)) {
+          setPendingTaskFocus({
+            missionId,
+            taskId: task.id,
+            seq: ++focusSeqRef.current,
+          });
+        }
       }
     } catch (err) {
       if (!mountedRef.current) return;
@@ -727,6 +851,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
           message: err instanceof Error ? err.message : "Could not request changes.",
           failedClaims: [],
           conflicts: [],
+          ignoredFiles: [],
         },
       }));
     } finally {
@@ -742,15 +867,15 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     }
   }
 
-  async function handleReapRole(target: ReapWorkerTarget, reason: string) {
-    if (!client) return;
+  async function handleReapRole(target: ReapWorkerTarget, reason: string): Promise<boolean> {
+    if (!client) return false;
     const liveMission = getLiveActionableMission(target.mission);
     const liveTask = liveMission?.tasks.find((t) => t.role === target.role) ?? null;
     if (
       !liveMission ||
       !isConfirmationTargetValid(target, liveMission.mission_id, true, liveTask, null)
     ) {
-      return;
+      return false;
     }
 
     const lockKey = `reap:${target.mission}:${target.role}`;
@@ -758,7 +883,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       activeMutationsRef.current.has(lockKey) ||
       reapingByMission[target.mission] !== undefined
     ) {
-      return;
+      return false;
     }
     activeMutationsRef.current.add(lockKey);
 
@@ -775,20 +900,22 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         ...(target.launch ? { launch: target.launch } : {}),
         ...(reason.trim() ? { reason: reason.trim() } : {}),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       if (isViewingMission(target.mission)) {
         setNotice(`Reaped worker ${target.role}.`);
         await pollOnce(true);
       }
+      return true;
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       if (isAuthExpiredError(err)) {
         expireSession();
-        return;
+        return false;
       }
       if (isViewingMission(target.mission)) {
         setPollError(err instanceof Error ? err.message : `Failed to reap ${target.role}.`);
       }
+      return false;
     } finally {
       activeMutationsRef.current.delete(lockKey);
       if (mountedRef.current) {
@@ -810,14 +937,14 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     }
   }
 
-  async function handleStopLead(target: ReapLeadTarget, reason: string) {
-    if (!client) return;
+  async function handleStopLead(target: ReapLeadTarget, reason: string): Promise<boolean> {
+    if (!client) return false;
     const liveMission = getLiveActionableMission(target.mission);
     if (
       !liveMission ||
       !isConfirmationTargetValid(target, liveMission.mission_id, true, null, liveMission.lead)
     ) {
-      return;
+      return false;
     }
 
     const lockKey = `reap:${target.mission}:lead`;
@@ -825,7 +952,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       activeMutationsRef.current.has(lockKey) ||
       reapingByMission[target.mission] !== undefined
     ) {
-      return;
+      return false;
     }
     activeMutationsRef.current.add(lockKey);
     setReapingByMission((prev) => ({ ...prev, [target.mission]: "__lead__" }));
@@ -836,20 +963,22 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         lead: true,
         ...(reason.trim() ? { reason: reason.trim() } : {}),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       if (isViewingMission(target.mission)) {
         setNotice("Stopped autonomous lead.");
         await pollOnce(true);
       }
+      return true;
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       if (isAuthExpiredError(err)) {
         expireSession();
-        return;
+        return false;
       }
       if (isViewingMission(target.mission)) {
         setPollError(err instanceof Error ? err.message : "Failed to stop lead.");
       }
+      return false;
     } finally {
       activeMutationsRef.current.delete(lockKey);
       if (mountedRef.current) {
@@ -863,19 +992,19 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     }
   }
 
-  async function handleAbortMission(target: AbortMissionTarget, reason: string) {
-    if (!client) return;
+  async function handleAbortMission(target: AbortMissionTarget, reason: string): Promise<boolean> {
+    if (!client) return false;
     const liveMission = getLiveActionableMission(target.mission);
     if (
       !liveMission ||
       !isConfirmationTargetValid(target, liveMission.mission_id, true, null, null)
     ) {
-      return;
+      return false;
     }
 
     const lockKey = `abort:${target.mission}`;
     if (activeMutationsRef.current.has(lockKey) || abortingByMission[target.mission]) {
-      return;
+      return false;
     }
     activeMutationsRef.current.add(lockKey);
     setAbortingByMission((prev) => ({ ...prev, [target.mission]: true }));
@@ -886,7 +1015,7 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         abort: true,
         ...(reason.trim() ? { reason: reason.trim() } : {}),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       setConfirmHeaderAbortTarget((prev) =>
         prev && prev.mission === target.mission ? null : prev,
       );
@@ -895,15 +1024,17 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         setNotice(`Aborted mission ${target.mission}.`);
         await pollOnce(true);
       }
+      return true;
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       if (isAuthExpiredError(err)) {
         expireSession();
-        return;
+        return false;
       }
       if (isViewingMission(target.mission)) {
         setPollError(err instanceof Error ? err.message : "Failed to abort mission.");
       }
+      return false;
     } finally {
       activeMutationsRef.current.delete(lockKey);
       if (mountedRef.current) {
@@ -917,7 +1048,10 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     }
   }
 
-  async function handleFinishMission(targetMission: string) {
+  async function handleFinishMission(
+    targetMission: string,
+    allowedPrefixes?: readonly string[],
+  ) {
     if (!client) return;
     const liveMission = getLiveActionableMission(targetMission);
     if (!liveMission) {
@@ -938,7 +1072,11 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     });
 
     try {
-      await client.finishMission(targetMission);
+      if (allowedPrefixes && allowedPrefixes.length > 0) {
+        await client.finishMission(targetMission, allowedPrefixes);
+      } else {
+        await client.finishMission(targetMission);
+      }
       if (!mountedRef.current) return;
       if (isViewingMission(targetMission)) {
         setNotice(`Mission ${targetMission} finished. All gates passed.`);
@@ -950,11 +1088,18 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         expireSession();
         return;
       }
-      const nextErr =
+      const nextErr: FinishErrorInfo =
         err instanceof ApiError
-          ? { message: err.message, gates: err.gates }
+          ? {
+              message: err.message,
+              blockers: err.blockers,
+              outsidePaths: err.outsidePaths,
+              gates: err.gates,
+            }
           : {
               message: err instanceof Error ? err.message : "Finish mission failed.",
+              blockers: [],
+              outsidePaths: [],
               gates: null,
             };
       setFinishErrorByMission((prev) => ({ ...prev, [targetMission]: nextErr }));
@@ -1003,6 +1148,13 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
         ...(evidence ? { evidence } : {}),
       });
       if (!mountedRef.current) return false;
+      // Clear only this exact (missionId, itemId) draft on success.
+      setChecklistDraftsByKey((prev) => {
+        if (!prev[scopeKey]) return prev;
+        const next = { ...prev };
+        delete next[scopeKey];
+        return next;
+      });
       if (isViewingMission(missionId)) {
         setNotice(`Resolved checklist item ${itemId}.`);
         await pollOnce(true);
@@ -1041,9 +1193,25 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     if (!isViewingMission(missionId)) {
       return;
     }
-    setDiffTarget({ mission: missionId, role });
+    const rec = snapshotRecordRef.current;
+    const liveMission = rec?.snapshot.kind === "mission" ? rec.snapshot : null;
+    const task = liveMission?.tasks.find((t) => t.role === role) ?? null;
+    const scopeKey = task ? taskScopeKey(missionId, task.id) : null;
+    const existingDraft = scopeKey ? draftsByKey[scopeKey] ?? null : null;
+    const expectedHeadSha =
+      existingDraft !== null
+        ? existingDraft.baseline.head_sha
+        : task?.branch_status?.head_sha ?? null;
+
+    setDiffTarget({
+      mission: missionId,
+      role,
+      taskId: task?.id ?? null,
+      expectedHeadSha,
+      hasReviewBaseline: existingDraft !== null,
+    });
     setDiffData(null);
-    void fetchDiff(missionId, role);
+    void fetchDiff(missionId, role, task?.id ?? null);
   }
 
   async function handleCopySessionLink(): Promise<boolean> {
@@ -1136,6 +1304,22 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
     return out;
   }, [missionId, draftsByKey]);
 
+  const missionChecklistDrafts = useMemo<Readonly<Record<string, ChecklistResolutionDraft>>>(() => {
+    if (!missionId) return {};
+    const prefix = `${missionId}\0`;
+    const out: Record<string, ChecklistResolutionDraft> = {};
+    for (const [key, value] of Object.entries(checklistDraftsByKey)) {
+      if (key.startsWith(prefix)) {
+        out[key.slice(prefix.length)] = value;
+      }
+    }
+    return out;
+  }, [missionId, checklistDraftsByKey]);
+
+  const clearPendingTaskFocus = useCallback(() => {
+    setPendingTaskFocus(null);
+  }, []);
+
   const missionBusyByTask = useMemo<
     Readonly<Record<string, "approve" | "request-changes" | "reap" | "resolve">>
   >(() => {
@@ -1223,20 +1407,15 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
             </div>
           )}
 
-          {finishError && section !== "gates" && (
-            <div className="banner banner-error" role="alert">
-              <div>
-                <strong>{finishError.message}</strong>
-                {finishError.gates && (
-                  <p className="text-secondary" style={{ marginTop: "3px" }}>
-                    Open the Gates view to inspect full gate output.
-                  </p>
-                )}
-              </div>
-              <button type="button" onClick={() => setSection("gates")}>
-                Open gates
-              </button>
-            </div>
+          {finishError && section !== "gates" && missionId && (
+            <FinishErrorBanner
+              finishError={finishError}
+              missionActive={missionActive}
+              finishing={finishingCurrent}
+              disabled={abortingCurrent}
+              onAllowPathsAndFinish={(paths) => void handleFinishMission(missionId, paths)}
+              onOpenGates={() => setSection("gates")}
+            />
           )}
 
           {notice && (
@@ -1387,13 +1566,19 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                       selectedRole={effectiveSelectedRole}
                       expandedTaskIds={missionExpandedTaskIds}
                       drafts={missionDrafts}
+                      checklistDrafts={missionChecklistDrafts}
                       busyByTask={missionBusyByTask}
                       missionActive={missionActive}
                       options={options}
                       search={search}
+                      focusRequest={pendingTaskFocus}
+                      onClearFocusRequest={clearPendingTaskFocus}
                       onToggleTask={(task) => handleToggleTask(missionId, task)}
                       onUpdateDraft={(taskId, updater) =>
                         handleUpdateDraft(missionId, taskId, updater)
+                      }
+                      onUpdateChecklistDraft={(itemId, patch) =>
+                        handleUpdateChecklistDraft(missionId, itemId, patch)
                       }
                       onAcknowledgeChanges={(task) => handleAcknowledgeChanges(missionId, task)}
                       onApprove={(task) => void handleApprove(missionId, task)}
@@ -1464,7 +1649,12 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
                   aborting={abortingCurrent}
                   resolvingId={resolvingIdForCurrent}
                   finishError={finishError}
+                  checklistDrafts={missionChecklistDrafts}
+                  onUpdateChecklistDraft={(itemId, patch) =>
+                    handleUpdateChecklistDraft(missionId, itemId, patch)
+                  }
                   onFinish={() => void handleFinishMission(missionId)}
+                  onAllowPathsAndFinish={(paths) => void handleFinishMission(missionId, paths)}
                   onAbort={(target, reason) => handleAbortMission(target, reason)}
                   onResolveItem={(mId, id, why, ev) => handleResolveItem(mId, id, why, ev)}
                 />
@@ -1477,12 +1667,29 @@ export function App({ initialToken, clientOverride }: AppProps = {}) {
       <DiffDrawer
         open={diffTarget !== null}
         role={diffTarget?.role ?? ""}
+        expectedHeadSha={
+          diffTarget?.taskId &&
+          draftsByKey[taskScopeKey(diffTarget.mission, diffTarget.taskId)]
+            ? draftsByKey[taskScopeKey(diffTarget.mission, diffTarget.taskId)]!.baseline.head_sha
+            : diffTarget?.expectedHeadSha ?? null
+        }
+        hasReviewBaseline={
+          diffTarget?.taskId
+            ? Boolean(draftsByKey[taskScopeKey(diffTarget.mission, diffTarget.taskId)])
+            : Boolean(diffTarget?.hasReviewBaseline)
+        }
         loading={diffLoading}
         error={diffError}
         diff={diffData}
+        onRefreshReview={() => {
+          void pollOnce(true);
+          if (diffTarget) {
+            void fetchDiff(diffTarget.mission, diffTarget.role, diffTarget.taskId);
+          }
+        }}
         onRetry={() => {
           if (diffTarget) {
-            void fetchDiff(diffTarget.mission, diffTarget.role);
+            void fetchDiff(diffTarget.mission, diffTarget.role, diffTarget.taskId);
           }
         }}
         onClose={closeDiff}

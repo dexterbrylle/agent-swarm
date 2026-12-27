@@ -1441,4 +1441,710 @@ describe("Cockpit screens and interactions", () => {
     const scoutTableRow = screen.getByText("scout-1").closest("tr")!;
     expect(within(scoutTableRow).getByRole("button", { name: /^reap$/i })).toBeInTheDocument();
   });
+
+  it("shows CR explicitly in replay commands, blocks untouched CR approval, and allows approval after edit (multiline-replay)", async () => {
+    const user = userEvent.setup();
+    const crCmd = "echo first\r\necho second";
+    const approveWorker = vi.fn(async () => ({
+      ok: true as const,
+      merged_sha: "abc1234",
+      verified: ["c-cr"],
+      skipped_claims: [],
+      resolved: ["coder-1"],
+    }));
+    const client = createMockClient({
+      getWatch: vi.fn(async () =>
+        makeMissionFixture({
+          tasks: [
+            makeReviewTaskFixture({
+              claims: [
+                {
+                  id: "c-cr",
+                  summary: "Command with CRLF",
+                  verdict: "VERIFIED",
+                  replay: "pending",
+                  command: crCmd,
+                },
+              ],
+            }),
+          ],
+        }),
+      ),
+      approveWorker,
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+
+    // CR warning and explicit escaped preview shown; Approve disabled while untouched
+    expect(within(card).getByText(/carriage return \(cr, u\+000d\)/i)).toBeInTheDocument();
+    expect(within(card).getByText(/\[CR U\+000D\]/)).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: /^approve$/i })).toBeDisabled();
+
+    // Converting CR to LF removes the hidden CR and enables Approve
+    await user.click(within(card).getByRole("button", { name: /convert cr to lf \(c-cr\)/i }));
+    const approveBtn = within(card).getByRole("button", { name: /^approve$/i });
+    expect(approveBtn).toBeEnabled();
+    await user.click(approveBtn);
+
+    await waitFor(() => {
+      expect(approveWorker).toHaveBeenCalledWith(
+        expect.objectContaining({
+          claim_commands: { "c-cr": "echo first\necho second" },
+        }),
+      );
+    });
+  });
+
+  it("disables Approve for an unmerged worker with no target branch (detached HEAD) until a target branch is named (approve-unseen-target)", async () => {
+    const user = userEvent.setup();
+    const approveWorker = vi.fn(async () => ({
+      ok: true as const,
+      merged_sha: "abc1234",
+      verified: ["c-auth"],
+      skipped_claims: ["c-doc"],
+      resolved: ["coder-1"],
+    }));
+    let currentSnapshot = makeMissionFixture({
+      tasks: [
+        makeReviewTaskFixture({
+          branch_status: {
+            ...makeReviewTaskFixture().branch_status!,
+            target_branch: "",
+            merged: false,
+          },
+        }),
+      ],
+    });
+    const client = createMockClient({
+      getSetup: vi.fn(async () => makeSetupFixture({ interval: 60, branch: null })),
+      getWatch: vi.fn(async () => currentSnapshot),
+      approveWorker,
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+
+    expect(within(card).queryByText(/into current branch/i)).not.toBeInTheDocument();
+    expect(within(card).getByText(/no named target branch/i)).toBeInTheDocument();
+    expect(
+      within(card).getByText(/approve is disabled until a target branch is checked out/i),
+    ).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: /^approve$/i })).toBeDisabled();
+
+    // User checks out main and next poll arrives -> after reviewing updated details, Approve enables
+    currentSnapshot = makeMissionFixture();
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    await user.click(await within(card).findByRole("button", { name: /review updated details/i }));
+    const approveBtn = within(card).getByRole("button", { name: /^approve$/i });
+    expect(approveBtn).toBeEnabled();
+    await user.click(approveBtn);
+
+    await waitFor(() => {
+      expect(approveWorker).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target_branch: "main",
+        }),
+      );
+    });
+  });
+
+  it("warns on diff HEAD mismatch and requires fresh review before approving (diff-review-revision-mismatch)", async () => {
+    const user = userEvent.setup();
+    let currentSnapshot = makeMissionFixture();
+    const client = createMockClient({
+      getSetup: vi.fn(async () => makeSetupFixture({ interval: 60 })),
+      getWatch: vi.fn(async () => currentSnapshot),
+      getDiff: vi.fn(async () =>
+        makeDiffFixture({
+          head_sha: "9999999999999999",
+        }),
+      ),
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+    expect(within(card).getByRole("button", { name: /^approve$/i })).toBeEnabled();
+
+    // Open diff which returns a newer commit than the card's baseline
+    await user.click(within(card).getByRole("button", { name: /view diff/i }));
+    const drawer = await screen.findByRole("dialog", { name: /diff for coder-1/i });
+    expect(
+      await within(drawer).findByText(/diff commit does not match the review card/i),
+    ).toBeInTheDocument();
+    expect(within(drawer).getByText("9999999")).toBeInTheDocument();
+    expect(within(drawer).getByText("abcdef1")).toBeInTheDocument();
+
+    // Closing drawer leaves Approve disabled until the snapshot refreshes and user reviews
+    await user.click(within(drawer).getByRole("button", { name: /close diff drawer/i }));
+    expect(within(card).getByRole("button", { name: /^approve$/i })).toBeDisabled();
+
+    // Snapshot catches up to 9999999999999999 and user clicks Refresh review details -> then acknowledges
+    currentSnapshot = makeMissionFixture({
+      tasks: [
+        makeReviewTaskFixture({
+          branch_status: {
+            ...makeReviewTaskFixture().branch_status!,
+            head_sha: "9999999999999999",
+          },
+        }),
+        ...currentSnapshot.tasks.slice(1),
+      ],
+    });
+    await user.click(within(card).getByRole("button", { name: /refresh review details/i }));
+    await user.click(await within(card).findByRole("button", { name: /review updated details/i }));
+    expect(within(card).getByRole("button", { name: /^approve$/i })).toBeEnabled();
+  });
+
+  it("lists all ignored_files from a 409 response and sends accept_ignored when checked (ignored-file-conflict-details, ignored-files)", async () => {
+    const user = userEvent.setup();
+    const twelvePaths = Array.from({ length: 12 }, (_, i) => `build/out-${i + 1}.tmp`);
+    let attempt = 0;
+    const approveWorker = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new ApiError("Ignored files block replay.", 409, {
+          ignoredFiles: twelvePaths,
+        });
+      }
+      return {
+        ok: true as const,
+        merged_sha: "abc1234",
+        verified: ["c-auth"],
+        skipped_claims: ["c-doc"],
+        resolved: ["coder-1"],
+      };
+    });
+
+    const client = createMockClient({ approveWorker });
+    render(<App initialToken="tok" clientOverride={client} />);
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+
+    await user.click(within(card).getByRole("button", { name: /^approve$/i }));
+
+    // All 12 paths rendered (not truncated to 10)
+    expect(await within(card).findByText("build/out-12.tmp")).toBeInTheDocument();
+    expect(within(card).getByText("build/out-1.tmp")).toBeInTheDocument();
+
+    const acceptBox = within(card).getByRole("checkbox", {
+      name: /replay with these untracked files present/i,
+    });
+    expect(acceptBox).not.toBeChecked();
+    await user.click(acceptBox);
+    await user.click(within(card).getByRole("button", { name: /^approve$/i }));
+
+    await waitFor(() => expect(approveWorker).toHaveBeenCalledTimes(2));
+    expect(approveWorker).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        accept_ignored: twelvePaths,
+      }),
+    );
+  });
+
+  it("scopes Gates checklist drafts per mission and prevents late resolve success from clearing another mission's text (checklist-drafts-cross-missions)", async () => {
+    const user = userEvent.setup();
+    let resolveM1Item: ((res: { readonly ok: true }) => void) | null = null;
+    const resolveItem = vi.fn(
+      () =>
+        new Promise<{ readonly ok: true }>((resolve) => {
+          resolveM1Item = resolve;
+        }),
+    );
+    const getWatch = vi.fn(async (params: { readonly mission?: string }) => {
+      if (params.mission === "web-prior-audit-9f8e7d6c") {
+        return makeMissionFixture({
+          mission_id: "web-prior-audit-9f8e7d6c",
+          objective: "Prior security audit",
+        });
+      }
+      return makeMissionFixture({
+        mission_id: "web-fix-token-race-1a2b3c4d",
+        objective: "Fix token race in session store",
+      });
+    });
+
+    const client = createMockClient({ getWatch, resolveItem });
+    render(<App initialToken="tok" clientOverride={client} />);
+
+    await user.click(await screen.findByRole("button", { name: /^gates/i }));
+    const m1Why = screen.getByLabelText(/reason to resolve coder-1/i) as HTMLInputElement;
+    const m1Ev = screen.getByLabelText(/evidence for coder-1/i) as HTMLInputElement;
+    await user.type(m1Why, "M1 reason");
+    await user.type(m1Ev, "M1 evidence");
+    await user.click(screen.getAllByRole("button", { name: /^resolve$/i })[0]!);
+    expect(resolveItem).toHaveBeenCalledTimes(1);
+
+    // Switch directly to Mission 2 while Mission 1's resolve is in flight
+    await user.click(screen.getByRole("button", { name: /prior audit/i }));
+    expect(await screen.findByRole("heading", { name: /prior security audit/i })).toBeInTheDocument();
+
+    const m2Why = screen.getByLabelText(/reason to resolve coder-1/i) as HTMLInputElement;
+    const m2Ev = screen.getByLabelText(/evidence for coder-1/i) as HTMLInputElement;
+    expect(m2Why.value).toBe("");
+    expect(m2Ev.value).toBe("");
+
+    await user.type(m2Why, "M2 independent reason");
+    await user.type(m2Ev, "M2 independent evidence");
+
+    // Mission 1's resolve succeeds late -> must NOT clear Mission 2's typed draft
+    await act(async () => {
+      resolveM1Item?.({ ok: true });
+      await Promise.resolve();
+    });
+
+    expect(m2Why.value).toBe("M2 independent reason");
+    expect(m2Ev.value).toBe("M2 independent evidence");
+  });
+
+  it("preserves checklist drafts across card collapse, Timeline/Board view switches, and failed pending submissions (checklist-drafts-discarded-on-view-change)", async () => {
+    const user = userEvent.setup();
+    let rejectResolve: ((err: Error) => void) | null = null;
+    const resolveItem = vi.fn(
+      () =>
+        new Promise<{ readonly ok: true }>((_resolve, reject) => {
+          rejectResolve = reject;
+        }),
+    );
+
+    const client = createMockClient({ resolveItem });
+    render(<App initialToken="tok" clientOverride={client} />);
+
+    // Open todo checklist card and type draft
+    const todoRow = await screen.findByRole("button", { name: /update release notes/i });
+    await user.click(todoRow);
+    await user.type(screen.getByLabelText(/reason to resolve docs-check/i), "Release notes updated");
+    await user.type(screen.getByLabelText(/evidence for docs-check/i), "CHANGELOG.md");
+
+    // Collapse card and switch to Board view, then reopen -> draft survives
+    await user.click(todoRow);
+    await user.click(screen.getByRole("button", { name: /^board$/i }));
+    await user.click(screen.getByRole("button", { name: /update release notes/i }));
+
+    expect(
+      (screen.getByLabelText(/reason to resolve docs-check/i) as HTMLInputElement).value,
+    ).toBe("Release notes updated");
+    expect((screen.getByLabelText(/evidence for docs-check/i) as HTMLInputElement).value).toBe(
+      "CHANGELOG.md",
+    );
+
+    // Submit while in Board, switch back to Timeline while in-flight, then fail -> draft survives
+    await user.click(screen.getByRole("button", { name: /resolve item/i }));
+    await user.click(screen.getByRole("button", { name: /^timeline$/i }));
+    await act(async () => {
+      rejectResolve?.(new ApiError("Busy", 409));
+      await Promise.resolve();
+    });
+
+    expect(
+      (screen.getByLabelText(/reason to resolve docs-check/i) as HTMLInputElement).value,
+    ).toBe("Release notes updated");
+    expect((screen.getByLabelText(/evidence for docs-check/i) as HTMLInputElement).value).toBe(
+      "CHANGELOG.md",
+    );
+  });
+
+  it("keeps Gates abort confirmation and typed reason open when abort fails with 409 or network error (gates-abort-error-discards-reason)", async () => {
+    const user = userEvent.setup();
+    let shouldFail = true;
+    const reap = vi.fn(async () => {
+      if (shouldFail) {
+        throw new ApiError("Mission lock busy", 409);
+      }
+      return { ok: true as const };
+    });
+
+    const client = createMockClient({ reap });
+    render(<App initialToken="tok" clientOverride={client} />);
+
+    await user.click(await screen.findByRole("button", { name: /^gates/i }));
+    const gatesSection = screen.getByRole("heading", { name: /finish gates/i }).closest("section")!;
+    await user.click(within(gatesSection).getByRole("button", { name: /abort mission/i }));
+
+    const reasonInput = within(gatesSection).getByLabelText(/reason \(optional\)/i) as HTMLInputElement;
+    await user.type(reasonInput, "Superseded by hotfix");
+    await user.click(within(gatesSection).getByRole("button", { name: /confirm abort/i }));
+
+    await waitFor(() => expect(reap).toHaveBeenCalledTimes(1));
+    // Confirmation remains open with reason intact on failure
+    expect(within(gatesSection).getByRole("button", { name: /confirm abort/i })).toBeInTheDocument();
+    expect(
+      (within(gatesSection).getByLabelText(/reason \(optional\)/i) as HTMLInputElement).value,
+    ).toBe("Superseded by hotfix");
+
+    // Retrying after lock clears closes confirmation
+    shouldFail = false;
+    await user.click(within(gatesSection).getByRole("button", { name: /confirm abort/i }));
+    await waitFor(() =>
+      expect(
+        within(gatesSection).queryByRole("button", { name: /confirm abort/i }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("flags and escapes bidirectional controls in replay commands and diffs while preserving exact command text when confirmed (review-controls-can-hide-text-order)", async () => {
+    const user = userEvent.setup();
+    const bidiCmd = "pytest -q # \u202eok\u202c";
+    const approveWorker = vi.fn(async () => ({
+      ok: true as const,
+      merged_sha: "abc1234",
+      verified: ["c-bidi"],
+      skipped_claims: [],
+      resolved: ["coder-1"],
+    }));
+
+    const client = createMockClient({
+      getWatch: vi.fn(async () =>
+        makeMissionFixture({
+          tasks: [
+            makeReviewTaskFixture({
+              claims: [
+                {
+                  id: "c-bidi",
+                  summary: "Command with bidi control",
+                  verdict: "VERIFIED",
+                  replay: "pending",
+                  command: bidiCmd,
+                },
+              ],
+            }),
+          ],
+        }),
+      ),
+      getDiff: vi.fn(async () =>
+        makeDiffFixture({
+          files: [
+            {
+              ...makeDiffFixture().files[0]!,
+              hunks: [
+                {
+                  header: "@@ -1,1 +1,1 @@",
+                  lines: [
+                    { kind: "add", old: null, new: 1, text: "if access == '\u202eadmin\u202c':" },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+      approveWorker,
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+
+    // Bidi control is named in warning, visibly escaped, and blocks Approve until confirmed
+    expect(within(card).getByText(/right-to-left override \(rlo, u\+202e\)/i)).toBeInTheDocument();
+    expect(within(card).getByText(/\[RLO U\+202E\]/)).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: /^approve$/i })).toBeDisabled();
+
+    // Open diff -> DiffDrawer also flags and escapes bidi controls inline
+    await user.click(within(card).getByRole("button", { name: /view diff/i }));
+    const drawer = await screen.findByRole("dialog", { name: /diff for coder-1/i });
+    expect(
+      await within(drawer).findByText(/hidden or bidirectional characters detected/i),
+    ).toBeInTheDocument();
+    expect(within(drawer).getByText(/\[RLO U\+202E\]/)).toBeInTheDocument();
+    await user.click(within(drawer).getByRole("button", { name: /close diff drawer/i }));
+
+    // Explicit confirmation enables Approve and preserves exact underlying text
+    await user.click(
+      within(card).getByRole("checkbox", {
+        name: /i reviewed the hidden characters in claim c-bidi/i,
+      }),
+    );
+    const approveBtn = within(card).getByRole("button", { name: /^approve$/i });
+    expect(approveBtn).toBeEnabled();
+    await user.click(approveBtn);
+
+    await waitFor(() => {
+      expect(approveWorker).toHaveBeenCalledWith(
+        expect.objectContaining({
+          claim_commands: { "c-bidi": bidiCmd },
+        }),
+      );
+    });
+  });
+
+  it("restores keyboard focus to the resulting task row after Approve moves it to Done (review-success-loses-keyboard-focus)", async () => {
+    const user = userEvent.setup();
+    let approved = false;
+    const approveWorker = vi.fn(async () => {
+      approved = true;
+      return {
+        ok: true as const,
+        merged_sha: "abc1234",
+        verified: ["c-auth"],
+        skipped_claims: ["c-doc"],
+        resolved: ["coder-1"],
+      };
+    });
+    const getWatch = vi.fn(async () =>
+      makeMissionFixture({
+        tasks: [
+          makeReviewTaskFixture(
+            approved
+              ? { lane: "done", approved: true, state: "done" }
+              : { lane: "review", approved: false, state: "done" },
+          ),
+          makeRunningTaskFixture(),
+        ],
+      }),
+    );
+
+    const client = createMockClient({ getWatch, approveWorker });
+    render(<App initialToken="tok" clientOverride={client} />);
+
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+    await user.click(within(card).getByRole("button", { name: /^approve$/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("review-card-coder-1")).not.toBeInTheDocument();
+      const movedRow = screen.getByRole("button", {
+        name: /fix token race in session store.*done/i,
+      });
+      expect(document.activeElement).toBe(movedRow);
+    });
+  });
+
+  it("falls back focus to the task heading after Request changes when Done lane is collapsed (review-success-loses-keyboard-focus)", async () => {
+    const user = userEvent.setup();
+    let requested = false;
+    const requestChanges = vi.fn(async () => {
+      requested = true;
+      return { ok: true as const, role: "coder-1-r2" };
+    });
+    const getWatch = vi.fn(async () =>
+      makeMissionFixture({
+        tasks: [
+          makeReviewTaskFixture(
+            requested
+              ? { lane: "done", approved: false, state: "done" }
+              : { lane: "review", approved: false, state: "done" },
+          ),
+          makeRunningTaskFixture(),
+        ],
+      }),
+    );
+
+    const client = createMockClient({ getWatch, requestChanges });
+    render(<App initialToken="tok" clientOverride={client} />);
+
+    // Collapse the Done lane so the moved row is not mounted after Request changes
+    await user.click(await screen.findByRole("button", { name: /^done/i }));
+
+    await user.click(screen.getByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+    await user.click(within(card).getByRole("button", { name: /request changes/i }));
+    await user.type(within(card).getByPlaceholderText(/explain what needs to change/i), "Fix edge case");
+    await user.click(within(card).getByRole("button", { name: /send change request/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("review-card-coder-1")).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(
+        screen.getByRole("heading", { name: /where each task waits/i }),
+      );
+    });
+  });
+
+  it("displays viewer local time in <time> elements for decisions, events, and lead Started (local-time)", async () => {
+    const user = userEvent.setup();
+    const rawDecisionTs = "2026-12-27T01:18:43.837322Z";
+    const rawEventTs = "2026-12-27T01:20:15.123456Z";
+    const rawLeadTs = "2026-12-27T01:10:05.000000Z";
+
+    const client = createMockClient({
+      getWatch: vi.fn(async () =>
+        makeMissionFixture({
+          selected: "lead",
+          decisions: [
+            {
+              timestamp: rawDecisionTs,
+              role: "lead",
+              what: "Dispatched wave 1",
+              why: "Ready",
+              result: "ok",
+            },
+          ],
+          events: [
+            {
+              timestamp: rawEventTs,
+              role_kind: "worker",
+              role_name: "coder-1",
+              kind: "DONE",
+              summary: "Finished",
+            },
+          ],
+          lead: {
+            running: true,
+            harness: "claude",
+            model: "claude-opus-5-6",
+            started_at: rawLeadTs,
+            output: ["lead running"],
+          },
+        }),
+      ),
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+
+    // Decisions tab: no raw UTC string; <time> has dateTime and full title
+    await screen.findByText(/dispatched wave 1/i);
+    expect(screen.queryByText(rawDecisionTs)).not.toBeInTheDocument();
+    const decisionTime = document.querySelector(`time[datetime="2026-12-27T01:18:43.837Z"]`);
+    expect(decisionTime).not.toBeNull();
+    expect(decisionTime?.getAttribute("title")).toMatch(/2026/);
+    expect(decisionTime?.textContent).not.toContain("T01:18:43");
+
+    // Events tab: no raw UTC string; <time> has dateTime and full title
+    await user.click(screen.getByRole("button", { name: /^events \(/i }));
+    expect(screen.queryByText(rawEventTs)).not.toBeInTheDocument();
+    const eventTime = document.querySelector(`time[datetime="2026-12-27T01:20:15.123Z"]`);
+    expect(eventTime).not.toBeNull();
+    expect(eventTime?.getAttribute("title")).toMatch(/2026/);
+
+    // Lead Started value in LiveAgentCard: rendered as <time>, never raw UTC string
+    expect(screen.queryByText(rawLeadTs)).not.toBeInTheDocument();
+    const leadTime = document.querySelector(`time[datetime="2026-12-27T01:10:05.000Z"]`);
+    expect(leadTime).not.toBeNull();
+    expect(leadTime?.getAttribute("title")).toMatch(/2026/);
+  });
+
+  it("shows Finish blockers without raw JSON and requires explicit click for outside_paths override (finish-error-is-raw-json)", async () => {
+    const user = userEvent.setup();
+    let call = 0;
+    const finishMission = vi.fn(async () => {
+      call += 1;
+      if (call === 1) {
+        throw new ApiError("Finish blocked by integrity gate.", 422, {
+          blockers: ["G3 integrity failed: 2 files changed outside allowed paths."],
+          outsidePaths: ["docs/guide.md", "scripts/release.sh"],
+          gates: { G3: { passed: false, raw_debug: "SHOULD_NOT_APPEAR" } },
+        });
+      }
+      return { ok: true as const, gates: {}, result: {} };
+    });
+
+    const client = createMockClient({ finishMission });
+    render(<App initialToken="tok" clientOverride={client} />);
+
+    // Open Gates view and click Finish mission
+    await user.click(await screen.findByRole("button", { name: /^gates/i }));
+    const gatesPanel = screen.getByRole("heading", { name: /finish gates/i }).closest("section")!;
+    await user.click(within(gatesPanel).getByRole("button", { name: /finish mission/i }));
+
+    // Blockers shown once (no duplicate alert, no raw gate JSON)
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.textContent).toContain(
+      "G3 integrity failed: 2 files changed outside allowed paths.",
+    );
+    expect(alerts[0]!.textContent).not.toContain("SHOULD_NOT_APPEAR");
+    expect(alerts[0]!.textContent).toContain("docs/guide.md");
+    expect(alerts[0]!.textContent).toContain("scripts/release.sh");
+    expect(alerts[0]!.textContent).toMatch(/widens what the integrity gate accepts/i);
+
+    // First call did NOT send allowed_prefixes
+    expect(finishMission).toHaveBeenCalledWith("web-fix-token-race-1a2b3c4d");
+
+    // Clicking explicit override sends outside_paths as allowed_prefixes
+    await user.click(within(alerts[0]!).getByRole("button", { name: /allow these paths and finish/i }));
+    await waitFor(() => expect(finishMission).toHaveBeenCalledTimes(2));
+    expect(finishMission).toHaveBeenLastCalledWith("web-fix-token-race-1a2b3c4d", [
+      "docs/guide.md",
+      "scripts/release.sh",
+    ]);
+  });
+
+  it("lets reviewers enter an optional replay command for commandless VERIFIED claims (commandless-claims)", async () => {
+    const user = userEvent.setup();
+    const approveWorker = vi.fn(async () => ({
+      ok: true as const,
+      merged_sha: "abc1234",
+      verified: ["c-manual"],
+      skipped_claims: [],
+      resolved: ["coder-1"],
+    }));
+    const client = createMockClient({
+      getWatch: vi.fn(async () =>
+        makeMissionFixture({
+          tasks: [
+            makeReviewTaskFixture({
+              claims: [
+                {
+                  id: "c-manual",
+                  summary: "Verified manually",
+                  verdict: "VERIFIED",
+                  replay: "pending",
+                  command: null,
+                },
+              ],
+            }),
+          ],
+        }),
+      ),
+      approveWorker,
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+    await user.click(await screen.findByRole("button", { name: /fix token race in session store/i }));
+    const card = await screen.findByTestId("review-card-coder-1");
+
+    // Initially warns about skipping c-manual and hides unsandboxed warning
+    expect(within(card).getByRole("note").textContent).toContain("c-manual");
+    expect(within(card).queryByText(/run unsandboxed on this computer/i)).not.toBeInTheDocument();
+
+    // Typing a command removes the skip warning, reveals unsandboxed note, and submits claim_commands
+    const optionalInput = within(card).getByLabelText(/optional command for claim c-manual/i);
+    await user.type(optionalInput, "pytest -q tests/test_manual.py");
+    expect(within(card).queryByRole("note")).not.toBeInTheDocument();
+    expect(within(card).getByText(/run unsandboxed on this computer/i)).toBeInTheDocument();
+
+    await user.click(within(card).getByRole("button", { name: /^approve$/i }));
+    await waitFor(() => {
+      expect(approveWorker).toHaveBeenCalledWith(
+        expect.objectContaining({
+          claim_commands: { "c-manual": "pytest -q tests/test_manual.py" },
+        }),
+      );
+    });
+  });
+
+  it("uses natural empty-lane wording and disambiguates duplicate mission names in the sidebar (small things)", async () => {
+    const client = createMockClient({
+      getWatch: vi.fn(async () =>
+        makeMissionFixture({
+          tasks: [],
+          history: [
+            "web-fix-token-race-1a2b3c4d",
+            "web-fix-token-race-9f8e7d6c",
+            "web-prior-audit-55556666",
+          ],
+        }),
+      ),
+    });
+
+    render(<App initialToken="tok" clientOverride={client} />);
+
+    // Natural empty-lane copy (no "in in progress" or "in to do")
+    expect(await screen.findByText("No tasks in progress.")).toBeInTheDocument();
+    expect(screen.getByText("No tasks to do.")).toBeInTheDocument();
+    expect(screen.queryByText(/in in progress/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/in to do/i)).not.toBeInTheDocument();
+
+    // Sidebar distinguishes duplicate mission labels with short IDs
+    const sidebar = document.getElementById("workspace-sidebar")!;
+    expect(within(sidebar).getByText("1a2b3c4d")).toBeInTheDocument();
+    expect(within(sidebar).getByText("9f8e7d6c")).toBeInTheDocument();
+    expect(within(sidebar).queryByText("55556666")).not.toBeInTheDocument();
+  });
 });

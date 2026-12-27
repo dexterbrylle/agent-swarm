@@ -77,10 +77,17 @@ input,
 select,
 textarea {
   background: var(--bg-input);
+  color: var(--text-primary);
   border: 1px solid var(--border-input);
   border-radius: var(--radius-sm);
   padding: 6px 9px;
   font-size: var(--text-base);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 0.72;
 }
 
 input:focus-visible,
@@ -1086,12 +1093,55 @@ button:focus-visible,
   margin-top: 6px;
 }
 
+.command-editor-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .command-editor-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
   font-size: var(--text-xs);
   color: var(--text-secondary);
+}
+
+.hidden-chars-warning {
+  border: 1px solid var(--amber-border);
+  background: var(--amber-tint);
+  border-radius: var(--radius-sm);
+  padding: 7px 9px;
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hidden-chars-preview {
+  min-height: auto;
+  max-height: 110px;
+}
+
+.hidden-chars-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.finish-override-box {
+  border-top: 1px solid var(--red-border);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-help {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
 }
 
 .command-editor-field input,

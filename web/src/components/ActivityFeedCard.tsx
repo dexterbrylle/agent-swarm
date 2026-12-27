@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { DecisionEntry, EventEntry, GateStatus } from "../types";
+import { LocalTime } from "./LocalTime";
 
 interface ActivityFeedCardProps {
   readonly decisions: readonly DecisionEntry[];
@@ -122,9 +123,11 @@ export function ActivityFeedCard({ decisions, gates, events, search }: ActivityF
                   )}
                 </div>
                 {entry.why && <p className="text-secondary">{entry.why}</p>}
-                <time className="text-muted mono" style={{ fontSize: "11px" }}>
-                  {entry.timestamp}
-                </time>
+                <LocalTime
+                  value={entry.timestamp}
+                  className="text-muted mono"
+                  style={{ fontSize: "11px" }}
+                />
               </div>
             ))
           )}
@@ -141,9 +144,11 @@ export function ActivityFeedCard({ decisions, gates, events, search }: ActivityF
                     <strong>{ev.role_name || "lead"}</strong>{" "}
                     <span className="mono text-muted">{ev.kind}</span>
                   </span>
-                  <time className="text-muted mono" style={{ fontSize: "11px" }}>
-                    {ev.timestamp}
-                  </time>
+                  <LocalTime
+                    value={ev.timestamp}
+                    className="text-muted mono"
+                    style={{ fontSize: "11px" }}
+                  />
                 </div>
                 {ev.summary && <p className="text-secondary">{ev.summary}</p>}
               </div>

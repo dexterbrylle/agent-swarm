@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  disambiguateMissionLabels,
   formatDuration,
-  formatMissionLabel,
   isConfirmationTargetValid,
   isLeadStoppable,
   isWorkerReapable,
@@ -10,9 +10,82 @@ import {
   type ReapLeadTarget,
   type ReapWorkerTarget,
 } from "../format";
-import type { SetupInfo, WatchMission } from "../types";
+import type {
+  ChecklistResolutionDraft,
+  FinishErrorInfo,
+  SetupInfo,
+  WatchMission,
+} from "../types";
 import { ConfirmInline } from "./ConfirmInline";
 import { ExpandableText } from "./ExpandableText";
+
+export function FinishErrorBanner({
+  finishError,
+  missionActive,
+  finishing,
+  disabled = false,
+  onAllowPathsAndFinish,
+  onOpenGates,
+}: {
+  readonly finishError: FinishErrorInfo;
+  readonly missionActive: boolean;
+  readonly finishing: boolean;
+  readonly disabled?: boolean;
+  readonly onAllowPathsAndFinish: (paths: readonly string[]) => void;
+  readonly onOpenGates?: () => void;
+}) {
+  const hasBlockers = finishError.blockers.length > 0;
+  const hasOutsidePaths = finishError.outsidePaths.length > 0;
+
+  return (
+    <div className="banner banner-error" role="alert">
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", gap: "8px" }}>
+        <strong>{finishError.message || "Finish blocked."}</strong>
+
+        {hasBlockers && (
+          <ul className="structured-error-list">
+            {finishError.blockers.map((blocker) => (
+              <li key={blocker}>{blocker}</li>
+            ))}
+          </ul>
+        )}
+
+        {hasOutsidePaths && (
+          <div className="finish-override-box">
+            <div>
+              <strong>Changed files outside allowed paths:</strong>
+              <ul className="structured-error-list mono">
+                {finishError.outsidePaths.map((path) => (
+                  <li key={path}>{path}</li>
+                ))}
+              </ul>
+            </div>
+            <p className="text-secondary">
+              Allowing these paths widens what the integrity gate accepts for this finish.
+            </p>
+            {missionActive && (
+              <div>
+                <button
+                  type="button"
+                  disabled={finishing || disabled}
+                  onClick={() => onAllowPathsAndFinish(finishError.outsidePaths)}
+                >
+                  {finishing ? "Finishing..." : "Allow these paths and finish"}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {onOpenGates && (
+        <button type="button" onClick={onOpenGates}>
+          Open gates
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function NoTokenScreen({ expired = false }: { readonly expired?: boolean }) {
   return (
@@ -102,20 +175,30 @@ export function WaitingMissionScreen({
           </button>
         )}
       </div>
-      {history.length > 0 && (
-        <div>
-          <p className="text-muted" style={{ fontSize: "12px", marginBottom: "6px" }}>
-            Recent missions
-          </p>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-            {history.slice(0, 6).map((id) => (
-              <button key={id} type="button" onClick={() => onSelectMission(id)}>
-                {formatMissionLabel(id)}
-              </button>
-            ))}
+      {history.length > 0 && (() => {
+        const recent = history.slice(0, 6);
+        const labels = disambiguateMissionLabels(recent);
+        return (
+          <div>
+            <p className="text-muted" style={{ fontSize: "12px", marginBottom: "6px" }}>
+              Recent missions
+            </p>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+              {recent.map((id) => {
+                const display = labels[id] ?? { label: id, disambiguator: null };
+                return (
+                  <button key={id} type="button" title={id} onClick={() => onSelectMission(id)}>
+                    <span>{display.label}</span>
+                    {display.disambiguator && (
+                      <span className="mono text-muted">{display.disambiguator}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </section>
   );
 }
@@ -158,8 +241,8 @@ export function AgentsView({
   readonly reapingRole: string | null;
   readonly onInspectAgent: (role: string) => void;
   readonly onViewDiff: (role: string) => void;
-  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<void>;
-  readonly onStopLead: (target: ReapLeadTarget, reason: string) => Promise<void>;
+  readonly onReapRole: (target: ReapWorkerTarget, reason: string) => Promise<boolean>;
+  readonly onStopLead: (target: ReapLeadTarget, reason: string) => Promise<boolean>;
 }) {
   const [confirmTarget, setConfirmTarget] = useState<ReapWorkerTarget | ReapLeadTarget | null>(null);
   const [reason, setReason] = useState("");
@@ -258,9 +341,11 @@ export function AgentsView({
               onReasonChange={setReason}
               onConfirm={async () => {
                 const target = confirmTarget;
-                await onStopLead(target, reason);
-                setConfirmTarget(null);
-                setReason("");
+                const ok = await onStopLead(target, reason);
+                if (ok) {
+                  setConfirmTarget(null);
+                  setReason("");
+                }
               }}
               onCancel={() => {
                 restoreFocusRef.current = true;
@@ -361,9 +446,11 @@ export function AgentsView({
                             onReasonChange={setReason}
                             onConfirm={async () => {
                               const target = confirmTarget;
-                              await onReapRole(target, reason);
-                              setConfirmTarget(null);
-                              setReason("");
+                              const ok = await onReapRole(target, reason);
+                              if (ok) {
+                                setConfirmTarget(null);
+                                setReason("");
+                              }
                             }}
                             onCancel={() => {
                               restoreFocusRef.current = true;
@@ -500,7 +587,10 @@ export function GatesView({
   aborting,
   resolvingId,
   finishError,
+  checklistDrafts,
+  onUpdateChecklistDraft,
   onFinish,
+  onAllowPathsAndFinish,
   onAbort,
   onResolveItem,
 }: {
@@ -509,9 +599,15 @@ export function GatesView({
   readonly finishing: boolean;
   readonly aborting: boolean;
   readonly resolvingId: string | null;
-  readonly finishError: { readonly message: string; readonly gates: Readonly<Record<string, unknown>> | null } | null;
+  readonly finishError: FinishErrorInfo | null;
+  readonly checklistDrafts: Readonly<Record<string, ChecklistResolutionDraft>>;
+  readonly onUpdateChecklistDraft: (
+    itemId: string,
+    patch: Partial<ChecklistResolutionDraft>,
+  ) => void;
   readonly onFinish: () => void;
-  readonly onAbort: (target: AbortMissionTarget, reason: string) => Promise<void>;
+  readonly onAllowPathsAndFinish: (paths: readonly string[]) => void;
+  readonly onAbort: (target: AbortMissionTarget, reason: string) => Promise<boolean>;
   readonly onResolveItem: (
     missionId: string,
     itemId: string,
@@ -521,8 +617,6 @@ export function GatesView({
 }) {
   const [confirmAbortTarget, setConfirmAbortTarget] = useState<AbortMissionTarget | null>(null);
   const [abortReason, setAbortReason] = useState("");
-  const [draftWhy, setDraftWhy] = useState<Record<string, string>>({});
-  const [draftEvidence, setDraftEvidence] = useState<Record<string, string>>({});
   const abortTriggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreAbortFocusRef = useRef(false);
 
@@ -580,16 +674,13 @@ export function GatesView({
 
         <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
           {finishError && (
-            <div className="banner banner-error" role="alert">
-              <div>
-                <strong>{finishError.message}</strong>
-                {finishError.gates && (
-                  <pre className="log-tail" style={{ marginTop: "8px", minHeight: "auto", maxHeight: "160px" }}>
-                    {JSON.stringify(finishError.gates, null, 2)}
-                  </pre>
-                )}
-              </div>
-            </div>
+            <FinishErrorBanner
+              finishError={finishError}
+              missionActive={missionActive}
+              finishing={finishing}
+              disabled={aborting}
+              onAllowPathsAndFinish={onAllowPathsAndFinish}
+            />
           )}
 
           {confirmAbortValid && confirmAbortTarget !== null && (
@@ -602,9 +693,11 @@ export function GatesView({
               onReasonChange={setAbortReason}
               onConfirm={async () => {
                 const target = confirmAbortTarget;
-                await onAbort(target, abortReason);
-                setConfirmAbortTarget(null);
-                setAbortReason("");
+                const ok = await onAbort(target, abortReason);
+                if (ok) {
+                  setConfirmAbortTarget(null);
+                  setAbortReason("");
+                }
               }}
               onCancel={() => {
                 restoreAbortFocusRef.current = true;
@@ -655,60 +748,66 @@ export function GatesView({
           {mission.checks.length === 0 ? (
             <p className="text-muted">No checklist items in this mission.</p>
           ) : (
-            mission.checks.map((item) => (
-              <div key={item.id} className="claim-item">
-                <div className="claim-item-head">
-                  <div>
-                    <span className="mono">{item.id}</span> · {item.item}
+            mission.checks.map((item) => {
+              const draft = checklistDrafts[item.id] ?? { why: "", evidence: "" };
+              return (
+                <div key={item.id} className="claim-item">
+                  <div className="claim-item-head">
+                    <div>
+                      <span className="mono">{item.id}</span> · {item.item}
+                    </div>
+                    <span className={item.resolved ? "pill pill-lime" : "pill pill-amber"}>
+                      {item.resolved ? "resolved" : "open"}
+                    </span>
                   </div>
-                  <span className={item.resolved ? "pill pill-lime" : "pill pill-amber"}>
-                    {item.resolved ? "resolved" : "open"}
-                  </span>
-                </div>
 
-                {!item.resolved && missionActive && (
-                  <form
-                    className="checklist-resolve-form"
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      const why = (draftWhy[item.id] ?? "").trim();
-                      if (!why || resolvingId !== null) return;
-                      const ok = await onResolveItem(
-                        mission.mission_id,
-                        item.id,
-                        why,
-                        (draftEvidence[item.id] ?? "").trim(),
-                      );
-                      if (ok) {
-                        setDraftWhy((prev) => ({ ...prev, [item.id]: "" }));
-                        setDraftEvidence((prev) => ({ ...prev, [item.id]: "" }));
-                      }
-                    }}
-                  >
-                    <input
-                      type="text"
-                      aria-label={`Reason to resolve ${item.id}`}
-                      placeholder="Reason to resolve"
-                      value={draftWhy[item.id] ?? ""}
-                      onChange={(e) => setDraftWhy((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                      required
-                      disabled={resolvingId !== null}
-                    />
-                    <input
-                      type="text"
-                      aria-label={`Evidence for ${item.id}`}
-                      placeholder="Evidence (optional)"
-                      value={draftEvidence[item.id] ?? ""}
-                      onChange={(e) => setDraftEvidence((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                      disabled={resolvingId !== null}
-                    />
-                    <button type="submit" disabled={resolvingId !== null || !(draftWhy[item.id] ?? "").trim()}>
-                      {resolvingId === item.id ? "Resolving..." : "Resolve"}
-                    </button>
-                  </form>
-                )}
-              </div>
-            ))
+                  {!item.resolved && missionActive && (
+                    <form
+                      className="checklist-resolve-form"
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const why = draft.why.trim();
+                        if (!why || resolvingId !== null) return;
+                        await onResolveItem(
+                          mission.mission_id,
+                          item.id,
+                          why,
+                          draft.evidence.trim(),
+                        );
+                      }}
+                    >
+                      <input
+                        type="text"
+                        aria-label={`Reason to resolve ${item.id}`}
+                        placeholder="Reason to resolve"
+                        value={draft.why}
+                        onChange={(e) =>
+                          onUpdateChecklistDraft(item.id, { why: e.target.value })
+                        }
+                        required
+                        disabled={resolvingId !== null}
+                      />
+                      <input
+                        type="text"
+                        aria-label={`Evidence for ${item.id}`}
+                        placeholder="Evidence (optional)"
+                        value={draft.evidence}
+                        onChange={(e) =>
+                          onUpdateChecklistDraft(item.id, { evidence: e.target.value })
+                        }
+                        disabled={resolvingId !== null}
+                      />
+                      <button
+                        type="submit"
+                        disabled={resolvingId !== null || !draft.why.trim()}
+                      >
+                        {resolvingId === item.id ? "Resolving..." : "Resolve"}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              );
+            })
           )}
         </div>
       </section>

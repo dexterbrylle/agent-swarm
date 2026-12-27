@@ -7,14 +7,20 @@ import {
   computeTimelineSpan,
   describeTaskTiming,
   detectReviewChanges,
+  disambiguateMissionLabels,
+  escapeHiddenCharsForDisplay,
   findConflictingClaimEdits,
   formatDuration,
+  formatLocalTime,
   formatMetricDuration,
+  inspectHiddenCommandChars,
   isClaimMissingCommand,
   isClaimReplayEligible,
   isConfirmationTargetValid,
   isMissionActionable,
+  isUnmergedTargetMissing,
   isWorkerReapable,
+  normalizeCarriageReturns,
   reconcileClaimCommands,
 } from "../format";
 import {
@@ -395,7 +401,13 @@ describe("design tokens and CSS contrast / focus rules", () => {
     expect(contrastRatio(borderInput, bgInput)).toBeGreaterThanOrEqual(3);
 
     expect(layoutCss).toMatch(
+      /input,\s*select,\s*textarea\s*\{[^}]*color:\s*var\(--text-primary\)/,
+    );
+    expect(layoutCss).toMatch(
       /input,\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid var\(--border-input\)/,
+    );
+    expect(layoutCss).toMatch(
+      /input::placeholder,\s*textarea::placeholder\s*\{[^}]*color:\s*var\(--text-muted\)/,
     );
     expect(layoutCss).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus-ring\)/);
     expect(layoutCss).not.toMatch(/:focus-visible\s*\{[^}]*var\(--lime\)/);
@@ -409,5 +421,79 @@ describe("design tokens and CSS contrast / focus rules", () => {
     expect(layoutCss).not.toMatch(/@media \(max-width: 440px\)\s*\{[\s\S]*\.metrics-strip\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
     // Clamped text breaks long words like SHAs
     expect(layoutCss).toMatch(/\.clamp-text\s*\{[^}]*overflow-wrap:\s*anywhere/);
+  });
+});
+
+describe("local time, hidden characters, target check, and mission label disambiguation", () => {
+  it("formats UTC ISO timestamps in local time (time to second today, with date on other days, full title with zone)", () => {
+    const now = new Date("2026-12-27T10:00:00Z");
+    const today = formatLocalTime("2026-12-27T01:18:43.837322Z", now, "Asia/Singapore");
+    expect(today).not.toBeNull();
+    expect(today?.dateTime).toBe("2026-12-27T01:18:43.837Z");
+    expect(today?.text).toMatch(/9:18:43|09:18:43/);
+    expect(today?.text).not.toContain("2026-12-27T");
+    expect(today?.text).not.toContain("Dec");
+    expect(today?.title).toMatch(/Dec\s+27,\s+2026/);
+    expect(today?.title).toMatch(/9:18:43|09:18:43/);
+    expect(today?.title).toMatch(/GMT\+8|SGT|\+08/);
+
+    const yesterday = formatLocalTime("2026-12-25T23:05:09Z", now, "Asia/Singapore");
+    expect(yesterday?.text).toMatch(/Dec\s+26/);
+    expect(yesterday?.text).toMatch(/7:05:09|07:05:09/);
+    expect(yesterday?.title).toMatch(/2026/);
+  });
+
+  it("detects and visibly escapes CR, bidi overrides, and hidden controls", () => {
+    const tricky = "echo ok\r\n# \u202eevil\u202c\u200b";
+    const findings = inspectHiddenCommandChars(tricky);
+    expect(findings.map((f) => f.shortTag)).toEqual(["CR", "RLO", "PDF", "ZWSP"]);
+    expect(findings[0]?.kind).toBe("cr");
+    expect(findings[1]?.kind).toBe("bidi");
+
+    const escaped = escapeHiddenCharsForDisplay(tricky);
+    expect(escaped).toContain("[CR U+000D]");
+    expect(escaped).toContain("[RLO U+202E]");
+    expect(escaped).toContain("[PDF U+202C]");
+    expect(escaped).toContain("[ZWSP U+200B]");
+    expect(normalizeCarriageReturns("a\r\nb\rc")).toBe("a\nb\nc");
+
+    // Plain multiline LF/tab text has zero findings
+    expect(inspectHiddenCommandChars("pytest -q\n\techo done")).toEqual([]);
+  });
+
+  it("flags unmerged branches with no target branch and disambiguates repeated mission labels", () => {
+    const detached = makeReviewTaskFixture({
+      branch_status: {
+        ...makeReviewTaskFixture().branch_status!,
+        target_branch: "",
+        merged: false,
+      },
+    });
+    expect(isUnmergedTargetMissing(detached)).toBe(true);
+    expect(
+      isUnmergedTargetMissing({
+        ...detached,
+        branch_status: { ...detached.branch_status!, merged: true },
+      }),
+    ).toBe(false);
+    expect(isUnmergedTargetMissing({ ...detached, branch_status: null })).toBe(false);
+
+    const labels = disambiguateMissionLabels([
+      "web-fix-tests-1a2b3c4d",
+      "web-fix-tests-9f8e7d6c",
+      "web-unique-mission-abcdef12",
+    ]);
+    expect(labels["web-fix-tests-1a2b3c4d"]).toEqual({
+      label: "Fix tests",
+      disambiguator: "1a2b3c4d",
+    });
+    expect(labels["web-fix-tests-9f8e7d6c"]).toEqual({
+      label: "Fix tests",
+      disambiguator: "9f8e7d6c",
+    });
+    expect(labels["web-unique-mission-abcdef12"]).toEqual({
+      label: "Unique mission",
+      disambiguator: null,
+    });
   });
 });

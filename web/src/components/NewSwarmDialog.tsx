@@ -143,6 +143,7 @@ export function NewSwarmDialog({
   onClose,
 }: NewSwarmDialogProps) {
   const titleId = useId();
+  const allowedPathsHelpId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const nextKeyRef = useRef(1);
   const mountedRef = useRef(true);
@@ -154,6 +155,7 @@ export function NewSwarmDialog({
   const [objective, setObjective] = useState("");
   const [done, setDone] = useState("");
   const [testCmd, setTestCmd] = useState("");
+  const [allowedPrefixesText, setAllowedPrefixesText] = useState("");
   const [heldOutText, setHeldOutText] = useState("");
   const [maxUsd, setMaxUsd] = useState("");
   const [maxTokens, setMaxTokens] = useState("");
@@ -189,7 +191,6 @@ export function NewSwarmDialog({
     }
     setErrorMsg(null);
     setErrorDetails([]);
-    setAmbiguousStart(null);
     void onLoadOptions();
   }, [open, onLoadOptions]);
 
@@ -246,6 +247,7 @@ export function NewSwarmDialog({
     setObjective("");
     setDone("");
     setTestCmd("");
+    setAllowedPrefixesText("");
     setHeldOutText("");
     setChecksText("");
     setWorkers([]);
@@ -389,6 +391,7 @@ export function NewSwarmDialog({
     }
 
     const trimmedTest = testCmd.trim();
+    const allowedPrefixes = parseLines(allowedPrefixesText);
     const heldOut = parseLines(heldOutText);
 
     let payload: StartRequest;
@@ -409,6 +412,7 @@ export function NewSwarmDialog({
         lead: selectedLead,
         playbook,
         ...(trimmedTest ? { test: trimmedTest } : {}),
+        ...(allowedPrefixes.length > 0 ? { allowed_prefixes: allowedPrefixes } : {}),
         ...(heldOut.length > 0 ? { held_out: heldOut } : {}),
         ...(budget ? { budget } : {}),
         ...(checks.length > 0 ? { checks } : {}),
@@ -440,6 +444,7 @@ export function NewSwarmDialog({
         done: trimmedDone,
         workers: workerPlans,
         ...(trimmedTest ? { test: trimmedTest } : {}),
+        ...(allowedPrefixes.length > 0 ? { allowed_prefixes: allowedPrefixes } : {}),
         ...(heldOut.length > 0 ? { held_out: heldOut } : {}),
         ...(budget ? { budget } : {}),
       };
@@ -487,7 +492,9 @@ export function NewSwarmDialog({
     !ambiguousBlocksSubmit &&
     (mode === "lead" ? selectedLead !== null : allWorkersValid);
 
-  const ambiguousHistoryList = ambiguousStart?.refreshedHistory ?? history;
+  const ambiguousHistoryList = ambiguousStart
+    ? Array.from(new Set([...(ambiguousStart.refreshedHistory ?? []), ...history]))
+    : history;
   const newlyAppearedMissions = ambiguousStart
     ? ambiguousHistoryList.filter((id) => !ambiguousStart.priorHistory.includes(id))
     : [];
@@ -892,17 +899,33 @@ export function NewSwarmDialog({
               </label>
 
               <label className="form-field">
-                <span className="form-field-label">Held-out paths (optional)</span>
+                <span className="form-field-label">Paths the swarm may change (optional)</span>
                 <input
                   type="text"
                   className="mono"
                   disabled={submitting}
-                  value={heldOutText}
-                  onChange={(e) => setHeldOutText(e.target.value)}
-                  placeholder="tests/held_out.py, tests/e2e"
+                  value={allowedPrefixesText}
+                  onChange={(e) => setAllowedPrefixesText(e.target.value)}
+                  placeholder={(setup?.default_allowed_prefixes ?? []).join(", ")}
+                  aria-describedby={allowedPathsHelpId}
                 />
+                <span id={allowedPathsHelpId} className="field-help">
+                  Finish refuses changes elsewhere.
+                </span>
               </label>
             </div>
+
+            <label className="form-field">
+              <span className="form-field-label">Held-out paths (optional)</span>
+              <input
+                type="text"
+                className="mono"
+                disabled={submitting}
+                value={heldOutText}
+                onChange={(e) => setHeldOutText(e.target.value)}
+                placeholder="tests/held_out.py, tests/e2e"
+              />
+            </label>
 
             <div>
               <span className="form-field-label" style={{ display: "block", marginBottom: "6px" }}>

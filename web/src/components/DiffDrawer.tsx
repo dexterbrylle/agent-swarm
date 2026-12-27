@@ -1,16 +1,51 @@
-import { useRef } from "react";
-import { shortSha } from "../format";
+import { useMemo, useRef } from "react";
+import {
+  escapeHiddenCharsForDisplay,
+  inspectHiddenCommandChars,
+  shortSha,
+  type HiddenCharFinding,
+} from "../format";
 import type { DiffPayload } from "../types";
 import { useFocusTrap } from "./useFocusTrap";
 
 interface DiffDrawerProps {
   readonly open: boolean;
   readonly role: string;
+  readonly expectedHeadSha?: string | null;
+  readonly hasReviewBaseline?: boolean;
   readonly loading: boolean;
   readonly error: string | null;
   readonly diff: DiffPayload | null;
+  readonly onRefreshReview?: () => void;
   readonly onRetry: () => void;
   readonly onClose: () => void;
+}
+
+function collectDiffHiddenChars(diff: DiffPayload | null): readonly HiddenCharFinding[] {
+  if (!diff) return [];
+  const merged = new Map<number, HiddenCharFinding>();
+  const scan = (text: string | null) => {
+    if (!text) return;
+    for (const f of inspectHiddenCommandChars(text)) {
+      const existing = merged.get(f.codePoint);
+      if (existing) {
+        merged.set(f.codePoint, { ...existing, count: existing.count + f.count });
+      } else {
+        merged.set(f.codePoint, f);
+      }
+    }
+  };
+  for (const file of diff.files) {
+    scan(file.path);
+    scan(file.old_path);
+    for (const hunk of file.hunks) {
+      scan(hunk.header);
+      for (const line of hunk.lines) {
+        scan(line.text);
+      }
+    }
+  }
+  return Array.from(merged.values());
 }
 
 function linePrefix(kind: "context" | "add" | "del"): string {
@@ -26,18 +61,31 @@ function linePrefix(kind: "context" | "add" | "del"): string {
 export function DiffDrawer({
   open,
   role,
+  expectedHeadSha = null,
+  hasReviewBaseline = false,
   loading,
   error,
   diff,
+  onRefreshReview,
   onRetry,
   onClose,
 }: DiffDrawerProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(open, panelRef, onClose);
 
+  const hiddenFindings = useMemo(() => collectDiffHiddenChars(diff), [diff]);
+
   if (!open) {
     return null;
   }
+
+  const diffHead = diff?.head_sha || null;
+  const revisionMismatch = Boolean(
+    diff &&
+      diffHead &&
+      (expectedHeadSha !== null || hasReviewBaseline) &&
+      diffHead !== expectedHeadSha,
+  );
 
   return (
     <div
@@ -86,6 +134,45 @@ export function DiffDrawer({
 
           {!loading && !error && diff && (
             <>
+              {revisionMismatch && (
+                <div className="banner banner-amber" role="alert">
+                  <div>
+                    <strong>Diff commit does not match the review card.</strong>
+                    <p className="text-secondary" style={{ marginTop: "3px" }}>
+                      This diff is for commit <span className="mono">{shortSha(diffHead)}</span>,
+                      but the review card baseline is{" "}
+                      <span className="mono">{shortSha(expectedHeadSha)}</span>. Refresh and review
+                      the updated details before approving.
+                    </p>
+                  </div>
+                  {onRefreshReview && (
+                    <button type="button" onClick={onRefreshReview}>
+                      Refresh review
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {hiddenFindings.length > 0 && (
+                <div className="banner banner-amber" role="alert">
+                  <div>
+                    <strong>Hidden or bidirectional characters detected in this diff.</strong>
+                    <p className="text-secondary" style={{ marginTop: "3px" }}>
+                      Escaped inline below so visual ordering cannot hide text:{" "}
+                      {hiddenFindings.map((f, idx) => (
+                        <span key={f.codePoint}>
+                          {idx > 0 ? ", " : ""}
+                          <span className="mono">
+                            {f.name} ×{f.count}
+                          </span>
+                        </span>
+                      ))}
+                      .
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {diff.truncated && (
                 <div className="banner" role="status">
                   Patch output exceeded 256 KiB and was truncated at a line boundary.
@@ -94,7 +181,7 @@ export function DiffDrawer({
 
               {diff.stat && (
                 <pre className="log-tail" style={{ minHeight: "auto", maxHeight: "140px" }}>
-                  {diff.stat}
+                  {escapeHiddenCharsForDisplay(diff.stat)}
                 </pre>
               )}
 
@@ -109,8 +196,8 @@ export function DiffDrawer({
                       <div className="diff-file-name">
                         <span className="mono">
                           {file.old_path && file.old_path !== file.path
-                            ? `${file.old_path} -> ${file.path}`
-                            : file.path}
+                            ? `${escapeHiddenCharsForDisplay(file.old_path)} -> ${escapeHiddenCharsForDisplay(file.path)}`
+                            : escapeHiddenCharsForDisplay(file.path)}
                         </span>
                         {file.mode_change && (
                           <span className="pill mono">{file.mode_change}</span>
@@ -130,7 +217,9 @@ export function DiffDrawer({
                     ) : (
                       file.hunks.map((hunk, hIdx) => (
                         <div key={`${file.path}-hunk-${hIdx}`}>
-                          <div className="diff-hunk-head">{hunk.header}</div>
+                          <div className="diff-hunk-head">
+                            {escapeHiddenCharsForDisplay(hunk.header)}
+                          </div>
                           <div className="diff-lines">
                             {hunk.lines.map((line, lIdx) => (
                               <div
@@ -146,7 +235,7 @@ export function DiffDrawer({
                                 <span className="diff-ln">{line.old ?? ""}</span>
                                 <span className="diff-ln">{line.new ?? ""}</span>
                                 <span className="diff-prefix">{linePrefix(line.kind)}</span>
-                                <span>{line.text}</span>
+                                <span>{escapeHiddenCharsForDisplay(line.text)}</span>
                               </div>
                             ))}
                           </div>

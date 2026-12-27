@@ -110,7 +110,15 @@ describe("boundary parsing", () => {
       max_waves: 4,
       wall_timeout_s: 1800,
     });
+    expect(setup.default_allowed_prefixes).toEqual(["src/", "tests/"]);
     expect(setup.leads).toHaveLength(4);
+
+    // Omitting default_allowed_prefixes defaults safely to []
+    const setupWithoutPrefixes = parseSetup({
+      ...makeSetupFixture(),
+      default_allowed_prefixes: undefined,
+    });
+    expect(setupWithoutPrefixes.default_allowed_prefixes).toEqual([]);
 
     const options = parseOptions(makeOptionsFixture());
     expect(options[0]?.can_write).toBe(false);
@@ -295,5 +303,72 @@ describe("boundary parsing", () => {
 
     const [, init] = fetchMock.mock.calls[0] ?? [];
     expect((init?.headers as Record<string, string>)["Authorization"]).toBe("Bearer tok-1");
+  });
+
+  it("parses ignored_files, blockers, and outside_paths on ApiError and sends allowed_prefixes only when requested", async () => {
+    const twelveIgnored = Array.from({ length: 12 }, (_, i) => `tmp/ignored-${i + 1}.log`);
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: "Ignored files block replay (showing first 10).",
+            ignored_files: twelveIgnored,
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: "Finish gates failed.",
+            blockers: ["G3 integrity failed: 2 files changed outside allowed paths."],
+            outside_paths: ["docs/notes.md", "scripts/check.sh"],
+            gates: { G3: { passed: false } },
+          }),
+          { status: 422, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ok: true, gates: { G3: { passed: true } }, result: {} }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const client = createApiClient("tok-2", fetchMock);
+
+    await expect(
+      client.approveWorker({
+        mission: "m-1",
+        role: "coder-1",
+        launch: "l-1",
+        head_sha: "abc",
+        target_branch: "main",
+        claim_commands: {},
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.ignoredFiles.length === 12 &&
+        err.ignoredFiles[11] === "tmp/ignored-12.log",
+    );
+
+    await expect(client.finishMission("m-1")).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiError &&
+        err.status === 422 &&
+        err.blockers[0] === "G3 integrity failed: 2 files changed outside allowed paths." &&
+        err.outsidePaths.join(",") === "docs/notes.md,scripts/check.sh",
+    );
+
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({ mission: "m-1" });
+
+    await client.finishMission("m-1", ["docs/notes.md", "scripts/check.sh"]);
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({
+      mission: "m-1",
+      allowed_prefixes: ["docs/notes.md", "scripts/check.sh"],
+    });
   });
 });
