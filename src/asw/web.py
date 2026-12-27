@@ -163,6 +163,8 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
     )
     result = asdict(view)
     del result["result_path"]
+    for row, ev in zip(result["events"], events[-200:]):
+        row["timestamp"] = clean(ev.timestamp)
     result["history"] = [clean(mid) for mid in history]
     result["done"] = clean(state.done_predicate)
     result["checks"] = [{"id": clean(c["id"]), "item": clean(c["item"]), "resolved": bool(c.get("resolved"))}

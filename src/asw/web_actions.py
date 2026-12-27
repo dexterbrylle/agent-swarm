@@ -791,14 +791,43 @@ def _is_ignored_cache(path: str) -> bool:
     return name in _IGNORED_CACHE_FILES or name.endswith(_IGNORED_CACHE_SUFFIXES)
 
 
-def _worktree_dirty_status(cwd: Path, role: str) -> bool:
+def _worktree_dirty_status(cwd: Path, role: str, *, include_untracked: bool = True) -> bool:
     """Fail closed: missing directory or failed git status raises 409."""
     if not cwd.is_dir():
         raise ActionError(f"Worker worktree for {role} is missing.", status=409)
-    proc = _git_proc(cwd, "status", "--porcelain=v1", "-z")
+    untracked = "--untracked-files=all" if include_untracked else "--untracked-files=no"
+    proc = _git_proc(cwd, "status", "--porcelain=v1", "-z", untracked)
     if proc is None or proc.returncode != 0:
         raise ActionError(f"Could not read git status for worker worktree {role}.", status=409)
     return bool(proc.stdout)
+
+
+def _is_managed_worktree(
+    defaults: Mapping[str, Any], mission_id: str, details: Mapping[str, Any], path: Path,
+) -> bool:
+    """True only for non-symlink worker worktrees created by asw under ``<worktree_root>/<mission>``."""
+    if details.get("managed_worktree") is not True:
+        return False
+    worktree_root = defaults.get("worktree_root")
+    if not isinstance(worktree_root, str) or not worktree_root:
+        return False
+    wt_root = Path(worktree_root)
+    mission_root = wt_root / mission_id
+    if mission_root.is_symlink() or path.is_symlink():
+        return False
+    try:
+        resolved = path.resolve()
+        m_resolved = mission_root.resolve()
+        base_dir = defaults.get("base_dir")
+        if isinstance(base_dir, str) and base_dir and resolved == Path(base_dir).resolve():
+            return False
+        return (
+            resolved.is_relative_to(m_resolved)
+            and resolved != m_resolved
+            and resolved.is_relative_to(wt_root.resolve())
+        )
+    except OSError:
+        return False
 
 
 def _check_worktree_for_replay(
@@ -808,6 +837,7 @@ def _check_worktree_for_replay(
     role: str,
     *,
     check_ignored: bool = True,
+    check_untracked: bool = True,
     accept_ignored: frozenset[str] = frozenset(),
 ) -> None:
     """Require worktree HEAD to match the recorded branch tip, clean, and (if requested) no unaccepted ignored files."""
@@ -825,7 +855,7 @@ def _check_worktree_for_replay(
             f"Worker worktree for {role} is not on recorded branch {branch_ref}.",
             status=409,
         )
-    if _worktree_dirty_status(cwd, role):
+    if _worktree_dirty_status(cwd, role, include_untracked=check_untracked):
         raise ActionError(f"Worker worktree for {role} has uncommitted changes.", status=409)
     if not check_ignored:
         return
@@ -1252,6 +1282,11 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
 
     verified_ids: list[str] = []
     if normalized_commands:
+        managed_wt = (
+            has_worktree
+            and work_dir is not None
+            and _is_managed_worktree(state.defaults, mission, ctx["details"], work_dir)
+        )
         claim_ids_sorted = sorted(normalized_commands)
         claim_timeout = _claim_timeout(state)
         timeout = _verify_timeout(state, len(claim_ids_sorted))
@@ -1272,6 +1307,9 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
                 "error": message,
                 "failed_claims": [{"id": cid, "reason": message} for cid in claim_ids_sorted],
             }
+        finally:
+            if managed_wt and work_dir is not None and work_dir.is_dir() and not work_dir.is_symlink():
+                _git_proc(work_dir, "clean", "-fd")
         if rc != 0:
             failed_claims = []
             for entry in body.get("results", []) if isinstance(body.get("results"), list) else []:
@@ -1309,7 +1347,8 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
         raise ActionError("Target branch changed during verification; refresh and try again.", status=409)
     if not needs_merge and has_worktree and branch_status_after is not None and branch_status_after["head_sha"] is not None:
         _check_worktree_for_replay(
-            work_dir, branch_ref, branch_status_after["head_sha"], role, check_ignored=False,
+            work_dir, branch_ref, branch_status_after["head_sha"], role,
+            check_ignored=False, check_untracked=False,
         )
 
     merged_sha: str | None = None
@@ -1336,7 +1375,9 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
                 if branch_locked is None or branch_locked["head_sha"] != head_sha:
                     raise ActionError("Worker branch changed during verification; refresh and try again.", status=409)
                 if not branch_locked["merged"]:
-                    _check_worktree_for_replay(work_dir, branch_ref, head_sha, role, check_ignored=False)
+                    _check_worktree_for_replay(
+                        work_dir, branch_ref, head_sha, role, check_ignored=False, check_untracked=False,
+                    )
                     if _git_in_progress(project):
                         raise ActionError(
                             "A merge, rebase, or cherry-pick is already in progress in the repository.",

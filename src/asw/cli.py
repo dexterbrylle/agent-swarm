@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -27,7 +28,7 @@ from asw import herdr, resources, schema
 from asw.evidence import ClaimLedger, claim_coverage, claim_generations, evaluate_claims, event_time, replayed_claims, superseded_claims
 from asw.guard import GUARD_ENFORCEMENT_NOTE, guard_worker_result, wrap_untrusted_output
 from asw.audit import DEFAULT_ABANDONED_HOURS, DEFAULT_STALE_HOURS, LIST_CAP, audit_ledger
-from asw.fsutil import fix_permissions, ledger_path, private_mkdir, scan_permissions, write_private_text
+from asw.fsutil import fix_permissions, ledger_path, open_lock, private_mkdir, scan_permissions, write_private_text
 from asw.ownership import OwnedDirectory, claimed_directory, exclusive
 from asw.policy import (
     EnvPolicy,
@@ -1725,6 +1726,71 @@ def _replay_task(spec: dict[str, Any], claim: Any) -> dict[str, Any]:
             "base_dir": Path(spec["base_dir"]), "head_dir": Path(spec["head_dir"]), "timeout_s": spec["timeout"]}
 
 
+@contextmanager
+def _base_replay_session(
+    store: LedgerStore,
+    mission_id: str,
+    base_dir: Path,
+    base_sha: str,
+    *,
+    managed: bool,
+) -> Any:
+    """Coordinate managed-base cleanup across concurrent replays without deleting an active replay's files."""
+    state: dict[str, str | None] = {"drifted_after": None}
+    if not managed:
+        ok_before, _restored, msg_before = verify_base_worktree(base_dir, base_sha, managed=False)
+        if not ok_before:
+            raise ValueError(msg_before)
+        try:
+            yield state
+        finally:
+            ok_after, restored_after, msg_after = verify_base_worktree(base_dir, base_sha, managed=False)
+            if not ok_after or restored_after:
+                state["drifted_after"] = msg_after or f"Base worktree {base_dir} changed during replay."
+        return
+
+    # Lone caller cleans/restores under LOCK_EX then atomically downgrades to LOCK_SH;
+    # concurrent callers share LOCK_SH and only the last finisher cleans/restores.
+    lock_path = _mission_dir(store, mission_id) / ".worktree-base-replay.lock"
+    private_mkdir(lock_path.parent)
+    fd = open_lock(lock_path)
+    entered = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            ok_before, _restored, msg_before = verify_base_worktree(base_dir, base_sha, managed=False)
+            if not ok_before:
+                raise ValueError(msg_before)
+        else:
+            ok_before, _restored, msg_before = verify_base_worktree(base_dir, base_sha, managed=True)
+            if not ok_before:
+                raise ValueError(msg_before)
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        entered = True
+        yield state
+    finally:
+        try:
+            if entered:
+                ok_check, _restored, msg_check = verify_base_worktree(base_dir, base_sha, managed=False)
+                if not ok_check:
+                    state["drifted_after"] = msg_check or f"Base worktree {base_dir} changed during replay."
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    ok_after, restored_after, msg_after = verify_base_worktree(base_dir, base_sha, managed=True)
+                    if not ok_after or restored_after:
+                        state["drifted_after"] = (
+                            state["drifted_after"] or msg_after or f"Base worktree {base_dir} changed during replay."
+                        )
+        finally:
+            os.close(fd)
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Replay evidence for existing claims. Exit 0 if all are VERIFIED, 1 if not, 2 on a usage error.
 
@@ -1760,18 +1826,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
         _is_managed_base(state.defaults, args.mission_id, Path(recorded_base_dir))
         if uses_recorded_base and isinstance(recorded_base_dir, str) else False
     )
-    if uses_recorded_base and isinstance(recorded_base_dir, str) and isinstance(recorded_base_sha, str):
-        ok_before, _restored_before, msg_before = verify_base_worktree(
-            Path(recorded_base_dir), recorded_base_sha, managed=managed_base,
+    base_session = (
+        _base_replay_session(
+            store, args.mission_id, Path(recorded_base_dir), recorded_base_sha, managed=managed_base,
         )
-        if not ok_before:
-            raise ValueError(msg_before)
-    before_replay = {path: (git_head(Path(path)), worktree_fingerprint(Path(path)))
-                     for path in checkouts if Path(path).is_dir()}
-    tasks = [_replay_task(entry["spec"], entry["claim"]) for entry in basis]
-    reset_replay_cancel()
-    base_drifted_after: str | None = None
-    try:
+        if uses_recorded_base and isinstance(recorded_base_dir, str) and isinstance(recorded_base_sha, str)
+        else nullcontext({"drifted_after": None})
+    )
+    with base_session as base_state:
+        before_replay = {path: (git_head(Path(path)), worktree_fingerprint(Path(path)))
+                         for path in checkouts if Path(path).is_dir()}
+        tasks = [_replay_task(entry["spec"], entry["claim"]) for entry in basis]
+        reset_replay_cancel()
         with _sigterm_as_exit(kill_active_replays):
             if args.claim:
                 replays = replay_claims_parallel(tasks, max_workers=min(4, len(tasks)), env_policy=env_policy)
@@ -1779,13 +1845,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 replays = [verify_query_evidence(**tasks[0])]
             else:
                 replays = [replay_code_evidence(**tasks[0], env_policy=env_policy)]
-    finally:
-        if uses_recorded_base and isinstance(recorded_base_dir, str) and isinstance(recorded_base_sha, str):
-            ok_after, restored_after, msg_after = verify_base_worktree(
-                Path(recorded_base_dir), recorded_base_sha, managed=managed_base,
-            )
-            if not ok_after or restored_after:
-                base_drifted_after = msg_after or f"Base worktree {recorded_base_dir} changed during replay."
+    base_drifted_after = base_state["drifted_after"]
 
     # Read each checkout once after replay. Never share revisions across invocations.
     revision = cache(git_head)

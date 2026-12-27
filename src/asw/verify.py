@@ -469,15 +469,16 @@ def git_head(directory: Path) -> str | None:
     return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
 
 
-def _status_porcelain(directory: Path) -> str | None:
-    """Tracked and untracked status ignoring ignored files, or None if git fails."""
+def _status_porcelain(directory: Path, *, include_untracked: bool = True) -> str | None:
+    """Git status ignoring ignored files, or None if git fails."""
     path = Path(directory)
     if not path.is_dir():
         return None
+    untracked_mode = "--untracked-files=all" if include_untracked else "--untracked-files=no"
     try:
         done = subprocess.run(
             ["git", "-C", str(path), "-c", "core.fsmonitor=false",
-             "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+             "status", "--porcelain=v1", "-z", untracked_mode],
             capture_output=True, text=True, timeout=30, env=_git_env(),
         )
     except (OSError, subprocess.SubprocessError):
@@ -486,12 +487,12 @@ def _status_porcelain(directory: Path) -> str | None:
 
 
 def worktree_fingerprint(directory: Path) -> tuple[str | None, str | None, str | None] | None:
-    """``(head_sha, status_porcelain, diff_head_sha256)`` for detecting drift even without a HEAD move."""
+    """``(head_sha, tracked_status_porcelain, diff_head_sha256)`` for detecting drift even without a HEAD move."""
     path = Path(directory)
     if not path.is_dir():
         return None
     head = git_head(path)
-    status = _status_porcelain(path)
+    status = _status_porcelain(path, include_untracked=False)
     diff_hash: str | None = None
     if head is not None and status is not None:
         try:
@@ -517,18 +518,48 @@ def restore_command(directory: Path, sha: str) -> str:
 
 
 def verify_base_worktree(base_dir: Path, base_sha: str, *, managed: bool) -> tuple[bool, bool, str]:
-    """Ensure ``base_dir`` is clean at ``base_sha`` (leaving ignored files alone).
+    """Ensure ``base_dir`` has HEAD at ``base_sha`` and no tracked/index changes (leaving ignored files alone).
 
-    Restores only when ``managed`` is True. Returns ``(ok, restored, message)``.
+    Restores only when ``managed`` is True. Leftover untracked files in a managed base are cleaned
+    quietly without reporting ``restored=True``. Returns ``(ok, restored, message)``.
     """
     path = Path(base_dir)
     if not path.is_dir():
         return False, False, f"Base worktree does not exist: {path}"
     head = git_head(path)
-    status = _status_porcelain(path)
-    if head == base_sha and status == "":
-        return True, False, ""
+    tracked_status = _status_porcelain(path, include_untracked=False)
     cmd = restore_command(path, base_sha)
+    if head == base_sha and tracked_status == "":
+        if not managed:
+            return True, False, ""
+        full_status = _status_porcelain(path, include_untracked=True)
+        if full_status == "":
+            return True, False, ""
+        if full_status is None:
+            return (
+                False,
+                False,
+                f"Failed to check managed base worktree {path}; restore it with: {cmd}",
+            )
+        # Only untracked non-ignored files: clean quietly so they cannot affect a later replay.
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(path), "clean", "-fd"],
+                capture_output=True, text=True, timeout=60, env=_git_env(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return (
+                False,
+                False,
+                f"Failed to clean managed base worktree {path}; restore it with: {cmd}",
+            )
+        if done.returncode != 0 or _status_porcelain(path, include_untracked=True) != "":
+            return (
+                False,
+                False,
+                f"Failed to clean managed base worktree {path}; restore it with: {cmd}",
+            )
+        return True, False, ""
     if not managed:
         return (
             False,
@@ -558,7 +589,7 @@ def verify_base_worktree(base_dir: Path, base_sha: str, *, managed: bool) -> tup
             False,
             f"Failed to restore managed base worktree {path} to {base_sha[:12]}; restore it with: {cmd}",
         )
-    if git_head(path) != base_sha or _status_porcelain(path) != "":
+    if git_head(path) != base_sha or _status_porcelain(path, include_untracked=True) != "":
         return (
             False,
             False,
