@@ -513,7 +513,7 @@ def restore_command(directory: Path, sha: str) -> str:
     return (
         f"git -C {quoted} checkout --force --detach {shlex.quote(sha)} "
         f"&& git -C {quoted} reset --hard {shlex.quote(sha)} "
-        f"&& git -C {quoted} clean -fd"
+        f"&& git -C {quoted} clean -ffd"
     )
 
 
@@ -544,7 +544,7 @@ def verify_base_worktree(base_dir: Path, base_sha: str, *, managed: bool) -> tup
         # Only untracked non-ignored files: clean quietly so they cannot affect a later replay.
         try:
             done = subprocess.run(
-                ["git", "-C", str(path), "clean", "-fd"],
+                ["git", "-C", str(path), "clean", "-ffd"],
                 capture_output=True, text=True, timeout=60, env=_git_env(),
             )
         except (OSError, subprocess.SubprocessError):
@@ -571,7 +571,7 @@ def verify_base_worktree(base_dir: Path, base_sha: str, *, managed: bool) -> tup
         for git_args in (
             ("checkout", "--force", "--detach", base_sha),
             ("reset", "--hard", base_sha),
-            ("clean", "-fd"),
+            ("clean", "-ffd"),
         ):
             done = subprocess.run(
                 ["git", "-C", str(path), *git_args],
@@ -691,6 +691,21 @@ def _allowed_paths(
     return admitted
 
 
+def is_protected_path(
+    name: str,
+    before: tuple[str, str] | None = None,
+    after: tuple[str, str] | None = None,
+) -> bool:
+    """True for runner configs, ``.pth`` files, and symlinks that allowed prefixes cannot clear."""
+    return (
+        # casefold: the default macOS filesystem ignores case, and so does the import of these
+        PurePosixPath(name).name.casefold() in RUNNER_FILES
+        or name.casefold().endswith(".pth")
+        or (before is not None and before[0] == "link")
+        or (after is not None and after[0] == "link")
+    )
+
+
 def run_clean_base_g3(
     base_repo: Path,
     head_repo: Path,
@@ -760,20 +775,16 @@ def run_clean_base_g3(
             return refused(f"cannot copy listed base files: {exc}", manifest_ok=True)
 
         admitted = _allowed_paths(prefixes, base_files, head_files)
-        tampered, apply, delete = [], [], []
+        tampered, protected, apply, delete = [], [], [], []
         for name in sorted(set(base_files) | set(head_files)):
             before, after = base_files.get(name), head_files.get(name)
             if before == after:
                 continue
-            if (
-                not admitted(name)
-                # casefold: the default macOS filesystem ignores case, and so does the import of these
-                or PurePosixPath(name).name.casefold() in RUNNER_FILES
-                or name.casefold().endswith(".pth")
-                or (before is not None and before[0] == "link")
-                or (after is not None and after[0] == "link")
-            ):
+            is_protected = is_protected_path(name, before, after)
+            if not admitted(name) or is_protected:
                 tampered.append(name)
+                if is_protected:
+                    protected.append(name)
             elif after is None:
                 delete.append(name)
             else:
@@ -796,7 +807,7 @@ def run_clean_base_g3(
             code, stdout, stderr = _run(test_command, clean, timeout_s, env_policy=env_policy)
         except OSError as exc:
             return {**refused(f"test command could not start: {exc}", manifest_ok=True),
-                    "tamper_detected": tampered}
+                    "tamper_detected": tampered, "protected_paths": protected}
 
     if code is None:
         reason = f"{tests} timed out"
@@ -810,6 +821,7 @@ def run_clean_base_g3(
         "exit_code": code,
         "reason": reason,
         "tamper_detected": tampered,
+        "protected_paths": protected,
         "stdout_tail": stdout,
         "stderr_tail": stderr,
         **manifest,

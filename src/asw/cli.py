@@ -144,8 +144,8 @@ DEFAULT_SESSION = "agent-swarm"
 EXIT_OK, EXIT_GATE_BLOCKED, EXIT_ERROR = 0, 1, 2
 BUNDLE_PIN = "held_out_bundle_sha256"
 G3_PERSISTED = (
-    "passed", "exit_code", "reason", "tamper_detected", "manifest_ok", "manifest_sha256", "held_out_bundle",
-    "base_sha", "head_sha",
+    "passed", "exit_code", "reason", "tamper_detected", "protected_paths", "manifest_ok", "manifest_sha256",
+    "held_out_bundle", "base_sha", "head_sha",
 )
 
 
@@ -1431,28 +1431,46 @@ def _try_finish(args: argparse.Namespace, store: LedgerStore, state: MissionStat
         recorded_base_sha = defaults.get("base_sha")
         base_path = Path(settings["base"])
         base_drift_reason = None
-        if (isinstance(recorded_base_dir, str) and recorded_base_dir
-                and isinstance(recorded_base_sha, str) and recorded_base_sha
-                and base_path.resolve() == Path(recorded_base_dir).resolve()):
-            managed = _is_managed_base(defaults, args.mission_id, base_path)
-            ok, _restored, msg = verify_base_worktree(base_path, recorded_base_sha, managed=managed)
-            if not ok:
-                base_drift_reason = msg
-        if base_drift_reason is not None:
-            g3 = {"passed": False, "status": "FAIL", "reason": redact_text(base_drift_reason),
-                  "tamper_detected": [], "exit_code": None}
-        else:
-            full = run_clean_base_g3(
-                base_path, Path(settings["head"]),
-                Path(settings["bundle"]) if settings["bundle"] else None, settings["command"],
-                g1_result=g1, timeout_s=settings["timeout"], expected_manifest_sha256=pin,
-                allowed_diff_prefixes=settings["prefixes"], env_policy=env_policy,
+        use_recorded_base = (
+            isinstance(recorded_base_dir, str) and recorded_base_dir
+            and isinstance(recorded_base_sha, str) and recorded_base_sha
+            and base_path.resolve() == Path(recorded_base_dir).resolve()
+        )
+        managed_base = _is_managed_base(defaults, args.mission_id, base_path) if use_recorded_base else False
+        # Share the base replay lock so G3 never cleans or copies a managed base out from under `asw verify`.
+        base_lock = (
+            exclusive(
+                _mission_dir(store, args.mission_id) / ".worktree-base-replay.lock",
+                "A replay is running on the base worktree; try Finish again when it finishes.",
+                wait=False,
             )
-            g3, _ = redact_data({key: full[key] for key in G3_PERSISTED if key in full})
-            g3_output = {"g3_output": {  # test output comes from worker code: untrusted
-                name: wrap_untrusted_output(redact_text(full[name]))
-                for name in ("stdout_tail", "stderr_tail") if full.get(name)
-            }}
+            if managed_base
+            else nullcontext()
+        )
+        try:
+            with base_lock:
+                if use_recorded_base:
+                    ok, _restored, msg = verify_base_worktree(base_path, recorded_base_sha, managed=managed_base)
+                    if not ok:
+                        base_drift_reason = msg
+                if base_drift_reason is not None:
+                    g3 = {"passed": False, "status": "FAIL", "reason": redact_text(base_drift_reason),
+                          "tamper_detected": [], "exit_code": None}
+                else:
+                    full = run_clean_base_g3(
+                        base_path, Path(settings["head"]),
+                        Path(settings["bundle"]) if settings["bundle"] else None, settings["command"],
+                        g1_result=g1, timeout_s=settings["timeout"], expected_manifest_sha256=pin,
+                        allowed_diff_prefixes=settings["prefixes"], env_policy=env_policy,
+                    )
+                    g3, _ = redact_data({key: full[key] for key in G3_PERSISTED if key in full})
+                    g3_output = {"g3_output": {  # test output comes from worker code: untrusted
+                        name: wrap_untrusted_output(redact_text(full[name]))
+                        for name in ("stdout_tail", "stderr_tail") if full.get(name)
+                    }}
+        except RuntimeError as exc:
+            g3 = {"passed": False, "status": "FAIL", "reason": redact_text(str(exc)),
+                  "tamper_detected": [], "exit_code": None}
     gates = evaluate_gates(  # G1 again: G3 may have taken minutes
         state, recorded_processes(events), replayed=replayed_claims(events), g3_result=g3,
         herdr_roles=herdr_roles(),

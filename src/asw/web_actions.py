@@ -1089,6 +1089,121 @@ def _supersede_ancestors(
         ))
 
 
+def _latest_completion_claims(ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    """Valid claim dicts from the worker's latest completion, matching ``cli._revision_chain_ok``."""
+    complete_ev = ctx.get("complete_ev")
+    result = complete_ev.payload.get("result") if complete_ev is not None and isinstance(complete_ev.payload, dict) else None
+    raw = result.get("claims", []) if isinstance(result, dict) else []
+    return [c for c in raw if isinstance(c, dict) and isinstance(c.get("claim_id"), str)]
+
+
+def _validate_claim_commands(
+    worker_claims: dict[str, tuple[str, Any]],
+    replayed: set[str],
+    claim_commands: dict[str, Any],
+    clean: Callable[[Any], str],
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    normalized: dict[str, str] = {}
+    for cid, cmd in claim_commands.items():
+        if not isinstance(cid, str) or not isinstance(cmd, str) or "\0" in cmd:
+            raise ValueError("claim_commands must map claim IDs to command strings.")
+        if cid not in worker_claims:
+            raise ValueError(f"Unknown claim: {cid}")
+        key, _ = worker_claims[cid]
+        if key in replayed:
+            raise ValueError(f"Claim {cid} is already verified.")
+        if not cmd.strip():
+            raise ValueError(f"Enter a valid command for claim {cid}.")
+        normalized[cid] = cmd
+    redacted_failed: list[dict[str, str]] = []
+    for cid in sorted(normalized):
+        cmd = normalized[cid]
+        _, claim = worker_claims[cid]
+        raw_cmd = claim.evidence.command if claim.evidence is not None else None
+        if _command_redacted(cmd, raw_cmd, clean):
+            redacted_failed.append({
+                "id": cid,
+                "reason": "Command was changed by redaction; run a manual replay before approving.",
+            })
+        elif command_has_secret(cmd):
+            redacted_failed.append({
+                "id": cid,
+                "reason": "Command appears to contain a secret; run a manual replay instead.",
+            })
+    return normalized, redacted_failed
+
+
+def _replay_claim_commands(
+    root: Path,
+    mission: str,
+    role: str,
+    state: Any,
+    ctx: dict[str, Any],
+    work_dir: Path | None,
+    has_worktree: bool,
+    proved_clean: tuple[str, str] | None,
+    normalized_commands: dict[str, str],
+) -> tuple[int, dict[str, Any]]:
+    managed_wt = (
+        has_worktree
+        and proved_clean is not None
+        and work_dir is not None
+        and _is_managed_worktree(state.defaults, mission, ctx["details"], work_dir)
+    )
+    claim_ids_sorted = sorted(normalized_commands)
+    claim_timeout = _claim_timeout(state)
+    timeout = _verify_timeout(state, len(claim_ids_sorted))
+    claim_flags = [
+        f"--claim={json.dumps({'role': role, 'claim_id': cid, 'command': normalized_commands[cid]})}"
+        for cid in claim_ids_sorted
+    ]
+    try:
+        rc, body = _run_json(
+            _command(root, mission, "verify", "--timeout", str(claim_timeout), *claim_flags),
+            timeout=timeout,
+        )
+    except ValueError as exc:
+        message = redact_text(str(exc))
+        if any(marker in message.lower() for marker in ("claim changed", "checkout changed", "worker changed")):
+            raise ActionError(message, status=409) from exc
+        return 422, {
+            "error": message,
+            "failed_claims": [{"id": cid, "reason": message} for cid in claim_ids_sorted],
+        }
+    finally:
+        # Only reset/clean a managed worker worktree this request proved clean, and never -ff (nested repo may be work).
+        if (
+            managed_wt
+            and proved_clean is not None
+            and work_dir is not None
+            and work_dir.is_dir()
+            and not work_dir.is_symlink()
+        ):
+            clean_branch, clean_head = proved_clean
+            if (
+                _git_text(work_dir, "rev-parse", "--verify", "--quiet", "HEAD") == clean_head
+                and _git_text(work_dir, "symbolic-ref", "--quiet", "HEAD") == clean_branch
+            ):
+                _git_proc(work_dir, "reset", "--hard", clean_head)
+                _git_proc(work_dir, "clean", "-fd")
+    if rc != 0:
+        failed_claims = []
+        for entry in body.get("results", []) if isinstance(body.get("results"), list) else []:
+            if not isinstance(entry, dict):
+                continue
+            replay = entry.get("replay") if isinstance(entry.get("replay"), dict) else {}
+            if replay.get("verdict") != "VERIFIED":
+                failed_claims.append({
+                    "id": redact_text(str(entry.get("claim_id", ""))),
+                    "reason": redact_text(str(replay.get("reason") or "Replay failed.")),
+                })
+        if not failed_claims:
+            reason = redact_text(str(body.get("message") or "Replay failed."))
+            failed_claims = [{"id": cid, "reason": reason} for cid in claim_ids_sorted]
+        return 422, {"error": "One or more claims failed replay.", "failed_claims": failed_claims}
+    return 200, {"verified_ids": claim_ids_sorted}
+
+
 def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     mission = validate_mission_id(_field(data, "mission"))
     role = validate_role(_field(data, "role"))
@@ -1145,6 +1260,13 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     project = project_dir(root)
     base_sha = state.defaults.get("base_sha") if isinstance(state.defaults.get("base_sha"), str) else None
     branch_status = _branch_status(project, base_sha, state.workers[role], clean)
+    worker_claims = {cid: (key, claim) for key, cid, claim in ctx["claims"]}
+    raw_branch = ctx["details"].get("branch")
+    branch_ref = _branch_ref(raw_branch)
+    work_dir_raw = ctx["details"].get("work_dir")
+    work_dir = Path(work_dir_raw) if isinstance(work_dir_raw, str) and work_dir_raw else None
+    has_worktree = branch_ref is not None and work_dir is not None and work_dir.is_dir()
+
     has_decision, is_approved = _decision_settlement(ctx, state)
     if has_decision:
         if not is_approved:
@@ -1152,11 +1274,70 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
         pending_supersede = _un_superseded_ancestors(events, state, role, superseded)
         if not pending_supersede:
             raise ActionError(f"Worker {role} is already approved.", status=409)
-        _supersede_ancestors(root, mission, role, why, pending_supersede)
+        rev_claims = _latest_completion_claims(ctx)
+        if not rev_claims:
+            raise ActionError(
+                f"Revision {role} is already approved with no claims, so it cannot supersede earlier claims. "
+                "Replay or resolve the earlier revision's claims, or record a changes_requested decision "
+                "and spawn a new revision from the CLI.",
+                status=409,
+            )
+        unreplayed = sorted(
+            c["claim_id"] for c in rev_claims
+            if c.get("verdict") == "VERIFIED"
+            and claim_key(role, c["claim_id"]) not in replayed
+            and claim_key(role, c["claim_id"]) not in superseded
+        )
+        verified_retry: list[str] = []
+        if unreplayed:
+            if not claim_commands:
+                raise ActionError(
+                    f"Revision {role} is already approved, but cannot supersede earlier claims until these "
+                    f"VERIFIED claims are replayed ({', '.join(unreplayed)}). Give each claim a command "
+                    "and approve again, or run `asw verify`.",
+                    status=409,
+                )
+            if expected_launch != ctx["launch"]:
+                raise ActionError("Worker launch changed; refresh and try again.", status=409)
+            normalized_retry, redacted_retry = _validate_claim_commands(
+                worker_claims, replayed, claim_commands, clean,
+            )
+            missing_retry = [cid for cid in unreplayed if cid not in normalized_retry]
+            if missing_retry:
+                raise ActionError(
+                    f"Revision {role} needs a replay command for these VERIFIED claims before superseding: "
+                    f"{', '.join(missing_retry)}. Give each claim a command and approve again, or run `asw verify`.",
+                    status=409,
+                )
+            if redacted_retry:
+                return 422, {
+                    "error": "A displayed command was changed by redaction and needs a manual replay.",
+                    "failed_claims": redacted_retry,
+                }
+            proved_clean_retry: tuple[str, str] | None = None
+            if has_worktree and branch_status is not None and branch_status["head_sha"] is not None:
+                _check_worktree_for_replay(
+                    work_dir, branch_ref, branch_status["head_sha"], role, accept_ignored=accept_ignored,
+                )
+                proved_clean_retry = (branch_ref, branch_status["head_sha"])
+            elif has_worktree and _worktree_dirty_status(work_dir, role):
+                raise ActionError(f"Worker worktree for {role} has uncommitted changes.", status=409)
+            rc_retry, body_retry = _replay_claim_commands(
+                root, mission, role, state, ctx, work_dir, has_worktree, proved_clean_retry, normalized_retry,
+            )
+            if rc_retry != 200:
+                return rc_retry, body_retry
+            verified_retry = body_retry["verified_ids"]
+            events = store.events(mission)
+            state = cli._known_state(mission, events)
+            superseded = evaluate_claims(events)["superseded_keys"]
+            pending_supersede = _un_superseded_ancestors(events, state, role, superseded)
+        if pending_supersede:
+            _supersede_ancestors(root, mission, role, why, pending_supersede)
         return 200, {
             "ok": True,
             "merged_sha": None,
-            "verified": [],
+            "verified": verified_retry,
             "skipped_claims": [],
             "resolved": [],
         }
@@ -1184,19 +1365,9 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
     elif expected_head_sha != head_sha:
         raise ActionError("Worker branch changed; refresh and try again.", status=409)
 
-    worker_claims = {cid: (key, claim) for key, cid, claim in ctx["claims"]}
-    normalized_commands: dict[str, str] = {}
-    for cid, cmd in claim_commands.items():
-        if not isinstance(cid, str) or not isinstance(cmd, str) or "\0" in cmd:
-            raise ValueError("claim_commands must map claim IDs to command strings.")
-        if cid not in worker_claims:
-            raise ValueError(f"Unknown claim: {cid}")
-        key, _ = worker_claims[cid]
-        if key in replayed:
-            raise ValueError(f"Claim {cid} is already verified.")
-        if not cmd.strip():
-            raise ValueError(f"Enter a valid command for claim {cid}.")
-        normalized_commands[cid] = cmd
+    normalized_commands, redacted_failed = _validate_claim_commands(
+        worker_claims, replayed, claim_commands, clean,
+    )
 
     skipped_claims: list[str] = []
     for key, cid, claim in ctx["claims"]:
@@ -1212,37 +1383,33 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
         elif cid not in normalized_commands:
             skipped_claims.append(cid)
 
-    redacted_failed: list[dict[str, str]] = []
-    for cid in sorted(normalized_commands):
-        cmd = normalized_commands[cid]
-        _, claim = worker_claims[cid]
-        raw_cmd = claim.evidence.command if claim.evidence is not None else None
-        if _command_redacted(cmd, raw_cmd, clean):
-            redacted_failed.append({
-                "id": cid,
-                "reason": "Command was changed by redaction; run a manual replay before approving.",
-            })
-        elif command_has_secret(cmd):
-            redacted_failed.append({
-                "id": cid,
-                "reason": "Command appears to contain a secret; run a manual replay instead.",
-            })
+    if _un_superseded_ancestors(events, state, role, superseded):
+        rev_claims = _latest_completion_claims(ctx)
+        if not rev_claims:
+            raise ActionError(
+                f"Revision {role} has no claims to supersede earlier claims; "
+                "give a claim a command or request changes.",
+                status=409,
+            )
+        if skipped_claims:
+            raise ActionError(
+                f"Revision {role} has VERIFIED claims without a command ({', '.join(skipped_claims)}), "
+                "so it cannot supersede earlier claims; give the claim a command, or request changes.",
+                status=409,
+            )
+
     if redacted_failed:
         return 422, {
             "error": "A displayed command was changed by redaction and needs a manual replay.",
             "failed_claims": redacted_failed,
         }
 
-    raw_branch = ctx["details"].get("branch")
-    branch_ref = _branch_ref(raw_branch)
-    work_dir_raw = ctx["details"].get("work_dir")
-    work_dir = Path(work_dir_raw) if isinstance(work_dir_raw, str) and work_dir_raw else None
     needs_merge = (
         branch_status is not None and not branch_status["merged"] and deleted_merged_sha is None
     )
     if target_branch_given and expected_target_branch is None and needs_merge and saved_target_branch is not None:
         raise ActionError("Target branch changed; refresh and try again.", status=409)
-    has_worktree = branch_ref is not None and work_dir is not None and work_dir.is_dir()
+    proved_clean: tuple[str, str] | None = None
     if needs_merge:
         if branch_ref is None or head_sha is None:
             raise ActionError("The recorded worker branch is missing or invalid.", status=409)
@@ -1251,6 +1418,7 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
         if work_dir is None:
             raise ActionError(f"Worker worktree for {role} is missing.", status=409)
         _check_worktree_for_replay(work_dir, branch_ref, head_sha, role, accept_ignored=accept_ignored)
+        proved_clean = (branch_ref, head_sha)
         if saved_target_branch is None:
             raise ActionError("Cannot merge into a detached HEAD. Check out a branch first.", status=409)
         target_ref = f"refs/heads/{saved_target_branch}"
@@ -1279,53 +1447,18 @@ def _approve_action(root: Path, data: dict) -> tuple[int, dict]:
         _check_worktree_for_replay(
             work_dir, branch_ref, branch_status["head_sha"], role, accept_ignored=accept_ignored,
         )
+        proved_clean = (branch_ref, branch_status["head_sha"])
+    elif has_worktree and _worktree_dirty_status(work_dir, role):
+        raise ActionError(f"Worker worktree for {role} has uncommitted changes.", status=409)
 
     verified_ids: list[str] = []
     if normalized_commands:
-        managed_wt = (
-            has_worktree
-            and work_dir is not None
-            and _is_managed_worktree(state.defaults, mission, ctx["details"], work_dir)
+        rc_replay, body_replay = _replay_claim_commands(
+            root, mission, role, state, ctx, work_dir, has_worktree, proved_clean, normalized_commands,
         )
-        claim_ids_sorted = sorted(normalized_commands)
-        claim_timeout = _claim_timeout(state)
-        timeout = _verify_timeout(state, len(claim_ids_sorted))
-        claim_flags = [
-            f"--claim={json.dumps({'role': role, 'claim_id': cid, 'command': normalized_commands[cid]})}"
-            for cid in claim_ids_sorted
-        ]
-        try:
-            rc, body = _run_json(
-                _command(root, mission, "verify", "--timeout", str(claim_timeout), *claim_flags),
-                timeout=timeout,
-            )
-        except ValueError as exc:
-            message = redact_text(str(exc))
-            if any(marker in message.lower() for marker in ("claim changed", "checkout changed", "worker changed")):
-                raise ActionError(message, status=409) from exc
-            return 422, {
-                "error": message,
-                "failed_claims": [{"id": cid, "reason": message} for cid in claim_ids_sorted],
-            }
-        finally:
-            if managed_wt and work_dir is not None and work_dir.is_dir() and not work_dir.is_symlink():
-                _git_proc(work_dir, "clean", "-fd")
-        if rc != 0:
-            failed_claims = []
-            for entry in body.get("results", []) if isinstance(body.get("results"), list) else []:
-                if not isinstance(entry, dict):
-                    continue
-                replay = entry.get("replay") if isinstance(entry.get("replay"), dict) else {}
-                if replay.get("verdict") != "VERIFIED":
-                    failed_claims.append({
-                        "id": redact_text(str(entry.get("claim_id", ""))),
-                        "reason": redact_text(str(replay.get("reason") or "Replay failed.")),
-                    })
-            if not failed_claims:
-                reason = redact_text(str(body.get("message") or "Replay failed."))
-                failed_claims = [{"id": cid, "reason": reason} for cid in claim_ids_sorted]
-            return 422, {"error": "One or more claims failed replay.", "failed_claims": failed_claims}
-        verified_ids = claim_ids_sorted
+        if rc_replay != 200:
+            return rc_replay, body_replay
+        verified_ids = body_replay["verified_ids"]
 
     # Re-check staleness after replay before mutating the checked-out branch.
     events = store.events(mission)
@@ -1771,14 +1904,29 @@ def _short_finish_result(body: dict[str, Any], gates: dict[str, Any]) -> tuple[d
     return short_body, short_gates
 
 
-def _finish_blockers(gates: dict[str, Any]) -> tuple[list[str], list[str]]:
+def _finish_blockers(gates: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    from asw.verify import is_protected_path
+
     blockers: list[str] = []
     g3 = gates.get("G3") if isinstance(gates.get("G3"), dict) else {}
     raw_tamper = g3.get("tamper_detected")
-    outside_paths = (
-        [redact_text(p) for p in raw_tamper if isinstance(p, str)]
-        if isinstance(raw_tamper, list) else []
+    raw_protected = g3.get("protected_paths")
+    protected_set = (
+        {p for p in raw_protected if isinstance(p, str)}
+        if isinstance(raw_protected, list) else set()
     )
+    if isinstance(raw_tamper, list):
+        protected_paths = [
+            redact_text(p) for p in raw_tamper
+            if isinstance(p, str) and (p in protected_set or is_protected_path(p))
+        ]
+        outside_paths = [
+            redact_text(p) for p in raw_tamper
+            if isinstance(p, str) and p not in protected_set and not is_protected_path(p)
+        ]
+    else:
+        protected_paths = [redact_text(p) for p in sorted(protected_set)]
+        outside_paths = []
     for name in sorted(gates):
         gate = gates.get(name)
         if not isinstance(gate, dict) or gate.get("passed") is True:
@@ -1807,18 +1955,26 @@ def _finish_blockers(gates: dict[str, Any]) -> tuple[list[str], list[str]]:
             blockers.append(f"G2: {detail.capitalize()}." if detail else "G2: Checklist or claims gate did not pass.")
         elif name == "G3":
             exit_code = g3.get("exit_code")
-            if outside_paths:
-                listed = ", ".join(outside_paths[:10])
-                if exit_code == 0:
+            if outside_paths or protected_paths:
+                if outside_paths:
+                    listed = ", ".join(outside_paths[:10])
+                    if exit_code == 0:
+                        blockers.append(
+                            f"G3: Tests passed, but changed files are outside the allowed paths: {listed}."
+                        )
+                    elif exit_code is not None:
+                        blockers.append(
+                            f"G3: Tests failed (exit {exit_code}), and changed files are outside the allowed paths: {listed}."
+                        )
+                    else:
+                        blockers.append(f"G3: Changed files are outside the allowed paths: {listed}.")
+                elif exit_code is not None and exit_code != 0:
+                    blockers.append(f"G3: Tests failed (exit {exit_code}).")
+                if protected_paths:
+                    listed_protected = ", ".join(protected_paths[:10])
                     blockers.append(
-                        f"G3: Tests passed, but changed files are outside the allowed paths: {listed}."
+                        f"G3: Protected files cannot be allowed with a path override: {listed_protected}."
                     )
-                elif exit_code is not None:
-                    blockers.append(
-                        f"G3: Tests failed (exit {exit_code}), and changed files are outside the allowed paths: {listed}."
-                    )
-                else:
-                    blockers.append(f"G3: Changed files are outside the allowed paths: {listed}.")
             else:
                 reason = redact_text(str(g3.get("reason") or "")).strip().rstrip(".")
                 blockers.append(f"G3: {reason}." if reason else "G3: Test gate did not pass.")
@@ -1832,7 +1988,7 @@ def _finish_blockers(gates: dict[str, Any]) -> tuple[list[str], list[str]]:
         else:
             reason = redact_text(str(gate.get("reason") or "")).strip().rstrip(".")
             blockers.append(f"{name}: {reason}." if reason else f"{name}: Gate did not pass.")
-    return blockers, outside_paths
+    return blockers, outside_paths, protected_paths
 
 
 def _finish_action(root: Path, data: dict) -> tuple[int, dict]:
@@ -1861,17 +2017,18 @@ def _finish_action(root: Path, data: dict) -> tuple[int, dict]:
         )
     except ValueError as exc:
         msg = redact_text(str(exc))
-        return 422, {"error": msg, "gates": {}, "blockers": [msg], "outside_paths": []}
+        return 422, {"error": msg, "gates": {}, "blockers": [msg], "outside_paths": [], "protected_paths": []}
     raw_gates = body.get("gate_results") if isinstance(body.get("gate_results"), dict) else {}
     short_body, gates = _short_finish_result(body, raw_gates)
     if rc != 0:
-        blockers, outside_paths = _finish_blockers(gates)
+        blockers, outside_paths, protected_paths = _finish_blockers(gates)
         msg = body.get("message") or (blockers[0] if blockers else "One or more finish gates did not pass.")
         return 422, {
             "error": redact_text(str(msg)),
             "gates": gates,
             "blockers": blockers,
             "outside_paths": outside_paths,
+            "protected_paths": protected_paths,
         }
     try:
         _stop_lead(root, mission)
