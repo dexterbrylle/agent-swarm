@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
-from asw.redact import REDACTED_SECRET, refuse_secret
+from asw.redact import REDACTED_SECRET, redact_text, refuse_secret
 from asw.schema import (
     ClaimRecord,
     ClaimVerdict,
@@ -208,6 +208,10 @@ class ActiveClaim:
     raw_evidence: Any = None
     checked: bool = False  # a well-formed verification of this generation exists
     verified_seq: int | None = None  # the valid VERIFIED verification that currently stands
+    superseded: bool = False
+    superseded_by: str | None = None
+    superseded_reason: str | None = None
+    superseded_seq: int | None = None
 
 
 class ClaimLedger:
@@ -232,6 +236,8 @@ class ClaimLedger:
             self._complete(event.role, _claims_of(payload), event.seq, event_time(event) is not None)
         elif event.event_type is EventType.CLAIM_VERIFIED:
             self._verify(event.role, payload, event.seq, event_time(event) is not None)
+        elif event.event_type is EventType.CLAIM_SUPERSEDED and event.role:
+            self._supersede(event.role, payload, event.seq)
 
     def _complete(self, role: str, claims: list[dict[str, Any]], seq: int, dated: bool) -> None:
         for pair in [pair for pair in self.active if pair[0] == role]:
@@ -255,7 +261,7 @@ class ClaimLedger:
             self.invalid += 1
             return
         claim = self.active.get((role, claim_id))
-        if claim is None:
+        if claim is None or claim.superseded:
             self.orphaned += 1
             return
         verdict, evidence = payload.get("verdict"), payload.get("evidence")
@@ -278,6 +284,31 @@ class ClaimLedger:
             claim.verdict = (ClaimVerdict.VERIFIED if claim.reported == ClaimVerdict.VERIFIED.value
                              else ClaimVerdict.INCONCLUSIVE).value
 
+    def _supersede(self, role: str, payload: dict[str, Any], seq: int) -> None:
+        by_role = payload.get("by") if isinstance(payload.get("by"), str) else None
+        why = redact_text(str(payload.get("why", "")))
+        for (owner, _), claim in self.active.items():
+            if owner == role and claim.generation < seq:
+                claim.superseded = True
+                claim.superseded_by = by_role
+                claim.superseded_reason = why
+                claim.superseded_seq = seq
+
+    def superseded_records(self) -> list[dict[str, Any]]:
+        """The currently active claims retired by ``CLAIM_SUPERSEDED``, with reason."""
+        return [
+            {
+                "role": role,
+                "claim_id": claim.claim_id,
+                "by": claim.superseded_by,
+                "why": claim.superseded_reason or "",
+                "generation": claim.generation,
+                "seq": claim.superseded_seq,
+            }
+            for (role, _), claim in sorted(self.active.items())
+            if claim.superseded
+        ]
+
     def records(self) -> dict[str, ClaimRecord]:
         """The active claims as the fold reports them."""
         return {
@@ -292,9 +323,10 @@ class ClaimLedger:
         """Whether ``claim_id`` (of ``role``, if given) stands verified by an event after ``seq``."""
         if role is not None:
             claim = self.active.get((role, claim_id))
-            return claim is not None and claim.verified_seq is not None and claim.verified_seq > seq
+            return (claim is not None and not claim.superseded
+                    and claim.verified_seq is not None and claim.verified_seq > seq)
         return any(
-            claim.verified_seq is not None and claim.verified_seq > seq
+            not claim.superseded and claim.verified_seq is not None and claim.verified_seq > seq
             for (_, name), claim in self.active.items()
             if name == claim_id
         )
@@ -321,11 +353,22 @@ def evaluate_claims(
     }
     unresolved: list[dict[str, Any]] = []
     replayed_keys: set[str] = set()
+    superseded_keys: set[str] = set()
+    superseded_list: list[dict[str, Any]] = []
     claim_generations: dict[str, int] = {}
 
     for (role, cid), claim in sorted(ledger.active.items()):
         key = claim_key(role, cid)
         claim_generations[key] = claim.generation
+        if claim.superseded:
+            superseded_keys.add(key)
+            superseded_list.append({
+                "role": format_role(role),
+                "claim_id": format_claim(cid),
+                "by": format_role(claim.superseded_by) if claim.superseded_by else None,
+                "why": redact_text(claim.superseded_reason or ""),
+            })
+            continue
         if claim.verified_seq is not None:
             counts["independently_verified"] += 1
             replayed_keys.add(key)
@@ -335,11 +378,13 @@ def evaluate_claims(
             counts["not_verified" if claim.verdict == ClaimVerdict.NOT_VERIFIED.value else "inconclusive"] += 1
             unresolved.append({"role": format_role(role), "claim_id": format_claim(cid), "verdict": claim.verdict})
 
-    total = len(ledger.active)
+    total = len(ledger.active) - len(superseded_keys)
     pct = min(100.0, max(0.0, round(100.0 * counts["independently_verified"] / total, 1))) if total else None
     coverage = {
         "claims_total": total,
         **counts,
+        "superseded": len(superseded_keys),
+        "superseded_claims": superseded_list[:LIST_CAP],
         "invalid_verification_events": ledger.invalid,
         "orphaned_verification_events": ledger.orphaned,
         "invalid_or_orphaned_verification_events": ledger.invalid + ledger.orphaned,
@@ -353,6 +398,7 @@ def evaluate_claims(
     return {
         "coverage": coverage,
         "replayed_keys": replayed_keys,
+        "superseded_keys": superseded_keys,
         "claim_generations": claim_generations,
     }
 
@@ -374,20 +420,40 @@ def replayed_claims(events: Iterable[LedgerEvent]) -> set[str]:
     return evaluate_claims(events)["replayed_keys"]
 
 
+def superseded_claims(events: Iterable[LedgerEvent]) -> set[str]:
+    """Claim keys retired by a ``CLAIM_SUPERSEDED`` event after their latest completion."""
+    return evaluate_claims(events)["superseded_keys"]
+
+
 def claim_generations(events: Iterable[LedgerEvent]) -> dict[str, int]:
     """Map ``claim_key(role, claim_id)`` -> ``seq`` of the WORKER_COMPLETE that produced it."""
     return evaluate_claims(events)["claim_generations"]
 
 
-def evaluate_g4_evidence(state: MissionState, *, replayed: set[str] | None = None) -> dict[str, Any]:
+def evaluate_g4_evidence(
+    state: MissionState,
+    *,
+    replayed: set[str] | None = None,
+    superseded: set[str] | None = None,
+) -> dict[str, Any]:
     """Every VERIFIED claim needs valid evidence matching the shared validator.
 
     With ``replayed`` (from ``replayed_claims``), the evidence must also come from a valid,
     current-generation ``CLAIM_VERIFIED`` event: a worker's own report is not enough.
+    Superseded claims are ignored.
     """
+    retired = (
+        superseded if superseded is not None
+        else {
+            claim_key(entry["role"], entry["claim_id"])
+            for entry in getattr(state, "superseded_claims", ())
+            if isinstance(entry, dict) and isinstance(entry.get("role"), str)
+            and isinstance(entry.get("claim_id"), str)
+        }
+    )
     unverified: list[str] = []
     for key, claim in state.claims.items():
-        if claim.verdict is not ClaimVerdict.VERIFIED:
+        if key in retired or claim.verdict is not ClaimVerdict.VERIFIED:
             continue
         ok, _ = validate_evidence(claim.evidence, claim.verdict, require_explicit_exit_code=False)
         if not ok or (replayed is not None and key not in replayed):

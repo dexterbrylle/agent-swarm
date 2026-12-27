@@ -17,6 +17,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -73,6 +74,28 @@ def _clean_env(env_policy: EnvPolicy | None = None) -> dict[str, str]:
     return env
 
 
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PGIDS: set[int] = set()
+_SHUTTING_DOWN = threading.Event()
+
+
+def reset_replay_cancel() -> None:
+    """Clear cancellation state before starting a replay batch."""
+    _SHUTTING_DOWN.clear()
+
+
+def kill_active_replays() -> None:
+    """Kill every running replay process group (safe to call from a SIGTERM handler)."""
+    _SHUTTING_DOWN.set()
+    with _ACTIVE_LOCK:
+        pgids = list(_ACTIVE_PGIDS)
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
 def _run(
     command: list[str] | str,
     cwd: Path,
@@ -81,6 +104,8 @@ def _run(
     env_policy: EnvPolicy | None = None,
 ) -> tuple[int | None, str, str]:
     """``(exit code or None on timeout, stdout tail, stderr tail)``; no process survives."""
+    if _SHUTTING_DOWN.is_set():
+        return None, "", ""
 
     # Files, not pipes: a leftover grandchild holding a pipe would block the read.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -88,17 +113,31 @@ def _run(
             command, shell=isinstance(command, str), cwd=cwd, env=_clean_env(env_policy),
             stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
         )
+        with _ACTIVE_LOCK:
+            _ACTIVE_PGIDS.add(proc.pid)
         try:
-            code: int | None = proc.wait(timeout=timeout_s)
+            if _SHUTTING_DOWN.is_set():
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                proc.wait()
+                code: int | None = None
+            else:
+                code = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             code = None
         finally:
-            if proc.returncode is None or is_group_alive(proc.pid):
-                try:  # our own new session, so this reaches the shell and everything under it
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                proc.wait()
+            try:
+                if proc.returncode is None or is_group_alive(proc.pid):
+                    try:  # our own new session, so this reaches the shell and everything under it
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    proc.wait()
+            finally:
+                with _ACTIVE_LOCK:
+                    _ACTIVE_PGIDS.discard(proc.pid)
         return code, sanitized_tail(out, TAIL_CHARS), sanitized_tail(err, TAIL_CHARS)
 
 

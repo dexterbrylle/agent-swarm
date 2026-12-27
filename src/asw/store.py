@@ -733,7 +733,7 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                     result=payload.get("result", ""),
                 )
             )
-        elif kind in (EventType.CLAIM_VERIFIED, EventType.CHECKLIST_RESOLVED):
+        elif kind in (EventType.CLAIM_VERIFIED, EventType.CLAIM_SUPERSEDED, EventType.CHECKLIST_RESOLVED):
             pass  # applied above
         elif kind is EventType.MISSION_FINISH:
             if event_time(event) is not None:
@@ -775,6 +775,7 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
                 if worker["state"] != WorkerRunState.COMPLETED.value:  # cleaning up does not undo a completion
                     worker["state"] = WorkerRunState.REAPED.value
     state.claims = claims.records()
+    state.superseded_claims = claims.superseded_records()
     state.checklist = copy.deepcopy(checklist.rows(claims))
     for role, (cost, tokens) in effective_spend_by_role(ordered).items():
         state.workers[role]["cost_usd"], state.workers[role]["tokens_used"] = cost, tokens
@@ -904,8 +905,15 @@ def unfilled_checklist(state: MissionState) -> list[dict[str, Any]]:
 
 
 def inconclusive_claims(state: MissionState) -> list[str]:
+    retired = {
+        claim_key(entry["role"], entry["claim_id"])
+        for entry in getattr(state, "superseded_claims", ())
+        if isinstance(entry, dict) and isinstance(entry.get("role"), str)
+        and isinstance(entry.get("claim_id"), str)
+    }
     return sorted(
-        key for key, claim in state.claims.items() if claim.verdict is ClaimVerdict.INCONCLUSIVE
+        key for key, claim in state.claims.items()
+        if key not in retired and claim.verdict is ClaimVerdict.INCONCLUSIVE
     )
 
 
