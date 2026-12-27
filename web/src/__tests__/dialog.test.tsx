@@ -1,6 +1,7 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { DiffDrawer } from "../components/DiffDrawer";
 import { NewSwarmDialog } from "../components/NewSwarmDialog";
 import { makeOptionsFixture, makeSetupFixture } from "./fixtures";
 
@@ -48,6 +49,8 @@ describe("NewSwarmDialog", () => {
     const codexReason = screen.getByText(/codex sandbox denies network to child processes/i);
     expect(codexReason).toBeInTheDocument();
     expect(codexReason.className).not.toContain("text-amber");
+    expect(codexReason.className).toContain("lead-option-reason");
+    expect(codexReason.textContent).toMatch(/^Unavailable/);
 
     // Switch to pi lead
     await user.click(screen.getByRole("button", { name: /\bpi\b/i }));
@@ -105,7 +108,7 @@ describe("NewSwarmDialog", () => {
       />,
     );
 
-    await user.click(screen.getByRole("tab", { name: /custom wave/i }));
+    await user.click(screen.getByRole("button", { name: /custom wave/i }));
 
     // Wave tab also shows real default_budget placeholders and confirmation text (non-amber)
     const waveConfirmBanner = screen.getByText(/launching confirms this mission/i).closest(".banner")!;
@@ -186,7 +189,7 @@ describe("NewSwarmDialog", () => {
       />,
     );
 
-    await user.click(screen.getByRole("tab", { name: /custom wave/i }));
+    await user.click(screen.getByRole("button", { name: /custom wave/i }));
 
     // Reorder options (worker/openai moves to index 0, scout/anthropic to index 1)
     const reordered = [initialOptions[1]!, initialOptions[0]!, initialOptions[2]!];
@@ -439,7 +442,7 @@ describe("NewSwarmDialog", () => {
         onClose={vi.fn()}
       />,
     );
-    await user.click(screen.getByRole("tab", { name: /custom wave/i }));
+    await user.click(screen.getByRole("button", { name: /custom wave/i }));
     const wavePathsInput = screen.getByLabelText(/paths the swarm may change/i);
     expect(wavePathsInput).toHaveAttribute("placeholder", "src/, tests/");
     expect(screen.getByText(/finish refuses changes elsewhere\./i)).toBeInTheDocument();
@@ -459,5 +462,103 @@ describe("NewSwarmDialog", () => {
         allowed_prefixes: ["src/api/", "tests/api/"],
       }),
     );
+  });
+
+  it("uses a named group of pressed buttons for mode and clears old errors on switch", async () => {
+    const user = userEvent.setup();
+    render(
+      <NewSwarmDialog
+        open={true}
+        setup={makeSetupFixture()}
+        options={makeOptionsFixture()}
+        optionsError={null}
+        onLoadOptions={vi.fn(async () => {})}
+        onSubmit={vi.fn(async () => ({ mission: "m", errors: [] }))}
+        onStarted={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const group = screen.getByRole("group", { name: /launch mode/i });
+    expect(group).toBeInTheDocument();
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    const leadBtn = screen.getByRole("button", { name: /autonomous lead/i });
+    const waveBtn = screen.getByRole("button", { name: /custom wave/i });
+    expect(leadBtn).toHaveAttribute("aria-pressed", "true");
+    expect(waveBtn).toHaveAttribute("aria-pressed", "false");
+
+    await user.type(screen.getByLabelText(/^objective$/i), " ");
+    await user.type(screen.getByLabelText(/done predicate/i), " ");
+    await user.click(screen.getByRole("button", { name: /confirm and start lead/i }));
+    expect(await screen.findByText(/enter both an objective and a done predicate/i)).toBeInTheDocument();
+    await user.click(waveBtn);
+    expect(screen.queryByText(/enter both an objective and a done predicate/i)).not.toBeInTheDocument();
+    expect(waveBtn).toHaveAttribute("aria-pressed", "true");
+    expect(leadBtn).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("opens as a native modal dialog with scroll lock, returns focus, and Escape closes only the top one", async () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "Open";
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const onCloseNew = vi.fn();
+    const onCloseDiff = vi.fn();
+    const base = {
+      setup: makeSetupFixture(),
+      options: makeOptionsFixture(),
+      optionsError: null,
+      onLoadOptions: vi.fn(async () => {}),
+      onSubmit: vi.fn(async () => ({ mission: "m", errors: [] })),
+      onStarted: vi.fn(),
+      onClose: onCloseNew,
+    };
+    const { rerender, unmount } = render(<NewSwarmDialog open={false} {...base} />);
+    rerender(<NewSwarmDialog open={true} {...base} />);
+    const dialog = screen.getByRole("dialog") as HTMLDialogElement;
+    expect(dialog.tagName).toBe("DIALOG");
+    expect(dialog).toHaveAttribute("open");
+    expect(document.body.style.overflow).toBe("hidden");
+    expect(document.documentElement.style.overflow).toBe("hidden");
+
+    // DiffDrawer opened second sits on top; Escape closes only it.
+    const diffOnClose = onCloseDiff;
+    const { rerender: rerenderDiff } = render(
+      <DiffDrawer
+        open={true}
+        role="w"
+        loading={true}
+        error={null}
+        diff={null}
+        onRetry={vi.fn()}
+        onClose={diffOnClose}
+      />,
+    );
+    const dialogs = screen.getAllByRole("dialog");
+    const diffDialog = dialogs.find((el) => el.classList.contains("drawer-dialog"))!;
+    expect(diffDialog).toHaveAttribute("aria-busy", "true");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(diffOnClose).toHaveBeenCalledTimes(1);
+    expect(onCloseNew).not.toHaveBeenCalled();
+
+    rerenderDiff(
+      <DiffDrawer
+        open={false}
+        role="w"
+        loading={false}
+        error={null}
+        diff={null}
+        onRetry={vi.fn()}
+        onClose={diffOnClose}
+      />,
+    );
+    expect(document.body.style.overflow).toBe("hidden");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onCloseNew).toHaveBeenCalledTimes(1);
+    rerender(<NewSwarmDialog open={false} {...base} />);
+    expect(document.body.style.overflow).toBe("");
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+    unmount();
   });
 });
