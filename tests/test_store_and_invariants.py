@@ -644,14 +644,15 @@ def test_decide_after_finish_is_rejected_and_artifacts_are_unchanged(mission, ca
 
 
 @pytest.mark.parametrize(
-    "env, mode, first",
+    "env",
     [
-        ({"HERDR_ENV": "1"}, "herdr", ["herdr", "pane", "split"]),
-        ({"HC_TERMINAL_SOCKET": "/x.sock"}, "herdr-core", ["herdr-app", "do", "terminal.open"]),
-        ({}, "outside", ["codex"]),
+        {"HERDR_ENV": "1"},
+        {"HC_TERMINAL_SOCKET": "/x.sock"},
+        {"REX_BLOCK": "block"},
+        {},
     ],
 )
-def test_agent_swarm_dry_run(monkeypatch, tmp_path, capsys, env, mode, first):
+def test_agent_swarm_dry_run(monkeypatch, tmp_path, capsys, env):
     for name in ("HERDR_ENV", "HC_TERMINAL_SOCKET", "REX_BLOCK"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
@@ -665,8 +666,8 @@ def test_agent_swarm_dry_run(monkeypatch, tmp_path, capsys, env, mode, first):
     monkeypatch.setattr(os, "execvp", forbidden)
     assert cli.agent_swarm_main(["fix auth race", "--lead", "codex", "--dry-run"]) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["mode"] == mode and plan["lead"] == "codex" and plan["session"] == "agent-swarm"
-    assert plan["steps"][0]["argv"][:len(first)] == first
+    assert "mode" not in plan and plan["lead"] == "codex" and plan["session"] == "agent-swarm"
+    assert plan["steps"] == [{"id": "lead", "argv": plan["lead_argv"], "exec": True}]
     assert plan["lead_argv"][0] == "codex" and "fix auth race" in plan["lead_argv"][-1]
     assert list(tmp_path.iterdir()) == []
 

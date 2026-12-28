@@ -275,7 +275,7 @@ def default_squad_dir(cwd: Path | None = None) -> Path:
     """Where this invocation's ledger lives: the nearest ``.agent-swarm``, else one at the repository top.
 
     Outside a repository the directory itself. ``asw start`` and ``agent-swarm`` both use this, so a
-    watch pane and the mission it watches never disagree when launched from a subdirectory.
+    watch command and the mission it watches never disagree when launched from a subdirectory.
     """
     return _search_squad_dir(cwd)[1]
 
@@ -2193,7 +2193,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     try:
         while True:
             width = shutil.get_terminal_size((80, 24)).columns
-            # The watch pane starts before `asw start`, so a missing ledger is not an error.
+            # `asw watch` may start before `asw start`, so a missing ledger is not an error.
             rendering = False
             try:
                 stat = path.stat()
@@ -3641,16 +3641,6 @@ def _launch_runtime(runtime: dict[str, Any]) -> dict[str, str]:
     return config
 
 
-def detect_mode(env: Mapping[str, str]) -> str:
-    if env.get("HERDR_ENV") == "1":
-        return "herdr"
-    if env.get("HC_TERMINAL_SOCKET"):
-        return "herdr-core"
-    if env.get("REX_BLOCK") and shutil.which("rex", path=env.get("PATH", os.defpath)):
-        return "rex"
-    return "outside"
-
-
 def build_launch_plan(
     prompt: str | None,
     lead: str | None,
@@ -3675,10 +3665,9 @@ def build_launch_plan(
         raise ValueError("[roles.lead.models] must be a table")
     runtime = _launch_runtime(config.get("runtime", {}))
     lead = lead or runtime["default_lead"]
-    mode = detect_mode(env)
     session = runtime["herdr_session"]
     squad_path = str((cwd / squad_dir).resolve() if squad_dir else default_squad_dir(cwd))
-    # The new pane may not inherit this environment, so name the interpreter that has asw installed.
+    # The watch command may not inherit this environment, so name the interpreter that has asw installed.
     watch_argv = [
         resources.stable_path(sys.executable),
         "-m",
@@ -3711,58 +3700,19 @@ def build_launch_plan(
     lead_argv.append(first_message)
 
     plan: dict[str, Any] = {
-        "mode": mode,
         "session": session,
         "lead": lead,
         "prompt": prompt,
         "cwd": str(cwd),
         "watch_argv": watch_argv,
         "lead_argv": lead_argv,
+        "steps": [{"id": "lead", "argv": lead_argv, "exec": True}],
     }
-    if mode == "herdr":
-        plan["steps"] = [
-            {"id": "split", "argv": ["herdr", "pane", "split", "--current", "--direction", "right",
-                                     "--cwd", str(cwd), "--no-focus"]},
-            {"id": "watch", "argv": ["herdr", "pane", "run", "<watch_pane_id>", shlex.join(watch_argv)]},
-            {"id": "lead", "argv": lead_argv, "exec": True},
-        ]
-    elif mode == "herdr-core":
-        split = {"argv": watch_argv, "folder": str(cwd), "place": "right"}
-        plan["steps"] = [
-            {"id": "watch", "argv": ["herdr-app", "do", "terminal.open", to_canonical_json(split)]},
-            {"id": "lead", "argv": lead_argv, "exec": True},
-        ]
-    elif mode == "rex":
-        plan["steps"] = [
-            {"id": "watch", "argv": ["rex", "split", "-b", env["REX_BLOCK"], "--cwd", str(cwd),
-                                     "--focus=false", "--shell=none", "--", *watch_argv]},
-            {"id": "lead", "argv": lead_argv, "exec": True},
-        ]
-    else:
-        plan["steps"] = [{"id": "lead", "argv": lead_argv, "exec": True}]
     return plan
 
 
 def _execute_plan(plan: dict[str, Any]) -> int:
-    pane_id = ""
-    manual_watch = plan["mode"] == "outside"
-    for step in plan["steps"][:-1]:
-        argv = step["argv"]
-        if pane_id:
-            argv = [pane_id if part == "<watch_pane_id>" else part for part in argv]
-        try:
-            done = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=30)
-            if step["id"] == "split":
-                pane_id = json.loads(done.stdout)["result"]["pane"]["pane_id"]
-                if not isinstance(pane_id, str) or not pane_id:
-                    raise ValueError("split did not return a pane ID")
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
-            # The dashboard is optional; the lead still starts.
-            print(f"agent-swarm: could not open the watch pane ({exc})", file=sys.stderr)
-            manual_watch = True
-            break
-    if manual_watch:
-        print(shlex.join(["asw", *plan["watch_argv"][3:]]), file=sys.stderr)
+    print(shlex.join(["asw", *plan["watch_argv"][3:]]), file=sys.stderr)
     argv = plan["steps"][-1]["argv"]
     sys.stdout.flush()
     sys.stderr.flush()
@@ -3771,7 +3721,7 @@ def _execute_plan(plan: dict[str, Any]) -> int:
 
 
 def agent_swarm_main(argv: list[str] | None = None) -> int:
-    parser = _Parser(prog="agent-swarm", description="Open a lead + ledger-watch layout")
+    parser = _Parser(prog="agent-swarm", description="Start a lead agent for an agent-swarm mission")
     parser.add_argument("--version", action="version", version=f"%(prog)s {resources.package_version()}")
     parser.add_argument("prompt", nargs="?")
     parser.add_argument("--lead", help="lead executable")
