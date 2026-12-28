@@ -1,4 +1,4 @@
-"""``asw`` control-plane CLI and the ``agent-swarm`` Herdr launcher (stdlib only)."""
+"""``asw`` control-plane CLI and the ``agent-swarm`` launcher (stdlib only)."""
 
 from __future__ import annotations
 
@@ -3645,7 +3645,6 @@ def build_launch_plan(
     prompt: str | None,
     lead: str | None,
     squad_dir: str | None,
-    env: Mapping[str, str],
     cwd: Path,
 ) -> dict[str, Any]:
     """Describe the launch without touching anything but agentswarm.toml."""
@@ -3712,7 +3711,9 @@ def build_launch_plan(
 
 
 def _execute_plan(plan: dict[str, Any]) -> int:
-    print(shlex.join(["asw", *plan["watch_argv"][3:]]), file=sys.stderr)
+    watch_argv = plan["watch_argv"]
+    hint = ["asw", *watch_argv[3:]] if shutil.which("asw") else watch_argv
+    print(shlex.join(hint), file=sys.stderr)
     argv = plan["steps"][-1]["argv"]
     sys.stdout.flush()
     sys.stderr.flush()
@@ -3732,7 +3733,7 @@ def agent_swarm_main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code or 0)
     try:
-        plan = build_launch_plan(args.prompt, args.lead, args.squad_dir, os.environ, Path.cwd())
+        plan = build_launch_plan(args.prompt, args.lead, args.squad_dir, Path.cwd())
         if args.dry_run:
             _emit(plan)
             return EXIT_OK

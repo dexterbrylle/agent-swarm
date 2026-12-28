@@ -31,11 +31,11 @@ def test_outside_a_repository_it_is_the_directory_itself(tmp_path):
     assert cli.default_squad_dir(here) == here / ".agent-swarm"
 
 
-def test_launcher_watch_pane_points_where_start_creates_the_ledger(repo):
-    plan = cli.build_launch_plan(None, "claude", None, {}, repo / "src")
+def test_launcher_watch_command_points_where_start_creates_the_ledger(repo):
+    plan = cli.build_launch_plan(None, "claude", None, repo / "src")
     assert plan["watch_argv"][-1] == str(repo / ".agent-swarm")
 
 
 def test_an_explicit_squad_dir_is_still_relative_to_the_cwd(repo):
-    plan = cli.build_launch_plan(None, "claude", "custom", {}, repo / "src")
+    plan = cli.build_launch_plan(None, "claude", "custom", repo / "src")
     assert plan["watch_argv"][-1] == str(repo / "src" / "custom")

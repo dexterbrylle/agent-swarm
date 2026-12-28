@@ -2,7 +2,6 @@
 
 import json
 import shlex
-import subprocess
 
 import pytest
 
@@ -17,8 +16,8 @@ def launch(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     bin_dir = cwd / "bin"
     bin_dir.mkdir()
-    rex = bin_dir / "rex"
-    rex.touch(mode=0o755)
+    for name in ("rex", "herdr", "herdr-app"):
+        (bin_dir / name).touch(mode=0o755)
     monkeypatch.setenv("PATH", str(bin_dir))
     return cwd
 
@@ -33,7 +32,7 @@ def test_launcher_only_starts_lead_and_prints_watch_hint(launch, monkeypatch, ca
     for name, value in markers.items():
         monkeypatch.setenv(name, value)
     squad_dir = launch / "mission's ledger"
-    plan = cli.build_launch_plan("review retries", "codex", str(squad_dir), cli.os.environ, launch)
+    plan = cli.build_launch_plan("review retries", "codex", str(squad_dir), launch)
     assert "mode" not in plan
     assert plan["steps"] == [{"id": "lead", "argv": plan["lead_argv"], "exec": True}]
     assert plan["lead_argv"][-1].endswith("Objective: review retries")
@@ -49,6 +48,17 @@ def test_launcher_only_starts_lead_and_prints_watch_hint(launch, monkeypatch, ca
     monkeypatch.setattr("builtins.input", forbidden)
     assert cli.agent_swarm_main(["review retries", "--lead", "codex", "--squad-dir", str(squad_dir)]) == 0
     assert calls == [("codex", plan["lead_argv"])]
+    captured = capsys.readouterr()
+    assert shlex.split(captured.err) == plan["watch_argv"]
+    assert captured.out == ""
+
+
+def test_launcher_prints_short_watch_hint_when_asw_is_on_path(launch, monkeypatch, capsys):
+    (launch / "bin" / "asw").touch(mode=0o755)
+    squad_dir = launch / "ledger"
+    plan = cli.build_launch_plan("review retries", "codex", str(squad_dir), launch)
+    monkeypatch.setattr(cli.os, "execvp", lambda program, argv: None)
+    assert cli.agent_swarm_main(["review retries", "--lead", "codex", "--squad-dir", str(squad_dir)]) == 0
     captured = capsys.readouterr()
     assert shlex.split(captured.err) == ["asw", "watch", "--render-tui", "--squad-dir", str(squad_dir)]
     assert captured.out == ""
@@ -66,7 +76,7 @@ def test_l5_dry_run_is_inert_and_help_lists_watch(launch, monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", forbidden)
     assert cli.agent_swarm_main(["review retries", "--lead", "codex", "--dry-run"]) == 0
     captured = capsys.readouterr()
-    plan = cli.build_launch_plan("review retries", "codex", None, cli.os.environ, launch)
+    plan = cli.build_launch_plan("review retries", "codex", None, launch)
     assert json.loads(captured.out) == plan
     assert plan["steps"] == [{"id": "lead", "argv": plan["lead_argv"], "exec": True}]
     assert captured.err == ""

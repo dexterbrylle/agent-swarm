@@ -271,7 +271,7 @@ def test_cli_has_no_checkout_relative_lookups_or_pythonpath_injection():
 
 
 def test_launcher_runs_watch_with_the_current_interpreter_only(tmp_path):
-    plan = cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)
+    plan = cli.build_launch_plan(None, None, ".agent-swarm", tmp_path)
     assert plan["watch_argv"] == [sys.executable, "-m", "asw.cli", "watch", "--render-tui",
                                   "--squad-dir", str((tmp_path / ".agent-swarm").resolve())]
 
@@ -291,7 +291,7 @@ def test_launch_plan_model_flags(tmp_path, lead, provider, model, flags):
         routing + f'[roles.lead]\nprovider_family = "{provider}"\nmodel = "base"\neffort = "low"\n'
         f'[roles.lead.models.{provider}]\nmodel = "{model}"\neffort = "xhigh"\n'
     )
-    plan = cli.build_launch_plan("test", lead, ".agent-swarm", {"HERDR_ENV": "1"}, tmp_path)
+    plan = cli.build_launch_plan("test", lead, ".agent-swarm", tmp_path)
     assert plan["lead_argv"][:-1] == [lead, *flags]
     assert plan["lead_argv"][-1].endswith("Objective: test")
     assert plan["steps"][-1]["argv"] == plan["lead_argv"]
@@ -300,7 +300,7 @@ def test_launch_plan_model_flags(tmp_path, lead, provider, model, flags):
 def test_launch_plan_model_config_reports_broken_toml(tmp_path):
     (tmp_path / "agentswarm.toml").write_text("[roles.lead")
     with pytest.raises(ValueError):
-        cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)
+        cli.build_launch_plan(None, None, ".agent-swarm", tmp_path)
 
 
 @pytest.mark.parametrize(("routing", "role_harness", "lead", "model"), [
@@ -314,7 +314,7 @@ def test_launch_plan_prefers_lead_provider_when_harness_matches(tmp_path, routin
         routing + '[roles.lead]\nprovider_family = "anthropic"\nmodel = "anthropic-lead"\n'
         + role_harness + '[roles.lead.models.openai]\nmodel = "openai-lead"\n'
     )
-    argv = cli.build_launch_plan(None, lead, ".agent-swarm", {}, tmp_path)["lead_argv"]
+    argv = cli.build_launch_plan(None, lead, ".agent-swarm", tmp_path)["lead_argv"]
     assert argv[argv.index("--model") + 1] == model
 
 
@@ -327,7 +327,7 @@ def test_launch_plan_prefers_lead_provider_when_harness_matches(tmp_path, routin
 def test_launch_plan_reports_malformed_config_tables(tmp_path, monkeypatch, capsys, contents, section):
     (tmp_path / "agentswarm.toml").write_text(contents)
     with pytest.raises(ValueError) as exc:
-        cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)
+        cli.build_launch_plan(None, None, ".agent-swarm", tmp_path)
     assert section in str(exc.value)
 
     monkeypatch.chdir(tmp_path)
@@ -362,7 +362,7 @@ def test_runtime_config_reads_the_file_without_tomllib(tmp_path, monkeypatch):
     (tmp_path / "agentswarm.toml").write_text(
         '[runtime]\nherdr_session = "custom"\ndefault_lead = "codex"\nworktree_root = "/x"\n')
     assert cli._runtime_config(tmp_path) == {"herdr_session": "custom", "default_lead": "codex"}
-    assert cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)["lead"] == "codex"
+    assert cli.build_launch_plan(None, None, ".agent-swarm", tmp_path)["lead"] == "codex"
 
 
 def test_runtime_config_falls_back_to_bundled_defaults_and_survives_a_broken_file(tmp_path, monkeypatch):
