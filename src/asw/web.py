@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import sqlite3
@@ -17,11 +18,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from asw import cli, evidence, tui, web_actions, worker_progress
+from asw import cli, evidence, spawn, tui, web_actions, worker_progress
 from asw.redact import PEM_BEGIN_RE, PEM_END_RE, REDACTED_SECRET, redact_text
 from asw.schema import BudgetConfig, EventType
 from asw.store import DB_NAME, LedgerStore, utc_now, validate_mission_id, validate_role
-from asw.watch_log import preview_line, worker_log_mtime, worker_tail
+from asw.watch_log import _log_file, preview_line, worker_log_mtime, worker_tail
 from asw.web_actions import (
     ActionError,
     LEAD_PROVIDERS,
@@ -98,17 +99,57 @@ def _preview_lines(lines: tuple[str, ...] | list[str]) -> list[str]:
     return [line for raw in lines if (line := preview_line(raw))]
 
 
+_LEAD_USAGE_CACHE: dict[tuple[str, str, str], tuple[int | None, float | None]] = {}
+_LEAD_USAGE_CACHE_MAX = 64
+_LEAD_USAGE_BYTES = 32 * 1024 * 1024
+
+
+def _lead_usage(root: Path, mission: str, record: dict[str, Any], running: bool) -> tuple[int | None, float | None]:
+    if running:
+        return None, None
+    token = record.get("token") if isinstance(record.get("token"), str) else ""
+    harness = record.get("harness") if isinstance(record.get("harness"), str) else ""
+    if not re.fullmatch(r"[0-9a-f]{32}", token) or harness not in ("claude", "codex", "agy", "pi"):
+        return None, None
+    key = (str(root), mission, token)
+    cached = _LEAD_USAGE_CACHE.pop(key, None)
+    if cached is not None:
+        _LEAD_USAGE_CACHE[key] = cached
+        return cached
+    try:
+        with _log_file(Path(root), mission, f"lead-{token}.log") as (fd, info):
+            offset = max(0, info.st_size - _LEAD_USAGE_BYTES)
+            data = os.pread(fd, _LEAD_USAGE_BYTES, offset)
+    except (ValueError, OSError):
+        return None, None
+    if offset:
+        data = data.partition(b"\n")[2]
+    try:
+        _, tokens, cost = spawn.extract_host_result_and_usage(harness, data.decode("utf-8", "replace"))
+    except (ValueError, OSError):
+        return None, None
+    value = (tokens, cost)
+    _LEAD_USAGE_CACHE[key] = value
+    while len(_LEAD_USAGE_CACHE) > _LEAD_USAGE_CACHE_MAX:
+        _LEAD_USAGE_CACHE.pop(next(iter(_LEAD_USAGE_CACHE)))
+    return value
+
+
 def _lead_info(root: Path, mission: str, spellings: list[str], clean: Any) -> tuple[dict | None, dict | None]:
     record = _read_lead_json(root, mission)
     if record is None:
         return None, None
     token = record.get("token")
     lines = worker_tail(root, mission, "lead", {"spawn_token": token} if isinstance(token, str) else {}, spellings)
+    running = _lead_running(record)
+    tokens, cost = _lead_usage(root, mission, record, running)
     info = {
-        "running": _lead_running(record),
+        "running": running,
         "harness": clean(record.get("harness") or ""),
         "model": clean(record.get("model") or ""),
         "started_at": clean(record.get("started_at") or ""),
+        "tokens_used": tokens,
+        "cost_usd": cost,
         "output": _preview_lines(lines),
     }
     return record, info
@@ -229,9 +270,9 @@ def _reported_int(value: Any) -> int | None:
 
 
 def _reported_float(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value <= 0:
+    if not math.isfinite(value) or value < 0:
         return None
     return float(value)
 
@@ -350,6 +391,7 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
     if role == "lead" and lead_record is not None:
         token = lead_record.get("token") if isinstance(lead_record.get("token"), str) else ""
         running = _lead_running(lead_record)
+        lead_tokens, lead_cost = _lead_usage(root, mission, lead_record, running)
         started = lead_record.get("started_at") if isinstance(lead_record.get("started_at"), str) else None
         harness = clean(str(lead_record.get("harness") or ""))
         provider = clean(str(lead_record.get("provider") or LEAD_PROVIDERS.get(str(lead_record.get("harness") or ""), "")))
@@ -376,8 +418,8 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
             "started_at": _iso_or_none(started, clean),
             "ended_at": None if running else _iso_or_none(lead_record.get("ended_at"), clean),
             "last_activity_at": progress["last_activity_at"],
-            "tokens_used": None,
-            "cost_usd": None,
+            "tokens_used": _reported_int(lead_tokens),
+            "cost_usd": _reported_float(lead_cost),
             "task": task,
             "task_truncated": task_truncated,
             "current": progress["current"],
@@ -600,6 +642,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             root, mission, "lead", {"spawn_token": token}, clean, running=running,
             redaction_values=redaction_values,
         )
+        lead_tokens, lead_cost = lead.get("tokens_used"), lead.get("cost_usd")
         tasks.append({
             "id": "lead",
             "kind": "lead",
@@ -627,8 +670,8 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "approved": False,
             "current_step": lead_progress["current_step"],
             "last_activity_at": lead_progress["last_activity_at"],
-            "tokens_used": None,
-            "cost_usd": None,
+            "tokens_used": _reported_int(lead_tokens),
+            "cost_usd": _reported_float(lead_cost),
             "effort": clean(str(lead_record.get("effort") or "")),
         })
 
@@ -676,19 +719,24 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
                    and task["wait_s"] is not None]
     usd_used = sum(float(worker.get("cost_usd") or 0) for worker in state.workers.values())
     tokens_used = sum(int(worker.get("tokens_used") or 0) for worker in state.workers.values())
-    cost_complete = True
-    for ev in events:
-        if ev.event_type is not EventType.WORKER_COMPLETE:
-            continue
-        result_payload = ev.payload.get("result") if isinstance(ev.payload, dict) else None
-        if not isinstance(result_payload, dict) or "cost_usd" not in result_payload \
-                or result_payload.get("cost_usd") is None:
+    cost_complete = not state.unreported_cost
+    for worker in state.workers.values():
+        cost, tokens = worker.get("cost_usd"), worker.get("tokens_used")
+        if cost is None and tokens is not None:
             cost_complete = False
-            break
-        cost = result_payload.get("cost_usd")
-        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost <= 0:
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost <= 0 \
+                and isinstance(tokens, int) and tokens > 0:
             cost_complete = False
-            break
+    if lead is not None:
+        if lead.get("running"):
+            cost_complete = False
+        else:
+            lead_tokens, lead_cost = lead.get("tokens_used"), lead.get("cost_usd")
+            tokens_used += int(lead_tokens or 0)
+            if lead_cost is None:
+                cost_complete = False
+            else:
+                usd_used += float(lead_cost)
     return {
         "tasks": tasks,
         "kpis": {

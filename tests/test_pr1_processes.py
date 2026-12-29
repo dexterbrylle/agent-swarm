@@ -887,7 +887,7 @@ def test_p1a_manual_collect_reads_no_spend_from_newer_launch(tmp_path, monkeypat
     code = cli.main(["collect", "--squad-dir", str(store.squad_dir), "--mission-id", "m1", "coder", *extra])
     capsys.readouterr()
     assert injected[0] and code != 0
-    assert observed == [(0, 0.0)]
+    assert observed == [(0, None)]
     assert new_log not in reads
     state = spawn.mission_state(store.events("m1"))
     assert state.workers["coder"]["state"] == "RUNNING"
