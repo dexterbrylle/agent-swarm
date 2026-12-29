@@ -226,6 +226,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 ## Known limits
 
 - Workers, replays, and G3 tests can read anything under your `HOME` (SSH keys, `~/.netrc`, CLI logins) and, on macOS, other processes' environments via `ps -E`. Use a separate account or container if that matters.
+- Claude and Pi worker hooks block file tools from reading the ledger directory and the mission's held-out bundle, and reject Bash commands that name them literally. A Bash-capable worker can still get around this (for example through indirection or a script), and `codex` and `agy` workers are not covered by these path checks.
 - Replay and G3 run without a sandbox.
 - A worker child that starts its own session escapes reap and G1.
 - If `asw` cannot confirm a live process group is its own, it will not signal it; reap, respawn, and finish stop until you end it.
