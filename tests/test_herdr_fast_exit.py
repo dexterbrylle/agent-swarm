@@ -143,8 +143,23 @@ def test_pty_keeps_real_terminal_exit_code_signal_and_own_session(tmp_path):
         [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
         sig_tlog,
     )
-    sig_done = subprocess.run(sig_cmd, capture_output=True, timeout=30)
+    sig_done = subprocess.run(sig_cmd, capture_output=True, timeout=30, preexec_fn=_reset_signals)
     assert sig_done.returncode == -signal.SIGTERM
+
+
+_DEFAULT_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGTSTP)
+
+
+def _reset_signals() -> None:
+    # A non-job-control POSIX shell runs `cmd &` with SIGINT/SIGQUIT ignored; restore defaults for children.
+    for sig in _DEFAULT_SIGNALS:
+        signal.signal(sig, signal.SIG_DFL)
+
+
+def _pty_setup() -> None:
+    _reset_signals()
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
 def _run_in_real_pty(argv, on_ready, *, timeout=5.0):
@@ -152,12 +167,8 @@ def _run_in_real_pty(argv, on_ready, *, timeout=5.0):
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     before = termios.tcgetattr(slave)
 
-    def setup():
-        os.setsid()
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
     proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
-                            preexec_fn=setup, close_fds=True)
+                            preexec_fn=_pty_setup, close_fds=True)
     os.close(slave)
     # Reopen slave? No, read attrs from master (same tty line settings on macOS/Linux).
     buf = b""
@@ -305,7 +316,7 @@ def test_pty_sigkill_of_wrapper_ends_child_and_grandchild(tmp_path):
     )
     argv = logfilter.terminal_log_command([sys.executable, "-c", script], tmp_path / "sigkill.log")
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            start_new_session=True)
+                            start_new_session=True, preexec_fn=_reset_signals)
     line = proc.stdout.readline().decode("utf-8", "replace")
     assert line.startswith("PIDS="), line
     child_pid, gc_pid = json.loads(line.split("=", 1)[1])
@@ -462,7 +473,7 @@ def test_pty_worker_exit_ends_ignoring_child_before_reap_and_keeps_status(tmp_pa
     cmd = [sys.executable, "-I", "-S", "-c", boot, pkg, str(order_file),
            json.dumps({"log_path": str(tlog)}), sys.executable, "-c", script]
     t0 = time.monotonic()
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=10, preexec_fn=_reset_signals)
     elapsed = time.monotonic() - t0
     assert done.returncode == 7
     assert "done" in done.stdout and "done" in tlog.read_text(encoding="utf-8")
@@ -505,7 +516,8 @@ def test_pty_watchdog_sends_sigkill_at_once(tmp_path):
     )
     pkg = str(Path(logfilter.__file__).resolve().parents[1])
     done = subprocess.run([sys.executable, "-I", "-S", "-c", driver, pkg, str(term_flag)],
-                          capture_output=True, text=True, timeout=10, check=True)
+                          capture_output=True, text=True, timeout=10, check=True,
+                          preexec_fn=_reset_signals)
     rc_s, elapsed_s = done.stdout.strip().split()
     assert int(rc_s) == -signal.SIGKILL
     assert not term_flag.exists()
@@ -528,12 +540,8 @@ def test_pty_large_paste_does_not_block_output_or_sigterm(tmp_path):
     attrs[3] &= ~termios.ECHO
     termios.tcsetattr(slave, termios.TCSANOW, attrs)
 
-    def setup():
-        os.setsid()
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
     proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
-                            preexec_fn=setup, close_fds=True)
+                            preexec_fn=_pty_setup, close_fds=True)
     os.close(slave)
     os.set_blocking(master, False)
     buf = b""
