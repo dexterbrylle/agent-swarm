@@ -235,9 +235,9 @@ def test_help_lists_visible_commands_in_order(capsys):
     assert cli.main(["--help"]) == 0
     out = capsys.readouterr().out
     usage = re.search(r"\{([^}]*)\}", out).group(1).split(",")
-    assert usage == [*VISIBLE, "watch"]
+    assert usage == [*VISIBLE, "watch", "move-ledger"]
     listed = re.findall(r"^    (\S+)\s", out, re.M)
-    assert listed == [*VISIBLE, "watch"]
+    assert listed == [*VISIBLE, "watch", "move-ledger"]
 
 
 @pytest.mark.parametrize("name", REMOVED)

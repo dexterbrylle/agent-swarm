@@ -5,23 +5,34 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import sqlite3
+import stat
+import subprocess
+import sys
 import threading
+import time
 import unicodedata
+from contextlib import ExitStack
 from dataclasses import asdict
+from datetime import datetime
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from asw import cli, evidence, tui, web_actions, worker_progress
+from asw import cli, evidence, spawn, tui, web_actions, worker_progress
+from asw.fsutil import private_mkdir, write_private_text
+from asw.ownership import exclusive
 from asw.redact import PEM_BEGIN_RE, PEM_END_RE, REDACTED_SECRET, redact_text
+from asw.resources import safe_python_env, stable_path
 from asw.schema import BudgetConfig, EventType
-from asw.store import DB_NAME, LedgerStore, utc_now, validate_mission_id, validate_role
-from asw.watch_log import preview_line, worker_log_mtime, worker_tail
+from asw.store import DB_NAME, LedgerStore, _select_events, utc_now, validate_mission_id, validate_role
+from asw.watch_log import _log_file, preview_line, worker_log_mtime, worker_tail
 from asw.web_actions import (
     ActionError,
     LEAD_PROVIDERS,
@@ -44,6 +55,7 @@ from asw.web_actions import (
     launch_options,
     lead_options,
     project_dir,
+    project_scope,
 )
 
 ASSETS = {
@@ -98,17 +110,60 @@ def _preview_lines(lines: tuple[str, ...] | list[str]) -> list[str]:
     return [line for raw in lines if (line := preview_line(raw))]
 
 
+_LEAD_USAGE_CACHE: dict[tuple[str, str, str], tuple[int | None, float | None, bool]] = {}
+_LEAD_USAGE_CACHE_MAX = 64
+_LEAD_USAGE_BYTES = 32 * 1024 * 1024
+
+
+def _lead_usage(
+    root: Path, mission: str, record: dict[str, Any], running: bool,
+) -> tuple[int | None, float | None, bool]:
+    if running:
+        return None, None, False
+    token = record.get("token") if isinstance(record.get("token"), str) else ""
+    harness = record.get("harness") if isinstance(record.get("harness"), str) else ""
+    if not re.fullmatch(r"[0-9a-f]{32}", token) or harness not in ("claude", "codex", "agy", "pi"):
+        return None, None, False
+    key = (str(root), mission, token)
+    cached = _LEAD_USAGE_CACHE.pop(key, None)
+    if cached is not None:
+        _LEAD_USAGE_CACHE[key] = cached
+        return cached
+    try:
+        with _log_file(Path(root), mission, f"lead-{token}.log") as (fd, info):
+            offset = max(0, info.st_size - _LEAD_USAGE_BYTES)
+            data = os.pread(fd, _LEAD_USAGE_BYTES, offset)
+    except (ValueError, OSError):
+        return None, None, False
+    if offset:
+        data = data.partition(b"\n")[2]
+    try:
+        _, tokens, cost = spawn.extract_host_result_and_usage(harness, data.decode("utf-8", "replace"))
+    except (ValueError, OSError):
+        return None, None, False
+    value = (tokens, cost, offset > 0)
+    _LEAD_USAGE_CACHE[key] = value
+    while len(_LEAD_USAGE_CACHE) > _LEAD_USAGE_CACHE_MAX:
+        _LEAD_USAGE_CACHE.pop(next(iter(_LEAD_USAGE_CACHE)))
+    return value
+
+
 def _lead_info(root: Path, mission: str, spellings: list[str], clean: Any) -> tuple[dict | None, dict | None]:
     record = _read_lead_json(root, mission)
     if record is None:
         return None, None
     token = record.get("token")
     lines = worker_tail(root, mission, "lead", {"spawn_token": token} if isinstance(token, str) else {}, spellings)
+    running = _lead_running(record)
+    tokens, cost, partial = _lead_usage(root, mission, record, running)
     info = {
-        "running": _lead_running(record),
+        "running": running,
         "harness": clean(record.get("harness") or ""),
         "model": clean(record.get("model") or ""),
         "started_at": clean(record.get("started_at") or ""),
+        "tokens_used": tokens,
+        "cost_usd": cost,
+        "usage_partial": partial,
         "output": _preview_lines(lines),
     }
     return record, info
@@ -229,9 +284,9 @@ def _reported_int(value: Any) -> int | None:
 
 
 def _reported_float(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value <= 0:
+    if not math.isfinite(value) or value < 0:
         return None
     return float(value)
 
@@ -310,9 +365,9 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
         running = raw_state in ("SPAWNING", "RUNNING") and not needs_collect
         ended_at = None
         if raw_state == "COMPLETED" and ctx["complete_ev"] is not None:
-            ended_at = _iso_or_none(ctx["complete_ev"].timestamp, clean)
+            ended_at = _iso_or_none(_event_end_ts(ctx["complete_ev"]), clean)
         elif raw_state == "FAILED" and ctx["fail_ev"] is not None:
-            ended_at = _iso_or_none(ctx["fail_ev"].timestamp, clean)
+            ended_at = _iso_or_none(_event_end_ts(ctx["fail_ev"]), clean)
         elif raw_state == "REAPED" and ctx["reap_ev"] is not None:
             ended_at = _iso_or_none(ctx["reap_ev"].timestamp, clean)
         task_raw = details.get("task")
@@ -350,6 +405,7 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
     if role == "lead" and lead_record is not None:
         token = lead_record.get("token") if isinstance(lead_record.get("token"), str) else ""
         running = _lead_running(lead_record)
+        lead_tokens, lead_cost, _ = _lead_usage(root, mission, lead_record, running)
         started = lead_record.get("started_at") if isinstance(lead_record.get("started_at"), str) else None
         harness = clean(str(lead_record.get("harness") or ""))
         provider = clean(str(lead_record.get("provider") or LEAD_PROVIDERS.get(str(lead_record.get("harness") or ""), "")))
@@ -376,8 +432,8 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
             "started_at": _iso_or_none(started, clean),
             "ended_at": None if running else _iso_or_none(lead_record.get("ended_at"), clean),
             "last_activity_at": progress["last_activity_at"],
-            "tokens_used": None,
-            "cost_usd": None,
+            "tokens_used": _reported_int(lead_tokens),
+            "cost_usd": _reported_float(lead_cost),
             "task": task,
             "task_truncated": task_truncated,
             "current": progress["current"],
@@ -389,6 +445,14 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
         }
     raise ValueError(f"Unknown role: {role}")
 
+def _event_end_ts(event: Any) -> str:
+    payload = event.payload if isinstance(event.payload, dict) else {}
+    ended = payload.get("ended_at")
+    if isinstance(ended, str) and ended and cli._age_seconds(ended, ended) is not None:
+        return ended
+    return event.timestamp
+
+
 def _role_end_ts(events: list[Any], role: str, clock_end: str) -> str:
     end = clock_end
     for event in events:
@@ -397,7 +461,7 @@ def _role_end_ts(events: list[Any], role: str, clock_end: str) -> str:
         if event.event_type is EventType.WORKER_SPAWNING:
             end = clock_end
         elif event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP):
-            end = event.timestamp
+            end = _event_end_ts(event) if event.event_type is not EventType.WORKER_REAP else event.timestamp
     return end
 
 
@@ -520,7 +584,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
                 work_end_ts = clock_end
         elif raw_state == "COMPLETED":
             state_label = "done"
-            work_end_ts = complete_ev.timestamp if complete_ev else spawned_at
+            work_end_ts = _event_end_ts(complete_ev) if complete_ev else spawned_at
             wait_begin_ts = work_end_ts
             settled, approved, settle_ts = _completed_settlement(
                 role, ctx, item_rows[role], replayed, branch_status, state=state,
@@ -529,7 +593,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             wait_end_ts = settle_ts if settled else clock_end
         elif raw_state == "FAILED":
             lane, state_label = "review", "failed"
-            work_end_ts = fail_ev.timestamp if fail_ev else spawned_at
+            work_end_ts = _event_end_ts(fail_ev) if fail_ev else spawned_at
             wait_begin_ts, wait_end_ts = work_end_ts, clock_end
         elif raw_state == "REAPED":
             lane, state_label = "done", "reaped"
@@ -600,6 +664,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             root, mission, "lead", {"spawn_token": token}, clean, running=running,
             redaction_values=redaction_values,
         )
+        lead_tokens, lead_cost = lead.get("tokens_used"), lead.get("cost_usd")
         tasks.append({
             "id": "lead",
             "kind": "lead",
@@ -627,8 +692,8 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             "approved": False,
             "current_step": lead_progress["current_step"],
             "last_activity_at": lead_progress["last_activity_at"],
-            "tokens_used": None,
-            "cost_usd": None,
+            "tokens_used": _reported_int(lead_tokens),
+            "cost_usd": _reported_float(lead_cost),
             "effort": clean(str(lead_record.get("effort") or "")),
         })
 
@@ -676,19 +741,20 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
                    and task["wait_s"] is not None]
     usd_used = sum(float(worker.get("cost_usd") or 0) for worker in state.workers.values())
     tokens_used = sum(int(worker.get("tokens_used") or 0) for worker in state.workers.values())
-    cost_complete = True
-    for ev in events:
-        if ev.event_type is not EventType.WORKER_COMPLETE:
-            continue
-        result_payload = ev.payload.get("result") if isinstance(ev.payload, dict) else None
-        if not isinstance(result_payload, dict) or "cost_usd" not in result_payload \
-                or result_payload.get("cost_usd") is None:
+    cost_complete = not state.unreported_cost
+    for worker in state.workers.values():
+        if worker.get("cost_usd") is None and worker.get("tokens_used") is not None:
             cost_complete = False
-            break
-        cost = result_payload.get("cost_usd")
-        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost <= 0:
+    if lead is not None:
+        if lead.get("running"):
             cost_complete = False
-            break
+        else:
+            lead_tokens, lead_cost = lead.get("tokens_used"), lead.get("cost_usd")
+            tokens_used += int(lead_tokens or 0)
+            if lead_cost is None or lead.get("usage_partial"):
+                cost_complete = False
+            if lead_cost is not None:
+                usd_used += float(lead_cost)
     return {
         "tasks": tasks,
         "kpis": {
@@ -1068,7 +1134,7 @@ def _clean_post_body(root: Path, mission: str | None, value: Any) -> Any:
 
 def _setup(root: Path, mission: str | None, interval: float) -> dict:
     project = project_dir(root)
-    top = cli.git_toplevel(root.parent)
+    top = cli.git_toplevel(project)
     is_repo = top is not None
     branch = None
     dirty = False
@@ -1102,12 +1168,37 @@ def _setup(root: Path, mission: str | None, interval: float) -> dict:
     }
 
 
+DASHBOARD_FILE = ".dashboard.json"
+DASHBOARD_LOCK = ".dashboard.lock"
+_IDLE_TIMEOUT = 1800.0
+_IDLE_CHECK_INTERVAL = 30.0
+_HEALTH_TIMEOUT = 1.5
+_START_TIMEOUT = 10.0
+_DASHBOARD_URL_RE = re.compile(r"^http://127\.0\.0\.1:(\d+)/#([A-Za-z0-9_-]+)$")
+
+
 class Dashboard(ThreadingHTTPServer):
-    def __init__(self, root: Path, mission: str | None, interval: float):
+    def __init__(
+        self,
+        root: Path,
+        mission: str | None,
+        interval: float,
+        *,
+        project: Path | None = None,
+        squad_link: Path | None = None,
+        auto: bool = False,
+        idle_timeout: float = _IDLE_TIMEOUT,
+    ):
         super().__init__(("127.0.0.1", 0), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
         self.token = secrets.token_urlsafe(32)
         self.root, self.mission, self.interval = root, mission, interval
+        self.project = Path(project).resolve() if project is not None else None
+        self.squad_link = Path(squad_link) if squad_link is not None else None
+        self.auto = bool(auto)
+        self.idle_timeout = idle_timeout
+        self.last_request = time.monotonic()
+        self._stop_event = threading.Event()
         self.launch_lock = threading.Lock()
         self._mission_locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -1187,73 +1278,391 @@ class Handler(BaseHTTPRequestHandler):
             post and self.headers.get("Origin") != server.origin
         ):
             return self.send_body(403, {"error": "Open the private URL printed by asw watch --web."})
+        if not post and url.path == "/api/health":
+            return self.send_body(200, {"ok": True, "auto": server.auto})
+        server.last_request = time.monotonic()
         post_mission: str | None = None
-        try:
-            if not post and url.path == "/api/setup":
-                return self.send_body(200, cli.redact_data(_setup(server.root, server.mission, server.interval))[0])
-            if not post and url.path == "/api/options":
-                return self.send_body(200, cli.redact_data(launch_options(server.root))[0])
-            if not post and url.path == "/api/watch":
-                params = parse_qs(url.query, keep_blank_values=True)
-                requested = params["mission"][0] if "mission" in params else server.mission
-                safe = snapshot(server.root, requested, params.get("role", [None])[0])
-                return self.send_body(200, safe)
-            if not post and url.path == "/api/worker":
-                params = parse_qs(url.query, keep_blank_values=True)
-                mission = params.get("mission", [None])[0]
-                role = params.get("role", [None])[0]
-                if not mission or not role:
-                    raise ValueError("Give a mission and role.")
-                return self.send_body(200, worker_detail(server.root, mission, role))
-            if not post and url.path == "/api/diff":
-                params = parse_qs(url.query, keep_blank_values=True)
-                mission = params.get("mission", [None])[0]
-                role = params.get("role", [None])[0]
-                if not mission or not role:
-                    raise ValueError("Give a mission and role.")
-                return self.send_body(200, diff(server.root, mission, role))
-            if post:
-                action = web_actions.ACTIONS.get(url.path)
-                if action is None:
-                    return self.send_body(404, {"error": "Unknown route."})
-                data = self._json_body()
-                if url.path == "/api/start":
-                    if not server.launch_lock.acquire(blocking=False):
-                        return self.send_body(409, {"error": "A launch is already in progress."})
-                    try:
-                        code, body = action(server.root, data)
-                    finally:
-                        server.launch_lock.release()
-                    post_mission = body.get("mission") if isinstance(body, dict) and isinstance(body.get("mission"), str) else None
-                else:
-                    raw_mission = data.get("mission")
-                    lock = None
-                    if isinstance(raw_mission, str) and raw_mission.strip():
-                        post_mission = validate_mission_id(raw_mission.strip())
-                        lock = server.mission_lock(post_mission)
-                    if lock is not None and not lock.acquire(blocking=False):
-                        return self.send_body(409, {"error": "Another change is in progress for this mission."})
-                    try:
-                        code, body = action(server.root, data)
-                    finally:
-                        if lock is not None:
-                            lock.release()
-                return self.send_body(code, _clean_post_body(server.root, post_mission, body))
-            self.send_body(404, {"error": "Unknown route."})
-        except ActionError as exc:
-            body = _clean_post_body(server.root, post_mission, exc.body) if post else exc.body
-            self.send_body(exc.status, body)
-        except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, TypeError, AttributeError) as exc:
-            message = redact_text(str(exc)) if url.path != "/api/watch" else "Cannot read this mission. Check asw status."
-            body = _clean_post_body(server.root, post_mission, {"error": message}) if post else {"error": message}
-            self.send_body(400, body)
+        with project_scope(server.project, server.squad_link):
+            try:
+                if not post and url.path == "/api/setup":
+                    return self.send_body(200, cli.redact_data(_setup(server.root, server.mission, server.interval))[0])
+                if not post and url.path == "/api/options":
+                    return self.send_body(200, cli.redact_data(launch_options(server.root))[0])
+                if not post and url.path == "/api/watch":
+                    params = parse_qs(url.query, keep_blank_values=True)
+                    requested = params["mission"][0] if "mission" in params else server.mission
+                    safe = snapshot(server.root, requested, params.get("role", [None])[0])
+                    return self.send_body(200, safe)
+                if not post and url.path == "/api/worker":
+                    params = parse_qs(url.query, keep_blank_values=True)
+                    mission = params.get("mission", [None])[0]
+                    role = params.get("role", [None])[0]
+                    if not mission or not role:
+                        raise ValueError("Give a mission and role.")
+                    return self.send_body(200, worker_detail(server.root, mission, role))
+                if not post and url.path == "/api/diff":
+                    params = parse_qs(url.query, keep_blank_values=True)
+                    mission = params.get("mission", [None])[0]
+                    role = params.get("role", [None])[0]
+                    if not mission or not role:
+                        raise ValueError("Give a mission and role.")
+                    return self.send_body(200, diff(server.root, mission, role))
+                if post:
+                    action = web_actions.ACTIONS.get(url.path)
+                    if action is None:
+                        return self.send_body(404, {"error": "Unknown route."})
+                    data = self._json_body()
+                    if url.path == "/api/start":
+                        if not server.launch_lock.acquire(blocking=False):
+                            return self.send_body(409, {"error": "A launch is already in progress."})
+                        try:
+                            code, body = action(server.root, data)
+                        finally:
+                            server.launch_lock.release()
+                        post_mission = body.get("mission") if isinstance(body, dict) and isinstance(body.get("mission"), str) else None
+                    else:
+                        raw_mission = data.get("mission")
+                        lock = None
+                        if isinstance(raw_mission, str) and raw_mission.strip():
+                            post_mission = validate_mission_id(raw_mission.strip())
+                            lock = server.mission_lock(post_mission)
+                        if lock is not None and not lock.acquire(blocking=False):
+                            return self.send_body(409, {"error": "Another change is in progress for this mission."})
+                        try:
+                            code, body = action(server.root, data)
+                        finally:
+                            if lock is not None:
+                                lock.release()
+                    return self.send_body(code, _clean_post_body(server.root, post_mission, body))
+                self.send_body(404, {"error": "Unknown route."})
+            except ActionError as exc:
+                body = _clean_post_body(server.root, post_mission, exc.body) if post else exc.body
+                self.send_body(exc.status, body)
+            except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+                message = redact_text(str(exc)) if url.path != "/api/watch" else "Cannot read this mission. Check asw status."
+                body = _clean_post_body(server.root, post_mission, {"error": message}) if post else {"error": message}
+                self.send_body(400, body)
 
 
-def serve(root: Path, mission: str | None, interval: float) -> int:
-    with Dashboard(root, mission, interval) as server:
-        print(f"Open {server.origin}/#{server.token}\nKeep this URL private. Press Ctrl+C to stop serving.", flush=True)
+def _parse_dashboard_url(url: Any) -> tuple[int, str] | None:
+    if not isinstance(url, str):
+        return None
+    match = _DASHBOARD_URL_RE.fullmatch(url)
+    if match is None:
+        return None
+    port = int(match.group(1))
+    if not 1 <= port <= 65535:
+        return None
+    return port, match.group(2)
+
+
+def _read_dashboard_record(root: Path) -> dict[str, Any] | None:
+    try:
+        with ExitStack() as stack:
+            dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            stack.callback(os.close, dir_fd)
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(DASHBOARD_FILE, flags, dir_fd=dir_fd)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+                return None
+            if (info.st_mode & 0o077) != 0:
+                return None
+            if hasattr(os, "getuid") and info.st_uid != os.getuid():
+                return None
+            data = os.read(fd, 65536)
+    except (OSError, ValueError):
+        return None
+    try:
+        record = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    pid = record.get("pid")
+    pid_start = record.get("pid_start")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if not isinstance(pid_start, str) or not pid_start:
+        return None
+    if _parse_dashboard_url(record.get("url")) is None:
+        return None
+    return record
+
+
+def _write_dashboard_record(root: Path, record: dict[str, Any]) -> Path:
+    return write_private_text(root / DASHBOARD_FILE, json.dumps(record), mode=0o600)
+
+
+def _remove_dashboard_record(root: Path, *, pid: int, pid_start: str, url: str) -> None:
+    current = _read_dashboard_record(root)
+    if current is None:
+        return
+    if current.get("pid") == pid and current.get("pid_start") == pid_start and current.get("url") == url:
         try:
-            server.serve_forever()
-        except KeyboardInterrupt:
+            (root / DASHBOARD_FILE).unlink(missing_ok=True)
+        except OSError:
             pass
+
+
+def _dashboard_process_alive(record: dict[str, Any]) -> bool:
+    pid = record.get("pid")
+    pid_start = record.get("pid_start")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not isinstance(pid_start, str):
+        return False
+    info = spawn._process_info(pid)
+    return info is not None and not info[0].startswith("Z") and info[1] == pid_start
+
+
+def _probe_dashboard(record: dict[str, Any], *, timeout: float = _HEALTH_TIMEOUT) -> bool:
+    parsed = _parse_dashboard_url(record.get("url"))
+    if parsed is None:
+        return False
+    port, token = parsed
+    if not _dashboard_process_alive(record):
+        return False
+    conn: HTTPConnection | None = None
+    try:
+        conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
+        conn.request("GET", "/api/health", headers={
+            "Host": f"127.0.0.1:{port}",
+            "Authorization": f"Bearer {token}",
+        })
+        resp = conn.getresponse()
+        body = resp.read(1024)
+        if resp.status != 200:
+            return False
+        data = json.loads(body.decode("utf-8"))
+        return isinstance(data, dict) and data.get("ok") is True
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _wait_existing_dashboard(record: dict[str, Any], *, timeout: float | None = None) -> bool:
+    """True if ``record`` answers health; False if its process exited; raise if alive but unresponsive."""
+    wait_s = _START_TIMEOUT if timeout is None else timeout
+    deadline = time.monotonic() + wait_s
+    while True:
+        if _probe_dashboard(record):
+            return True
+        if not _dashboard_process_alive(record):
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"Dashboard process {record['pid']} is still running but did not answer /api/health in time."
+            )
+        time.sleep(min(0.1, remaining))
+
+
+def _worker_alive(worker: dict[str, Any], live_terminals: set[tuple[str, str]] | None) -> bool:
+    details = worker.get("details", {})
+    if details.get("dispatch_mode") == "herdr-core":
+        terminal_id = details.get("terminal_id")
+        if not terminal_id:
+            return False
+        token = details.get("spawn_token") or ""
+        if live_terminals is not None:
+            return (terminal_id, token) in live_terminals
+        pid = details.get("pid")
+        return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not spawn.worker_exited(details)
+    pid = details.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    return not spawn.worker_exited(details)
+
+
+def _mission_has_live_worker(mission_id: str, state: Any) -> bool:
+    active = spawn.active_workers(state)
+    if not active:
+        return False
+    live_terminals: set[tuple[str, str]] | None = None
+    if any(
+        (d := state.workers.get(r, {}).get("details", {})).get("dispatch_mode") == "herdr-core"
+        and d.get("terminal_id")
+        for r in active
+    ):
+        from asw import herdr
+
+        try:
+            live_terminals = {
+                (t["terminal_id"], t.get("token") or "")
+                for t in herdr.list_mission_terminals(mission_id)
+                if t.get("live")
+            }
+        except herdr.HerdrError:
+            live_terminals = None
+    return any(_worker_alive(state.workers.get(r, {}), live_terminals) for r in active)
+
+
+def _parse_iso_ts(value: Any) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _project_is_active(root: Path, idle_seconds: float, *, now: float | None = None) -> bool:
+    if not (root / DB_NAME).is_file():
+        return False
+    current = time.time() if now is None else now
+    try:
+        def _read(conn: sqlite3.Connection, initialized: bool) -> bool:
+            if not initialized:
+                return False
+            rows = conn.execute(
+                "SELECT DISTINCT mission_id FROM events WHERE event_type = 'mission_init'"
+            ).fetchall()
+            for (mission_id,) in rows:
+                events = _select_events(conn, mission_id)
+                if not any(ev.event_type is EventType.MISSION_INIT for ev in events):
+                    continue
+                state = spawn.mission_state(events)
+                if state.status != "ACTIVE" or _is_aborted(events)[0]:
+                    continue
+                if _mission_has_live_worker(mission_id, state):
+                    return True
+                lead_rec = _read_lead_json(root, mission_id)
+                if lead_rec is not None and _lead_running(lead_rec):
+                    return True
+                last_ev_ts = _parse_iso_ts(events[-1].timestamp)
+                if last_ev_ts is not None and (current - last_ev_ts) < idle_seconds:
+                    return True
+                for role, worker in state.workers.items():
+                    mtime = worker_log_mtime(root, mission_id, role, worker.get("details", {}))
+                    mtime_ts = _parse_iso_ts(mtime)
+                    if mtime_ts is not None and (current - mtime_ts) < idle_seconds:
+                        return True
+            return False
+
+        return LedgerStore(root)._read_ledger(_read)
+    except (sqlite3.Error, OSError, ValueError):
+        return True
+
+
+def ensure_dashboard(root: Path, *, timeout: float = _START_TIMEOUT) -> dict[str, Any]:
+    """Ensure one detached dashboard is running for ``root`` and return ``{"url", "started"}``."""
+    root = Path(root).resolve()
+    private_mkdir(root)
+    with exclusive(root / DASHBOARD_LOCK, "Dashboard start in progress.", wait=True):
+        existing = _read_dashboard_record(root)
+        if existing is not None:
+            if _wait_existing_dashboard(existing, timeout=timeout):
+                return {"url": existing["url"], "started": False}
+            try:
+                (root / DASHBOARD_FILE).unlink(missing_ok=True)
+            except OSError:
+                pass
+        cmd = [
+            stable_path(sys.executable),
+            "-P",
+            "-m", "asw.cli",
+            "watch", "--web", "--auto", "--lock-held",
+            "--squad-dir", str(root),
+            "--interval", "1.0",
+        ]
+        cwd = project_dir(root)
+        if not cwd.is_dir():
+            cwd = root.parent if root.parent.is_dir() else root
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=safe_python_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Dashboard process exited with status {proc.returncode}.")
+            rec = _read_dashboard_record(root)
+            if rec is not None and rec.get("pid") == proc.pid and _probe_dashboard(rec):
+                return {"url": rec["url"], "started": True}
+            time.sleep(0.05)
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        raise RuntimeError("Dashboard did not become ready in time.")
+
+
+def serve(
+    root: Path,
+    mission: str | None,
+    interval: float,
+    *,
+    project: Path | None = None,
+    squad_link: Path | None = None,
+    auto: bool = False,
+    lock_held: bool = False,
+    idle_timeout: float = _IDLE_TIMEOUT,
+) -> int:
+    root = Path(root).resolve()
+    if squad_link is not None:
+        cli._prepare_central_squad(root, squad_link)
+    else:
+        private_mkdir(root)
+    with ExitStack() as lock_stack:
+        if not lock_held:
+            lock_stack.enter_context(exclusive(root / DASHBOARD_LOCK, "Dashboard start in progress.", wait=True))
+            existing = _read_dashboard_record(root)
+            if existing is not None and _wait_existing_dashboard(existing):
+                print(
+                    f"Open {existing['url']}\nKeep this URL private. Dashboard is already running for this project.",
+                    flush=True,
+                )
+                return 0
+        pid = os.getpid()
+        info = spawn._process_info(pid)
+        if info is None:
+            raise RuntimeError("Cannot determine dashboard process start time.")
+        pid_start = info[1]
+        with Dashboard(
+            root, mission, interval,
+            project=project, squad_link=squad_link, auto=auto, idle_timeout=idle_timeout,
+        ) as server:
+            url = f"{server.origin}/#{server.token}"
+            _write_dashboard_record(root, {
+                "pid": pid,
+                "pid_start": pid_start,
+                "url": url,
+                "origin": server.origin,
+                "auto": bool(auto),
+            })
+            lock_stack.close()
+            if auto:
+                def _watch_idle() -> None:
+                    check_every = min(_IDLE_CHECK_INTERVAL, max(0.05, idle_timeout / 4))
+                    while not server._stop_event.wait(check_every):
+                        if (
+                            (time.monotonic() - server.last_request) >= idle_timeout
+                            and not _project_is_active(root, idle_timeout)
+                        ):
+                            server.shutdown()
+                            return
+
+                threading.Thread(target=_watch_idle, daemon=True).start()
+            else:
+                print(f"Open {url}\nKeep this URL private. Press Ctrl+C to stop serving.", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server._stop_event.set()
+                _remove_dashboard_record(root, pid=pid, pid_start=pid_start, url=url)
     return 0

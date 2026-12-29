@@ -142,25 +142,29 @@ def _setup_approve_mission(tmp_path: Path, monkeypatch, *, managed_worker: bool)
     }
 
 
-def test_verify_accepts_untracked_files_cleans_managed_base_and_leaves_unmanaged_alone(tmp_path, capsys):
+def test_verify_cleans_managed_base_and_refuses_untracked_head_and_unmanaged_base(tmp_path, capsys):
     ctx = _setup_verify_mission(tmp_path, managed_base=True, head_managed=False)
-    cmd = "touch run.log; mkdir -p __pycache__; touch __pycache__/m.pyc; test -f feature.txt"
-    code, out = _run_verify(capsys, ctx["squad"], "c1", cmd)
+    # Managed base keeps its own cleaning; ignored files never block.
+    (ctx["base_dir"] / "leftover.log").write_text("stale\n")
+    code, out = _run_verify(capsys, ctx["squad"], "c1", "test -f feature.txt")
     assert code == 0 and out["ok"] is True, out
-    assert claim_coverage(ctx["store"].events("m1"))["independently_verified"] == 1
-    assert not (ctx["base_dir"] / "run.log").exists()
-    assert not (ctx["base_dir"] / "__pycache__").exists()
+    assert not (ctx["base_dir"] / "leftover.log").exists()
     assert (ctx["base_dir"] / "keep.ignored").read_text() == "ignore me\n"
-    # Non-managed checkout (head_dir) keeps its untracked files untouched.
-    assert (ctx["head_dir"] / "run.log").exists()
-    assert (ctx["head_dir"] / "__pycache__" / "m.pyc").exists()
 
-    # Unmanaged base also accepts untracked files without deleting them.
+    # Pre-existing untracked file in the head checkout refuses without deleting it.
+    (ctx["head_dir"] / "stray.log").write_text("dirty\n")
+    code, out = _run_verify(capsys, ctx["squad"], "c2", "test -f feature.txt")
+    assert code == 2 and "stray.log" in out["message"] and "commit or remove" in out["message"].lower(), out
+    assert (ctx["head_dir"] / "stray.log").exists()
+    assert claim_coverage(ctx["store"].events("m1"))["independently_verified"] == 1
+
+    # Unmanaged base refuses untracked files too and leaves them untouched.
     ctx2 = _setup_verify_mission(tmp_path / "u", managed_base=False, head_managed=False)
-    code2, out2 = _run_verify(capsys, ctx2["squad"], "c1", "touch stray.log; test -f feature.txt")
-    assert code2 == 0 and out2["ok"] is True, out2
+    (ctx2["base_dir"] / "stray.log").write_text("dirty\n")
+    code2, out2 = _run_verify(capsys, ctx2["squad"], "c1", "test -f feature.txt")
+    assert code2 == 2 and "stray.log" in out2["message"], out2
     assert (ctx2["base_dir"] / "stray.log").exists()
-    assert (ctx2["head_dir"] / "stray.log").exists()
+    assert (ctx2["head_dir"] / "stray.log").exists() is False
 
 
 def test_verify_still_refuses_head_move_tracked_edit_and_index_change(tmp_path, capsys):
@@ -258,15 +262,15 @@ def test_concurrent_verify_does_not_clean_active_replays_files(tmp_path):
          "--mission-id", "m1", "worker", "c2", cmd_b],
         capture_output=True, text=True, env=proc_env, timeout=30,
     )
+    assert proc_b.returncode == 2, proc_b.stdout + proc_b.stderr
+    res_b = json.loads(proc_b.stdout)
+    assert "active_a.tmp" in res_b["message"] and "commit or remove" in res_b["message"].lower(), res_b
+    assert (ctx["base_dir"] / "active_a.tmp").exists()  # the active replay's file is not deleted
     b_done.write_text("done\n")
     out_a, err_a = proc_a.communicate(timeout=30)
-
-    assert proc_b.returncode == 0, proc_b.stdout + proc_b.stderr
     assert proc_a.returncode == 0, out_a + err_a
     res_a = json.loads(out_a)
-    res_b = json.loads(proc_b.stdout)
     assert res_a["ok"] is True and res_a["replay"]["base_exit_code"] == 1, res_a
-    assert res_b["ok"] is True and res_b["replay"]["base_exit_code"] == 1, res_b
     assert not (ctx["base_dir"] / "active_a.tmp").exists()
     assert not (ctx["base_dir"] / "active_b.tmp").exists()
     assert (ctx["base_dir"] / "keep.ignored").read_text() == "ignore me\n"
@@ -326,3 +330,27 @@ def test_approve_strict_before_allows_untracked_after_and_cleans_only_managed(tm
         "claim_commands": {"c1": '[ "$(basename "$PWD")" = base ] || echo dirty > app.txt; test -f feature.txt'},
     })
     assert code_t == 409, body_t
+
+
+def test_batch_verify_does_not_verify_from_other_claims_untracked_file(tmp_path):
+    from asw.schema import ClaimVerdict
+    from asw.verify import DIRTY_REFUSAL, replay_claims_parallel
+
+    ctx = _setup_verify_mission(tmp_path, managed_base=True, head_managed=True)
+    # Run sequentially (max_workers=1) so c1 deterministically leaves poison.tmp before c2 runs,
+    # with no timing dependency. c2 passes only if it sees c1's untracked file in the head checkout.
+    tasks = [
+        {
+            "claim_id": "c1", "role": "worker",
+            "command": '[ "$(basename "$PWD")" = base ] || echo ok > poison.tmp; test -f feature.txt',
+            "base_dir": ctx["base_dir"], "head_dir": ctx["head_dir"],
+        },
+        {
+            "claim_id": "c2", "role": "worker",
+            "command": "test -f poison.tmp",
+            "base_dir": ctx["base_dir"], "head_dir": ctx["head_dir"],
+        },
+    ]
+    replays = replay_claims_parallel(tasks, max_workers=1)
+    assert [r.verdict for r in replays] == [ClaimVerdict.VERIFIED, ClaimVerdict.NOT_VERIFIED], replays
+    assert DIRTY_REFUSAL in replays[1].reason and "poison.tmp" in replays[1].reason, replays[1]

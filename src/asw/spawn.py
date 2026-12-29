@@ -15,12 +15,13 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
 import uuid
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -63,6 +64,7 @@ from asw.schema import (
     WorkerRunState,
 )
 from asw.store import (
+    BEFORE_MOVE_SUFFIX,
     LedgerStore,
     Transaction,
     active_workers,
@@ -116,6 +118,7 @@ class WaitOutcome:
     elapsed_s: float
     log_path: Path
     ownership_unknown: bool = False
+    budget_reason: str | None = None
 
 
 # Children of this process, kept so that exited ones can be reaped (a zombie looks alive).
@@ -484,9 +487,9 @@ def check_budgets_before_spawn(
     budget = state.budget
     workers = state.workers.values()
     if spent_usd is None:
-        spent_usd = sum(w.get("cost_usd", 0.0) for w in workers)
+        spent_usd = sum(float(w.get("cost_usd") or 0.0) for w in workers)
     if spent_tokens is None:
-        spent_tokens = sum(w.get("tokens_used", 0) for w in workers)
+        spent_tokens = sum(int(w.get("tokens_used") or 0) for w in workers)
     if state.spawns_used >= budget.max_spawns:
         raise BudgetExceededError(f"max_spawns reached: {state.spawns_used}/{budget.max_spawns}")
     if state.wave > budget.max_waves:
@@ -814,44 +817,106 @@ def _tokens(*values: Any) -> int:
     return int(sum(_number(v) for v in values))
 
 
-def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
-    """``claude`` and ``agy`` envelopes, single or stream-json: the last result and the last usage win.
+def _cost_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
 
-    agy's stream-json wraps its final envelope as ``{"event": "result", "result": {...}}``.
+
+def _usage_tokens(usage: dict[str, Any]) -> int:
+    return _tokens(
+        usage.get("input_tokens", usage.get("inputTokens")),
+        usage.get("output_tokens", usage.get("outputTokens")),
+        usage.get("cache_creation_input_tokens"),
+        usage.get("cache_read_input_tokens", usage.get("cache_read_tokens")),
+    )
+
+
+def _usage_cost(source: dict[str, Any], usage: dict[str, Any]) -> float | None:
+    cost = _cost_number(source.get("total_cost_usd", source.get("cost_usd")))
+    if cost is None and isinstance(usage.get("cost"), dict):
+        cost = _cost_number(usage["cost"].get("total"))
+    return cost
+
+
+def _accumulate_envelope(
+    envelope: dict[str, Any],
+    index: int,
+    streamed: dict[Any, tuple[int, float | None]],
+    final_tokens: int | None,
+    final_cost: float | None,
+) -> tuple[dict[str, Any] | None, int | None, float | None]:
+    """Fold one ``claude``/``agy`` envelope into streamed/final usage state."""
+    if _result_dict(envelope) is not None:  # a bare WorkerResult: its own numbers are not the host's
+        return None, final_tokens, final_cost
+    inner = envelope.get("result")
+    if envelope.get("event") == "result" and isinstance(inner, dict) and _result_dict(inner) is None:
+        envelope = inner  # unwrap only an inner envelope, never the WorkerResult itself
+    found = next(
+        (r for key in ("structured_output", "result", "response") if (r := _result_dict(envelope.get(key)))),
+        None,
+    )
+    message = envelope.get("message") if isinstance(envelope.get("message"), dict) else None
+    step = envelope.get("step_update") if isinstance(envelope.get("step_update"), dict) else None
+    is_assistant = envelope.get("type") in ("assistant", "message_end") or envelope.get("event") == "assistant"
+    if message is not None and is_assistant and message.get("role", "assistant") == "assistant":
+        usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+        if usage:
+            key = message.get("id")
+            key = key if isinstance(key, str) and key else ("message", index)
+            streamed[key] = (_usage_tokens(usage), _usage_cost(envelope, usage))
+        return found, final_tokens, final_cost
+    if envelope.get("event") == "step_update" and step is not None:
+        usage = step.get("usage") if isinstance(step.get("usage"), dict) else {}
+        if usage:
+            step_index = step.get("step_index")
+            key = ("step", step_index) if isinstance(step_index, int) else ("step", index)
+            streamed[key] = (_usage_tokens(usage), _usage_cost(step, usage))
+        return found, final_tokens, final_cost
+    usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
+    if usage:
+        final_tokens = _usage_tokens(usage)
+        final_cost = _usage_cost(envelope, usage)
+    return found, final_tokens, final_cost
+
+
+def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float | None]:
+    """``claude`` and ``agy`` envelopes, single or stream-json.
+
+    A killed worker never writes its final result envelope, so usage is accumulated from its
+    streamed assistant messages (one entry per message id/step, latest usage wins). Once a final
+    envelope with usage exists, only that envelope's usage counts. agy's stream-json wraps its
+    final envelope as ``{"event": "result", "result": {...}}``.
     """
-    result, tokens, cost = None, 0, 0.0
-    for envelope in envelopes:
-        if _result_dict(envelope) is not None:  # a bare WorkerResult: its own numbers are not the host's
-            continue
-        inner = envelope.get("result")
-        if envelope.get("event") == "result" and isinstance(inner, dict) and _result_dict(inner) is None:
-            envelope = inner  # unwrap only an inner envelope, never the WorkerResult itself
-        found = next(
-            (r for key in ("structured_output", "result", "response") if (r := _result_dict(envelope.get(key)))),
-            None,
+    result, final_tokens, final_cost = None, None, None
+    streamed: dict[Any, tuple[int, float | None]] = {}
+    for index, envelope in enumerate(envelopes):
+        found, final_tokens, final_cost = _accumulate_envelope(
+            envelope, index, streamed, final_tokens, final_cost,
         )
         result = found or result
-        usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-        tokens = _tokens(
-            usage.get("input_tokens", usage.get("inputTokens")),
-            usage.get("output_tokens", usage.get("outputTokens")),
-            usage.get("cache_creation_input_tokens"),
-            usage.get("cache_read_input_tokens", usage.get("cache_read_tokens")),
-        ) or tokens
-        cost = _number(envelope.get("total_cost_usd", envelope.get("cost_usd"))) or cost
-    return result, tokens, cost
+    if final_tokens is not None:
+        return result, final_tokens, final_cost
+    tokens = sum(tokens for tokens, _ in streamed.values())
+    costs = [cost for _, cost in streamed.values() if cost is not None]
+    return result, tokens, (sum(costs) if costs else None)
 
 
 def _codex_result(
     events: list[dict[str, Any]], codex_output_path: Path | None
-) -> tuple[dict[str, Any] | None, int, float]:
-    tokens, cost, message = 0, 0.0, None
+) -> tuple[dict[str, Any] | None, int, float | None]:
+    tokens, cost, saw_cost, message = 0, 0.0, False, None
     for event in events:
         kind = event.get("type")
         if kind == "turn.completed" and isinstance(event.get("usage"), dict):
             usage = event["usage"]
             tokens += _tokens(usage.get("input_tokens"), usage.get("output_tokens"))
-            cost += _number(event.get("cost_usd", usage.get("cost_usd")))
+            reported = _cost_number(event.get("cost_usd", usage.get("cost_usd")))
+            if reported is not None:
+                saw_cost = True
+                cost += reported
         elif kind == "item.completed" and isinstance(event.get("item"), dict):
             item = event["item"]
             if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
@@ -862,10 +927,10 @@ def _codex_result(
             result = _result_dict(Path(codex_output_path).read_text(encoding="utf-8"))
         except OSError:
             result = None
-    return result or _result_dict(message), tokens, cost
+    return result or _result_dict(message), tokens, (cost if saw_cost else None)
 
 
-def _pi_result(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
+def _pi_result(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float | None]:
     """Usage is on the assistant message of ``message_end``; ``turn_end`` repeats it, so use it only as a fallback."""
 
     def assistant(kind: str) -> list[dict[str, Any]]:
@@ -876,25 +941,28 @@ def _pi_result(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int
         ]
 
     messages = assistant("message_end") or assistant("turn_end")
-    tokens, cost, result = 0, 0.0, None
+    tokens, cost, saw_cost, result = 0, 0.0, False, None
     for message in messages:
         usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
         tokens += _tokens(
             usage.get("input"), usage.get("output"), usage.get("cacheRead"), usage.get("cacheWrite")
         )
-        cost += _number(usage["cost"].get("total")) if isinstance(usage.get("cost"), dict) else 0.0
+        reported = _cost_number(usage["cost"].get("total")) if isinstance(usage.get("cost"), dict) else None
+        if reported is not None:
+            saw_cost = True
+            cost += reported
         content = message.get("content")
         text = content if isinstance(content, str) else "".join(
             part.get("text", "") for part in content or []
             if isinstance(part, dict) and part.get("type") == "text"
         )
         result = _result_dict(text) or result
-    return result, tokens, cost
+    return result, tokens, (cost if saw_cost else None)
 
 
 def extract_host_result_and_usage(
     harness: str, raw_stdout: str, *, codex_output_path: Path | None = None
-) -> tuple[dict[str, Any] | None, int, float]:
+) -> tuple[dict[str, Any] | None, int, float | None]:
     """``(result, tokens_used, cost_usd)`` from a worker's own CLI output.
 
     Spend is what the host observed in the CLI envelope, never what the worker wrote:
@@ -904,7 +972,7 @@ def extract_host_result_and_usage(
     if harness not in ("claude", "agy", "codex", "pi"):
         raise ValueError(f"Unknown harness: {harness}")
 
-    def parse(objects: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
+    def parse(objects: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float | None]:
         if harness == "codex":
             result, tokens, cost = _codex_result(objects, codex_output_path)
         elif harness == "pi":
@@ -927,7 +995,7 @@ def extract_host_result_and_usage(
     return _result_with_host_usage(result, tokens, cost), tokens, cost
 
 
-def _result_with_host_usage(result: dict[str, Any], tokens: int, cost: float) -> dict[str, Any]:
+def _result_with_host_usage(result: dict[str, Any], tokens: int, cost: float | None) -> dict[str, Any]:
     dropped = list(getattr(result, "dropped_keys", ()))
     clean = {k: v for k, v in result.items() if k not in ("tokens_used", "cost_usd")}
     return _ResultDict({**clean, "tokens_used": tokens, "cost_usd": cost}, dropped_keys=dropped)
@@ -940,6 +1008,8 @@ _PI_PROGRESS = (
     b'{"type":"tool_execution_', b'{"type":"agent_end",', b'{"type":"turn_end",',
     b'{"type":"message_end","message":{"role":"toolResult",',
 )
+# Live usage keeps compact turn_end lines because older Pi streams omit message_end.
+_PI_LIVE_SKIP = tuple(p for p in _PI_PROGRESS if p != b'{"type":"turn_end",')
 
 
 def _pi_messages(path: Path) -> list[dict[str, Any]]:
@@ -962,7 +1032,7 @@ def _pi_messages(path: Path) -> list[dict[str, Any]]:
     return messages
 
 
-def _read_host_output(harness: str, path: Path) -> tuple[dict[str, Any] | None, int, float]:
+def _read_host_output(harness: str, path: Path) -> tuple[dict[str, Any] | None, int, float | None]:
     if harness == "pi" and (messages := _pi_messages(path)):
         result, tokens, cost = _pi_result(messages)
         if result is not None:
@@ -980,7 +1050,7 @@ _UNSET = object()
 def collect_worker_result(
     store: LedgerStore, mission_id: str, role: str, *, squad_dir: Path | None = None,
     spawn_token: Any = _UNSET, log_path: Any = _UNSET, dropped_keys: list[str] | None = None,
-) -> tuple[Path, dict[str, Any], int, float]:
+) -> tuple[Path, dict[str, Any], int, float | None]:
     """Read ``role``'s recorded output, and write ``<mission>/results/<role>.json`` from this process.
 
     Bound to the launch current when collection starts: a relaunch yields an error instead of
@@ -1043,20 +1113,164 @@ def collect_worker_result(
             discard_launch_capture(store.events(mission_id), role, bound_log, spawn_token=bound_token)
 
 
+@dataclass
+class _LiveLogState:
+    harness: str
+    inode: int = -1
+    sig: tuple[int, int] | None = None
+    offset: int = 0
+    index: int = 0
+    streamed: dict[Any, tuple[int, float | None]] = field(default_factory=dict)
+    final_tokens: int | None = None
+    final_cost: float | None = None
+    pi_tokens: int = 0
+    pi_cost: float = 0.0
+    pi_saw_cost: bool = False
+    pi_saw_msg: bool = False
+    pi_turn_tokens: int = 0
+    pi_turn_cost: float = 0.0
+    pi_turn_saw_cost: bool = False
+    codex_tokens: int = 0
+    codex_cost: float = 0.0
+    codex_saw_cost: bool = False
+    usage: tuple[int, float | None] = (0, None)
+
+    def reset(self, inode: int) -> None:
+        self.inode = inode
+        self.offset = 0
+        self.index = 0
+        self.streamed.clear()
+        self.final_tokens = None
+        self.final_cost = None
+        self.pi_tokens = self.pi_turn_tokens = self.codex_tokens = 0
+        self.pi_cost = self.pi_turn_cost = self.codex_cost = 0.0
+        self.pi_saw_cost = self.pi_turn_saw_cost = self.codex_saw_cost = False
+        self.pi_saw_msg = False
+        self.usage = (0, None)
+
+    def apply(self, event: dict[str, Any]) -> None:
+        idx = self.index
+        self.index += 1
+        if self.harness == "codex":
+            if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+                usage = event["usage"]
+                self.codex_tokens += _tokens(usage.get("input_tokens"), usage.get("output_tokens"))
+                reported = _cost_number(event.get("cost_usd", usage.get("cost_usd")))
+                if reported is not None:
+                    self.codex_saw_cost = True
+                    self.codex_cost += reported
+        elif self.harness == "pi":
+            kind = event.get("type")
+            msg = event.get("message") if isinstance(event.get("message"), dict) else None
+            if kind in ("message_end", "turn_end") and msg is not None and msg.get("role", "assistant") == "assistant":
+                usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+                tok = _tokens(usage.get("input"), usage.get("output"), usage.get("cacheRead"), usage.get("cacheWrite"))
+                reported = _cost_number(usage["cost"].get("total")) if isinstance(usage.get("cost"), dict) else None
+                if kind == "message_end":
+                    self.pi_saw_msg = True
+                    self.pi_tokens += tok
+                    if reported is not None:
+                        self.pi_saw_cost = True
+                        self.pi_cost += reported
+                else:
+                    self.pi_turn_tokens += tok
+                    if reported is not None:
+                        self.pi_turn_saw_cost = True
+                        self.pi_turn_cost += reported
+        else:
+            _, self.final_tokens, self.final_cost = _accumulate_envelope(
+                event, idx, self.streamed, self.final_tokens, self.final_cost,
+            )
+
+    def current_usage(self) -> tuple[int, float | None]:
+        if self.harness == "codex":
+            return self.codex_tokens, (self.codex_cost if self.codex_saw_cost else None)
+        if self.harness == "pi":
+            if self.pi_saw_msg:
+                return self.pi_tokens, (self.pi_cost if self.pi_saw_cost else None)
+            return self.pi_turn_tokens, (self.pi_turn_cost if self.pi_turn_saw_cost else None)
+        if self.final_tokens is not None:
+            return self.final_tokens, self.final_cost
+        tokens = sum(t for t, _ in self.streamed.values())
+        costs = [c for _, c in self.streamed.values() if c is not None]
+        return tokens, (sum(costs) if costs else None)
+
+
+class LiveUsageCache:
+    """Incrementally parse active workers' logs without re-reading unchanged or parsed bytes."""
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[Any, str], _LiveLogState] = {}
+
+    def read(self, key: tuple[Any, str], harness: str, path: Path) -> tuple[int, float | None]:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return 0, None
+        if not stat.S_ISREG(st.st_mode):
+            return 0, None
+        sig = (st.st_size, st.st_mtime_ns)
+        entry = self._entries.get(key)
+        if entry is not None and entry.sig == sig and entry.inode == st.st_ino and entry.harness == harness:
+            return entry.usage
+        if entry is None or entry.harness != harness:
+            entry = _LiveLogState(harness=harness, inode=st.st_ino)
+            self._entries[key] = entry
+        elif entry.inode != st.st_ino or st.st_size < entry.offset or st.st_size == entry.offset:
+            entry.reset(st.st_ino)
+        try:
+            with path.open("rb") as fh:
+                fh.seek(entry.offset)
+                raw = fh.read(max(0, st.st_size - entry.offset))
+        except OSError:
+            return 0, None
+        if not raw:
+            entry.sig = sig
+            return entry.usage
+        lines = raw.splitlines(keepends=True)
+        consumed = 0
+        for i, line in enumerate(lines):
+            complete = line.endswith((b"\n", b"\r"))
+            if not complete and i == len(lines) - 1:
+                try:
+                    event = json.loads(line.decode("utf-8", errors="replace"), parse_constant=_reject_constant)
+                except (ValueError, RecursionError):
+                    break  # partial line still being written; retry from here next check
+                if isinstance(event, dict):
+                    entry.apply(event)
+                consumed += len(line)
+                break
+            consumed += len(line)
+            if harness == "pi" and line.startswith(_PI_LIVE_SKIP):
+                continue
+            if b"{" not in line:
+                continue
+            try:
+                event = json.loads(line.decode("utf-8", errors="replace"), parse_constant=_reject_constant)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(event, dict):
+                entry.apply(event)
+        entry.offset += consumed
+        entry.sig = sig
+        entry.usage = entry.current_usage()
+        return entry.usage
+
+
 def host_usage(
     store: LedgerStore, mission_id: str, role: str, spawn_token: Any = _UNSET, log_path: Any = _UNSET
-) -> tuple[int, float]:
-    """Spend observed in ``role``'s CLI output; ``(0, 0.0)`` when there is none to read."""
+) -> tuple[int, float | None]:
+    """Spend observed in ``role``'s CLI output; ``(0, None)`` when there is none to read."""
     try:
         details = mission_state(store.events(mission_id)).workers[role].get("details", {})
         if spawn_token is not _UNSET and details.get("spawn_token") != spawn_token:
-            return 0, 0.0
+            return 0, None
         if log_path is not _UNSET and str(details.get("log_path") or "") != str(log_path):
-            return 0, 0.0
+            return 0, None
         log_path = Path(details["log_path"])
         _, tokens, cost = _read_host_output(details["harness"], log_path)
     except (KeyError, OSError, ValueError):
-        return 0, 0.0
+        return 0, None
     return tokens, cost
 
 
@@ -1113,6 +1327,7 @@ def spawn_worker(
     herdr_runner: herdr.Runner | None = None,
     limits: dict[str, Any] | None = None,
     extra_details: dict[str, Any] | None = None,
+    held_out_roots: Iterable[Path | str] = (),
 ) -> SpawnRecord:
     """Commit the intent to spawn, launch in a new process group, then record the pid.
 
@@ -1135,20 +1350,58 @@ def spawn_worker(
 
     # Refuse before writing anything; re-checked authoritatively under the write lock.
     with store.transaction() as tx:
-        _check_spawnable(tx, mission_id, role)
-        earlier = [e for e in tx.events(mission_id) if e.role == role]
+        state = _check_spawnable(tx, mission_id, role)
+        all_events = tx.events(mission_id)
+        earlier = [e for e in all_events if e.role == role]
     if live_processes(earlier, role):
         raise RuntimeError(f"An earlier process of {role} still runs; run `asw reap --role {role}` first")
 
     token = uuid.uuid4().hex
+    squad_root = Path(squad_dir or store.squad_dir)
     for name in ("guards", "briefs", "logs", "results", "tmp"):
-        ledger_path(squad_dir or store.squad_dir, mission_id, name)
-    base = ledger_path(squad_dir or store.squad_dir, mission_id).resolve()
+        ledger_path(squad_root, mission_id, name)
+    base = ledger_path(squad_root, mission_id).resolve()
     # These paths are recorded and read back, so they cannot be redacted.
     refuse_secret("The path of the ledger or the work directory", base, work_dir)
-    guard = compile_harness_guard(policy, base / "guards" / token)
-    schema_path = write_result_schema(base / "guards" / token)
+    bundle_roots: list[Path | str] = list(held_out_roots)
+    if recorded_bundle := state.defaults.get("held_out_bundle"):
+        bundle_roots.append(recorded_bundle)
+    if given_bundle := next(
+        (e.payload["held_out_bundle_given"] for e in reversed(all_events)
+         if e.event_type is EventType.MISSION_PLAN and e.payload.get("held_out_bundle_given")),
+        None,
+    ):
+        bundle_roots.append(given_bundle)
     prompt_path = base / "briefs" / f"{role}.md"
+    worker_tmp_dir = (base / "tmp").resolve() / role
+    raw_brief = squad_root / mission_id / "briefs" / f"{role}.md"
+    raw_tmp = squad_root / mission_id / "tmp" / role
+    before_move: list[Path] = []
+    if squad_root.name:
+        before_move.append(squad_root.with_name(f"{squad_root.name}{BEFORE_MOVE_SUFFIX}"))
+    if base_repo := state.defaults.get("base_repo"):
+        before_move.append(Path(base_repo) / f".agent-swarm{BEFORE_MOVE_SUFFIX}")
+    work_path = Path(os.path.abspath(os.path.expanduser(str(work_dir))))
+    ceilings = {
+        Path(p).resolve() for p in os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep)
+        if p and os.path.isabs(p)
+    }
+    for directory in (work_path, *work_path.parents):
+        if directory != work_path and directory.resolve() in ceilings:
+            break
+        if (os.path.lexists(directory / ".agent-swarm")
+                or os.path.lexists(directory / f".agent-swarm{BEFORE_MOVE_SUFFIX}")):
+            before_move.append(directory / f".agent-swarm{BEFORE_MOVE_SUFFIX}")
+        if os.path.lexists(directory / ".git"):
+            break
+    guard = compile_harness_guard(
+        policy, base / "guards" / token,
+        blocked_roots=[squad_root, *before_move, *bundle_roots],
+        allowed_files=[prompt_path, raw_brief],
+        allowed_dirs=[worker_tmp_dir, raw_tmp, work_dir],
+        work_dir=work_dir,
+    )
+    schema_path = write_result_schema(base / "guards" / token)
     log_path = base / "logs" / f"{role}-{token}.log"
     safe_prompt = redact_text(prompt_text)  # before any command is built: agy takes the brief as an argument
     command = list(
@@ -1194,6 +1447,7 @@ def spawn_worker(
                 "command_override": command_override is not None,
                 "dispatch_mode": dispatch_mode,
                 "streams_output": streams,
+                "null_unreported_cost": True,
                 **({"limits": limits} if limits is not None else {}),
                 **safe_details,
             },
@@ -1456,6 +1710,25 @@ SCREEN_LINES = 200  # history lines read with the screen
 SCREEN_POLL_S = 2.0  # longest single herdr wait, so the screen is read often enough to see output change
 
 
+def stop_worker(record: SpawnRecord, *, herdr_runner: herdr.Runner | None = None) -> bool:
+    """Stop a worker's process group or herdr terminal; returns ``ownership_unknown``."""
+    if record.dispatch_mode == "herdr-core" and record.terminal_id:
+        herdr.kill_and_remove_terminal(record.terminal_id, labels=record_labels(record), runner=herdr_runner)
+        return False
+    proc = _CHILDREN.get(record.pid)
+    try:
+        owned = owns_group(record.pid, record.pgid, record.pid_start, record.spawn_token)
+    except _UnknownOwner:
+        if record.pid_start is None and not record.spawn_token:
+            return True
+        raise
+    if owned:
+        kill_process_group(record.pgid)
+        if proc:
+            proc.wait(timeout=5)
+    return False
+
+
 def _wait_terminal_worker(
     record: SpawnRecord,
     *,
@@ -1463,6 +1736,8 @@ def _wait_terminal_worker(
     no_output_stall_s: float,
     poll_interval_s: float,
     runner: herdr.Runner | None,
+    budget_check: Callable[[], str | None] | None = None,
+    budget_check_interval_s: float = 15.0,
 ) -> WaitOutcome:
     """Wait for the terminal's program to exit, reading its screen to detect silence.
 
@@ -1481,8 +1756,10 @@ def _wait_terminal_worker(
         no_output_stall_s = math.inf
     start = time.monotonic()
     exit_code, timed_out, stalled, gone = None, False, False, False
+    budget_reason: str | None = None
     last_text: str | None = None
     last_change = start
+    last_budget_check: float | None = None
 
     def capture() -> None:
         nonlocal last_text, last_change, gone
@@ -1512,10 +1789,32 @@ def _wait_terminal_worker(
         if silent_for >= no_output_stall_s:
             stalled = True
             break
+        if budget_check is not None and (
+            last_budget_check is None or now - last_budget_check >= budget_check_interval_s
+        ):
+            last_budget_check = now
+            budget_reason = budget_check()
+            if budget_reason:
+                try:
+                    terminal = herdr.get_terminal(record.terminal_id, runner=runner)
+                except herdr.HerdrError:
+                    terminal = {"state": "unknown"}
+                if terminal is None or not herdr._labels_match(terminal, record_labels(record)):
+                    budget_reason = None
+                    capture()
+                elif terminal.get("state") == "finished":
+                    budget_reason = None
+                    exit_code = terminal.get("exit_code")
+                    capture()
+                break
         try:
+            wait_cap = min(SCREEN_POLL_S, remaining, max(1.0, no_output_stall_s - silent_for))
+            if budget_check is not None:
+                budget_left = max(0.05, budget_check_interval_s - (now - (last_budget_check or now)))
+                wait_cap = min(wait_cap, budget_left)
             result = herdr.wait_terminal(
                 record.terminal_id,
-                timeout_s=min(SCREEN_POLL_S, remaining, max(1.0, no_output_stall_s - silent_for)),
+                timeout_s=wait_cap,
                 runner=runner,
             )
         except herdr.HerdrError as exc:
@@ -1537,7 +1836,7 @@ def _wait_terminal_worker(
     try:
         herdr.kill_and_remove_terminal(record.terminal_id, labels=record_labels(record), runner=runner)
     except herdr.HerdrError:
-        if timed_out or stalled:  # it may still run, so it may not be recorded as ended
+        if timed_out or stalled or budget_reason:  # it may still run, so it may not be recorded as ended
             raise
         # The program has ended: that its terminal is still there must not hide the result. Collecting retries.
     discard_capture(record.log_path, _record_processes(record))
@@ -1548,6 +1847,7 @@ def _wait_terminal_worker(
         stalled=stalled,
         elapsed_s=time.monotonic() - start,
         log_path=record.log_path,
+        budget_reason=budget_reason,
     )
 
 
@@ -1559,6 +1859,8 @@ def wait_worker(
     no_output_stall_s: float = 600.0,
     poll_interval_s: float = 0.05,
     herdr_runner: herdr.Runner | None = None,
+    budget_check: Callable[[], str | None] | None = None,
+    budget_check_interval_s: float = 15.0,
 ) -> WaitOutcome:
     """Block until the worker exits, stalls, or runs out of time; leave no group members.
 
@@ -1572,6 +1874,7 @@ def wait_worker(
         return _wait_terminal_worker(
             record, wall_timeout_s=wall_timeout_s, no_output_stall_s=no_output_stall_s,
             poll_interval_s=poll_interval_s, runner=herdr_runner,
+            budget_check=budget_check, budget_check_interval_s=budget_check_interval_s,
         )
     proc = proc or _CHILDREN.get(record.pid)
     start = time.monotonic()
@@ -1581,6 +1884,7 @@ def wait_worker(
     signature = _log_signature(record.log_path)
     # Silence before this call counts too: date the last output from the log's mtime.
     last_output = start - (max(0.0, time.time() - signature[1] / 1e9) if signature else 0.0)
+    last_budget_check: float | None = None
 
     def exited() -> bool:
         if proc:
@@ -1601,6 +1905,7 @@ def wait_worker(
             raise
 
     timed_out = stalled = False
+    budget_reason: str | None = None
     while True:
         if exited():
             if group_owned():
@@ -1618,6 +1923,22 @@ def wait_worker(
                 if proc:
                     proc.wait(timeout=5)
             break
+        if budget_check is not None and (
+            last_budget_check is None or now - last_budget_check >= budget_check_interval_s
+        ):
+            last_budget_check = now
+            budget_reason = budget_check()
+            if budget_reason:
+                if exited():
+                    budget_reason = None
+                    if group_owned():
+                        kill_process_group(record.pgid)
+                    break
+                if group_owned():
+                    kill_process_group(record.pgid)
+                    if proc:
+                        proc.wait(timeout=5)
+                break
         time.sleep(poll_interval_s)
 
     discard_capture(record.log_path, _record_processes(record))
@@ -1629,6 +1950,7 @@ def wait_worker(
         elapsed_s=time.monotonic() - start,
         log_path=record.log_path,
         ownership_unknown=ownership_unknown,
+        budget_reason=budget_reason,
     )
 
 
@@ -1709,6 +2031,17 @@ def reap_worker(
         # Discard what is confirmed gone before reporting the group whose ownership is unknown.
         discard_captures(events, role)
         raise
+    reap_payload: dict[str, Any] = {"reason": redact_text(reason)}
+    prior_latest = next((e.event_type for e in reversed(events) if e.role == role and e.event_type in (
+        EventType.WORKER_SPAWNING, EventType.WORKER_REAP)), None)
+    if prior_latest is not EventType.WORKER_REAP:
+        tokens, cost = host_usage(
+            store, mission_id, role,
+            spawn_token=state.workers[role].get("details", {}).get("spawn_token", _UNSET),
+        )
+        if tokens or cost is not None:
+            reap_payload["tokens_used"] = tokens
+            reap_payload["cost_usd"] = cost
     cleanup_events = None
     with store.transaction() as tx:
         recorded = tx.events(mission_id)
@@ -1725,7 +2058,7 @@ def reap_worker(
         if not started:
             if latest is not EventType.WORKER_REAP:
                 cleanup_events = [*recorded, tx.append(
-                    mission_id, EventType.WORKER_REAP, {"reason": redact_text(reason)}, role)]
+                    mission_id, EventType.WORKER_REAP, reap_payload, role)]
             else:
                 cleanup_events = recorded
     if cleanup_events is not None:

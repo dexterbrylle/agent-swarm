@@ -46,6 +46,7 @@ from asw.schema import (
 )
 
 DB_NAME = "ledger.db"
+BEFORE_MOVE_SUFFIX = ".before-move"
 FINISHED_STATUS = "FINISHED"
 
 ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -777,8 +778,12 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
     state.claims = claims.records()
     state.superseded_claims = claims.superseded_records()
     state.checklist = copy.deepcopy(checklist.rows(claims))
-    for role, (cost, tokens) in effective_spend_by_role(ordered).items():
-        state.workers[role]["cost_usd"], state.workers[role]["tokens_used"] = cost, tokens
+    by_role, incomplete_roles = _role_spend(effective_spend_by_launch(ordered))
+    for role, (cost, tokens) in by_role.items():
+        worker = state.workers[role]
+        worker["cost_usd"], worker["tokens_used"] = cost, tokens
+        worker["cost_incomplete"] = role in incomplete_roles
+    state.unreported_cost = sorted(incomplete_roles)
     return state
 
 
@@ -788,16 +793,15 @@ def fold_events(events: list[LedgerEvent]) -> MissionState:
 MAX_COST_USD, MAX_TOKENS = 1e9, 10**15  # beyond these a figure is garbage, and could swamp every total
 
 
-def _parse_spend_fields(data: Any) -> tuple[float, int, bool]:
+def _parse_spend_fields(data: Any) -> tuple[float | None, int, bool]:
     """Safely parse ``(cost_usd, tokens_used, malformed)`` without raising or leaking raw values."""
     if not isinstance(data, dict):
-        return 0.0, 0, True
+        return None, 0, True
     malformed = False
-    cost = 0.0
-    raw_cost = data.get("cost_usd", 0.0)
+    cost: float | None = None
+    raw_cost = data.get("cost_usd")
     if raw_cost is None:
-        if "cost_usd" in data:
-            malformed = True
+        pass  # missing or explicit null: not reported, never zero
     elif isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
         malformed = True
     elif not 0 <= raw_cost <= MAX_COST_USD:  # also false for NaN
@@ -817,69 +821,149 @@ def _parse_spend_fields(data: Any) -> tuple[float, int, bool]:
     return cost, tokens, malformed
 
 
+def _has_spend_fields(data: Any) -> bool:
+    return isinstance(data, dict) and ("tokens_used" in data or "cost_usd" in data)
+
+
 def malformed_spend_count(events: Iterable[LedgerEvent]) -> int:
     """Count terminal worker events carrying invalid, negative, or non-finite spend values."""
     bad = 0
     for event in events:
-        if event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL):
+        if event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP):
             data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
+            if event.event_type is EventType.WORKER_REAP and not _has_spend_fields(data):
+                continue
             _, _, malformed = _parse_spend_fields(data if isinstance(data, dict) else {})
             if malformed:
                 bad += 1
     return bad
 
 
-def effective_spend_by_launch(events: Iterable[LedgerEvent]) -> dict[tuple[str | None, Any], tuple[float, int]]:
+def _legacy_zero_unreported(payload: Any) -> bool:
+    return (
+        isinstance(payload, dict)
+        and payload.get("harness") in ("codex", "agy")
+        and payload.get("null_unreported_cost") is not True
+    )
+
+
+def effective_spend_by_launch(
+    events: Iterable[LedgerEvent],
+) -> dict[tuple[str | None, Any], tuple[float | None, int]]:
     """``{(role, launch): (cost_usd, tokens)}``: what each launch spent, counted once.
 
     A launch is a ``WORKER_SPAWNING`` event and everything the role records after it. A failure
     followed by a completion of the same launch reads the same log, so both carry the same
     figures: the larger of the launch's terminal events stands. A terminal event with no launch
-    before it is its own launch. Raw events are untouched; this is a view of them.
+    before it is its own launch. Raw events are untouched; this is a view of them. A missing
+    cost stays ``None``; legacy codex/agy launches without ``null_unreported_cost`` treat zero
+    cost with tokens as not reported.
     """
-    launches: dict[tuple[str | None, Any], tuple[float, int]] = {}
+    launches: dict[tuple[str | None, Any], tuple[float | None, int]] = {}
     current: dict[str | None, Any] = {}
+    legacy: dict[str | None, bool] = {}
+    launch_legacy: dict[tuple[str | None, Any], bool] = {}
     for event in sorted(events, key=lambda e: e.seq):
         if event.event_type is EventType.WORKER_SPAWNING:
             current[event.role] = event.seq
+            legacy[event.role] = _legacy_zero_unreported(event.payload)
             continue
-        if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL):
+        if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP):
             continue
         if event_time(event) is None:
             continue
         data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
+        if event.event_type is EventType.WORKER_REAP and not _has_spend_fields(data):
+            continue
         cost, tokens, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
         key = (event.role, current.get(event.role, ("orphan", event.seq)))
-        prior = launches.get(key, (0.0, 0))
-        launches[key] = (max(prior[0], cost), max(prior[1], tokens))
+        prior = launches.get(key)
+        if prior is None:
+            merged_cost, merged_tokens = cost, tokens
+        else:
+            reported = [c for c in (prior[0], cost) if c is not None]
+            merged_cost = max(reported) if reported else None
+            merged_tokens = max(prior[1], tokens)
+        is_legacy = launch_legacy.setdefault(
+            key, legacy.get(event.role, False) if event.role in current else False,
+        )
+        if merged_cost == 0.0 and merged_tokens > 0 and is_legacy:
+            merged_cost = None
+        launches[key] = (merged_cost, merged_tokens)
     return launches
 
 
-def effective_spend_by_role(events: Iterable[LedgerEvent]) -> dict[str, tuple[float, int]]:
-    totals: dict[str, tuple[float, int]] = {}
-    for (role, _), (cost, tokens) in effective_spend_by_launch(events).items():
-        if role is not None:
-            before = totals.get(role, (0.0, 0))
-            totals[role] = (before[0] + cost, before[1] + tokens)
-    return totals
+def _role_spend(
+    launches: dict[tuple[str | None, Any], tuple[float | None, int]],
+) -> tuple[dict[str, tuple[float | None, int]], set[str]]:
+    costs: dict[str, list[float | None]] = {}
+    tokens: dict[str, int] = {}
+    for (role, _), (cost, count) in launches.items():
+        if role is None:
+            continue
+        costs.setdefault(role, []).append(cost)
+        tokens[role] = tokens.get(role, 0) + count
+    out: dict[str, tuple[float | None, int]] = {}
+    incomplete: set[str] = set()
+    for role, values in costs.items():
+        reported = [value for value in values if value is not None]
+        out[role] = ((sum(reported) if reported else None), tokens[role])
+        if any(value is None for value in values):
+            incomplete.add(role)
+    return out, incomplete
+
+
+def effective_spend_by_role(events: Iterable[LedgerEvent]) -> dict[str, tuple[float | None, int]]:
+    return _role_spend(effective_spend_by_launch(events))[0]
+
+
+def _sum_costs(costs: list[float | None]) -> tuple[float | None, bool]:
+    if not costs:
+        return 0.0, False
+    reported = [cost for cost in costs if cost is not None]
+    return (sum(reported) if reported else None), any(cost is None for cost in costs)
+
+
+def effective_spend_detail(events: Iterable[LedgerEvent]) -> tuple[float | None, int, bool]:
+    """Effective ``(cost_usd, tokens, cost_incomplete)``; null cost means nothing reported."""
+    launches = list(effective_spend_by_launch(events).values())
+    cost, incomplete = _sum_costs([value for value, _ in launches])
+    return cost, sum(tokens for _, tokens in launches), incomplete
 
 
 def effective_spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
     """Total ``(cost_usd, tokens)``: the one rule behind budgets, status and audit."""
-    launches = effective_spend_by_launch(events).values()
-    return sum(c for c, _ in launches), sum(t for _, t in launches)
+    cost, tokens, _ = effective_spend_detail(events)
+    return (cost if cost is not None else 0.0), tokens
+
+
+def raw_spend_detail(events: Iterable[LedgerEvent]) -> tuple[float | None, int, bool]:
+    """Raw dated terminal ``(cost_usd, tokens, cost_incomplete)`` before launch reconciliation."""
+    costs: list[float | None] = []
+    tokens = 0
+    legacy: dict[str | None, bool] = {}
+    for event in sorted(events, key=lambda e: e.seq):
+        if event.event_type is EventType.WORKER_SPAWNING:
+            legacy[event.role] = _legacy_zero_unreported(event.payload)
+            continue
+        if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP) or event_time(event) is None:
+            continue
+        data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
+        if event.event_type is EventType.WORKER_REAP and not _has_spend_fields(data):
+            continue
+        cost, count, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
+        if cost == 0.0 and count > 0 and legacy.get(event.role, False):
+            cost = None
+        costs.append(cost)
+        tokens += count
+    total, incomplete = _sum_costs(costs)
+    return total, tokens, incomplete
 
 
 def raw_spend(events: Iterable[LedgerEvent]) -> tuple[float, int]:
     """Dated terminal events' figures summed before launch reconciliation."""
-    cost, tokens = 0.0, 0
-    for event in events:
-        if event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL) and event_time(event) is not None:
-            data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
-            c, t, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
-            cost += c
-            tokens += t
-    return cost, tokens
+    cost, tokens, _ = raw_spend_detail(events)
+    return (cost if cost is not None else 0.0), tokens
 
 
 # --- artifact projections ---------------------------------------------------

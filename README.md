@@ -8,10 +8,10 @@ Run parallel coding, investigation, arena, and review missions across Claude Cod
 
 [![CI](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml)
 
-`agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs: Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, and it runs no background daemons.
+`agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs: Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, with no daemons except the optional loopback web dashboard started on `asw start` (which stops when idle).
 
 - **Two commands.** `asw` drives a mission one step at a time and prints JSON. `agent-swarm` starts a lead agent in your terminal and prints the `asw watch` command for a live dashboard. In a terminal the dashboard is an animated TUI; `asw watch --no-render-tui` gives plain text.
-- **Zero runtime dependencies.** Python standard library and an append-only SQLite WAL ledger at `.agent-swarm/ledger.db`. No daemons.
+- **Zero runtime dependencies.** Python standard library and an append-only SQLite WAL ledger at `.agent-swarm/ledger.db`. No daemons besides the idle-stopping web dashboard.
 - **Herdr is optional.** Headless runs need Python and at least one agent CLI.
 
 Website: [agent-swarm.dexterbrylle.com](https://agent-swarm.dexterbrylle.com/). Release notes: [GitHub releases](https://github.com/dexterbrylle/agent-swarm/releases).
@@ -78,9 +78,11 @@ asw finish
 
 Run `asw watch --web` in the project you want to work on. From this checkout, use `uv run asw watch --web`. Open the private URL printed in the terminal (the token is read from the URL hash, kept in `sessionStorage`, and stripped from the address bar). Anyone with the URL and access to this loopback server can read mission output, launch workers, and run replay commands using your accounts. Keep it private and only run the server in trusted projects.
 
+A successful `asw start` (not `--amend`) automatically ensures a detached dashboard is running for the project, opens its URL in your browser, and includes `"dashboard": {"url": ..., "started": true|false}` in its JSON output (or `{"error": ...}` if starting or opening fails). Only one dashboard runs per project: its PID, start time, and URL are kept in a `0600` file in the ledger folder, and a hand-run `asw watch --web` prints the existing URL instead of starting a second server. The automatic dashboard stops by itself after 30 minutes with no active mission activity/running workers and no HTTP requests; a dashboard started by hand never stops itself. Disable automatic start with `--no-dashboard`, `ASW_NO_DASHBOARD=1`, or `[runtime] open_dashboard = false` in `agentswarm.toml`. When `CI` or `SSH_CONNECTION` is set, the dashboard still starts but no browser is opened; when `CI` is set, `asw start` omits the `#` token fragment from the URL in its JSON output.
+
 ![Worker timeline and activity during an offline test run](site/web-dashboard.png)
 
-Choose **New swarm** to start either an **Autonomous lead** or a **Custom wave**. Both modes accept a done predicate, optional test command, held-out paths, and spend/spawn/token/wave/wall-clock budgets. Autonomous lead launches a headless lead CLI with an explicit tool allowlist (currently `claude` and `pi`; unavailable CLIs are disabled with a reason). The lead handles one round of work: it may run `spawn`, `collect`, `status`, `decide`, `resolve`, and `reap --role` for that mission only, and may not start, amend, merge, verify, finish, abort, or write a summary page, nor pass `--command-json`, `--allow-provider-env`, `--config`, `--work-dir`, or another `--squad-dir`. It ends its turn once only user approvals remain. A hook (Claude) or extension (Pi) enforces that command filter to limit mistakes; it is not a sandbox. Custom wave lets you assign 1 to 20 workers with per-worker edit access in separate Git worktrees (disabled with a reason when write access is not configured). Normal provider charges apply.
+Choose **New swarm** to start either an **Autonomous lead** or a **Custom wave**. Both modes accept a done predicate, optional test command, held-out paths, and spend/spawn/token/wave/wall-clock budgets. Autonomous lead launches a headless lead CLI with an explicit tool allowlist (currently `claude` and `pi`; unavailable CLIs are disabled with a reason). The lead handles one round of work: it may run `spawn`, `collect`, `status`, `decide`, `resolve`, and `reap --role` for that mission only, and may not start, amend, merge, verify, finish, abort, or write a summary page, nor pass `--command-json`, `--allow-provider-env`, `--config`, `--work-dir`, or another `--squad-dir`. It ends its turn once only user approvals remain. A hook (Claude) or extension (Pi) enforces that command filter to limit mistakes; it is not a sandbox. Custom wave lets you assign 1 to 20 workers with per-worker edit access in separate Git worktrees (disabled with a reason when write access is not configured). Normal provider charges apply. A cost a CLI did not report is stored as null and shown as not reported, never $0; `asw status` and a worker brief's Limits block name workers whose cost is unreported because `max_usd` does not cover them. Once the autonomous lead stops, its usage from the lead log is added to the dashboard totals.
 
 The cockpit tracks waiting reviews, average work time, average review wait, and spend against budget on the **Tasks** view. **Where each task waits** plots agent work and human review wait on a shared timeline across collapsible **Review**, **In progress**, **To do**, and **Done** lanes, with a **Board** switch and sidebar views for **Tasks**, **Agents**, **Codebase** (branch status and diffs), **Gates**, and mission history. Each worker row shows its 8-bit character, current step, last activity, tokens, and cost ("not reported" when null). Search filters **Tasks**, **Agents**, and **Codebase** and hides on **Gates**.
 
@@ -110,7 +112,7 @@ Use `NO_COLOR=1 ASW_NO_ANIM=1 asw watch` for a static, color-free layout or `asw
 
 ## Commands
 
-`asw` has fourteen commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `supersede`, `finish`, `status`, `watch`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
+`asw` has fifteen commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `supersede`, `finish`, `status`, `watch`, `decide`, `reap`, `doctor`, `audit`, `install-skills`, and `move-ledger`.
 
 ```bash
 asw start --amend --check write-docs --max-usd 5   # add checklist rows (same id: update), tighten budgets
@@ -118,13 +120,14 @@ asw start --amend --replace-checklist --check docs  # replace the whole checklis
 asw resolve write-docs --why "README updated" --evidence "commit abc123"   # a manual row needs a reason
 asw supersede coder --by coder-r2 --why "revision approved"   # retire replaced worker claims from G2/G4
 asw collect coder --no-block
-asw status [--events | --watch | --write-resume]
+asw status [--events | --watch | --write-resume | --full]
 asw reap --role coder
 asw reap --abort
 asw audit                                          # read-only report over every mission
+asw move-ledger [--to ROOT] [--dry-run]            # move .agent-swarm into the central ledger folder
 ```
 
-`--squad-dir` and `--mission-id` work on every command. By default `asw` finds the nearest `.agent-swarm/` and reads the mission id from `.agent-swarm/current`.
+`--squad-dir` and `--mission-id` work on every command. By default `asw` finds the nearest `.agent-swarm/` and reads the mission id from `.agent-swarm/current`. `asw status` caps claim summaries, evidence commands, worker tasks, blocked reasons and decision text fields at 200 characters and worker summaries at 2,000 each (6,000 in all), while leaving the objective and done predicate whole; `--full` prints the complete text.
 
 `start`, `collect`, `reap`, and `finish` are safe to repeat after an interruption and to run concurrently: each records one event per launch, never overwrites what it did not create, and asks you to rerun if the ledger changed underneath it.
 
@@ -207,7 +210,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 | I6 | Reproducible evidence | Rejects tautologies and rolling time windows |
 | I7 | Cross-vendor independence | Reviewer and author must use different providers; labels scrubbed before judging |
 | I8 | Prompt-cache prefix | Byte-identical shared prefix; inline output capped at 2,000 chars/worker, 6,000/wave |
-| I9 | Bounded cost | Spawn, wave, token, and dollar budgets; `PREMISE_STOP` after two failures on a gate; watchdogs |
+| I9 | Bounded cost | Spawn, wave, token, and dollar budgets (live enforcement requires a running `asw collect`); `PREMISE_STOP` after two failures on a gate; watchdogs |
 | I10 | Untrusted output isolation | Worker text escaped in `<untrusted_worker_output>` and scanned |
 | I11 | Deterministic control plane | Pure event folds, canonical JSON, SHAs recorded on G3 verdicts |
 
@@ -225,19 +228,23 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 ## Known limits
 
 - Workers, replays, and G3 tests can read anything under your `HOME` (SSH keys, `~/.netrc`, CLI logins) and, on macOS, other processes' environments via `ps -E`. Use a separate account or container if that matters.
+- Claude and Pi worker hooks block file tools from reading the ledger directory and the mission's held-out bundle, and reject Bash commands that name them literally. A Bash-capable worker can still get around this (for example through indirection or a script), and `codex` and `agy` workers are not covered by these path checks.
 - Replay and G3 run without a sandbox.
 - A worker child that starts its own session escapes reap and G1.
 - If `asw` cannot confirm a live process group is its own, it will not signal it; reap, respawn, and finish stop until you end it.
 - A `herdr-core` terminal address can be reused; `asw` rechecks the launch labels before every kill and rm, but an address reused between that check and the command can still signal the replacement.
 - Secret redaction covers known formats and your environment's values, not secrets a worker encodes or splits on purpose. Weak values are redacted only when assigned to a credential name or in a URL.
 - An unfinished JSON line over about 4 MiB is dropped from the log.
-- `asw verify` replays committed state only.
+- `asw verify` refuses a dirty base or head checkout (including assume-unchanged or on-disk skip-worktree entries; commit, clear, or remove changes) and replays committed state only. It neither checks nor removes Git-ignored files, and they can affect a replay; when a check leaves untracked files behind, verify such claims one at a time and clean up in between.
 - `asw status` needs write access to the ledger; use `asw audit` for read-only ledgers.
 - A nonzero worker exit code is ignored if its result parses.
+- Live `max_tokens` / `max_usd` enforcement only runs while `asw collect` (single-role or `--any`) is waiting, checking logs about every 15 s. A single-role `asw collect ROLE` stops `ROLE` only when `ROLE` is the highest spender named by the budget check; otherwise it keeps waiting for the other worker's collect to stop that worker. `pi` streams token and cost usage per assistant message and `claude` streams token usage per assistant message (USD cost normally arrives only in the final `result` envelope). `agy` streams token usage per `step_update` without USD cost (so `max_tokens` can stop it mid-run, not `max_usd`). `codex` emits usage only on `turn.completed` (normally without USD cost), so a single long turn is not stopped mid-turn.
 
 ## What `.agent-swarm/` stores
 
 Created at the repository root, git-ignored, directories `0700` and files `0600`.
+
+To keep every project's ledger in one folder, set `ledger_root = "/abs/path"` in `${XDG_CONFIG_HOME:-~/.config}/agent-swarm/config.toml`. New projects create `<ledger_root>/<repo>/` and link `.agent-swarm` to it (adding `/.agent-swarm` to `.git/info/exclude`). Existing `.agent-swarm` directories stay where they are until you run `asw move-ledger [--to ROOT] [--dry-run]`, which copies, verifies, links, and keeps the old copy at `.agent-swarm.before-move` (with an insert-blocking trigger so late writers cannot commit into the backup). If the command fails or is interrupted before `.agent-swarm` is renamed, it deletes only the staging copy (and any central folder it just created) and leaves `.agent-swarm` untouched; once `.agent-swarm` is renamed, it leaves everything in place and never rolls back—rerun `asw move-ledger --to ROOT` to finish forward. To put the old folder back, remove the `.agent-swarm` symlink, rename `.agent-swarm.before-move` back to `.agent-swarm`, and drop the trigger with `sqlite3 .agent-swarm/ledger.db "DROP TRIGGER IF EXISTS events_moved_no_insert;"`. The old folder ends at the time of the move, so going back is safe only when nothing was recorded since; otherwise copy the central folder back.
 
 - `ledger.db`: the append-only event log (refused on network filesystems).
 - `current`: the active mission id.

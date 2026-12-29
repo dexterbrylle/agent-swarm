@@ -50,7 +50,7 @@ _MAX_DEPTH = 100  # each level holds a descriptor; a deeper tree is reported, no
 _MISSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # Top-level names asw (or its first layout, before per-mission directories) writes besides missions.
 _OWNED_FILES = frozenset({LEDGER_DB, *(f"{LEDGER_DB}-{s}" for s in ("wal", "shm", "journal")),
-                          "resume.md", "decisions.tsv", ".current.lock"})
+                          "resume.md", "decisions.tsv", ".current.lock", ".asw-repo"})
 _LEGACY_DIRS = frozenset({"briefs", "results"})
 _LEGACY_NAMES = _LEGACY_DIRS | {"resume.md", "decisions.tsv"}
 # Everything asw puts in a mission directory. Lock files and interrupted writes start with a dot.

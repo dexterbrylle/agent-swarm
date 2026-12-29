@@ -644,7 +644,7 @@ def test_claude_result_text_may_be_fenced_json_and_usage_survives_an_unparseable
     assert extract_host_result_and_usage("claude", fenced) == (
         worker_json(tokens_used=7, cost_usd=0.5), 7, 0.5)
     broken = json.dumps({"type": "result", "result": "I could not", "usage": {"input_tokens": 3, "output_tokens": 4}})
-    assert extract_host_result_and_usage("claude", broken) == (None, 7, 0.0)
+    assert extract_host_result_and_usage("claude", broken) == (None, 7, None)
 
 
 def test_codex_prefers_the_output_file_and_falls_back_to_the_last_message(tmp_path):
@@ -660,8 +660,8 @@ def test_plain_worker_json_is_accepted_and_has_no_spend():
     raw = json.dumps(worker_json(tokens_used=99, cost_usd=9.0))
     for harness in ("claude", "codex", "pi", "agy"):
         assert extract_host_result_and_usage(harness, raw) == (
-            worker_json(tokens_used=0, cost_usd=0.0), 0, 0.0)
-        assert extract_host_result_and_usage(harness, "no json here\n{broken") == (None, 0, 0.0)
+            worker_json(tokens_used=0, cost_usd=None), 0, None)
+        assert extract_host_result_and_usage(harness, "no json here\n{broken") == (None, 0, None)
     with pytest.raises(ValueError, match="Unknown harness"):
         extract_host_result_and_usage("nope", raw)
 
@@ -669,7 +669,7 @@ def test_plain_worker_json_is_accepted_and_has_no_spend():
 def test_non_finite_and_negative_usage_is_ignored():
     text = '{"type":"result","structured_output":' + json.dumps(worker_json()) + \
         ',"usage":{"input_tokens":-5,"output_tokens":true},"total_cost_usd":NaN}'
-    assert extract_host_result_and_usage("claude", text) == (None, 0, 0.0)  # NaN: the object is rejected
+    assert extract_host_result_and_usage("claude", text) == (None, 0, None)  # NaN: the object is rejected
 
 
 def test_token_accounting_counts_cached_input_once_across_all_harnesses(tmp_path):
@@ -799,7 +799,11 @@ def test_failed_runs_still_count_toward_max_usd(mission, tmp_path, capsys):
     assert run_json(capsys, "start", "--amend", *flags, *config, "--max-usd", "1.0")[0] == 0
     run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json(**SPOOF)))
     assert run_json(capsys, "collect", *flags, "scout", "--fail", "bad output")[0] == 0
-    assert store.events("m1")[-1].payload == {"reason": "bad output", "tokens_used": 2000, "cost_usd": 1.25}
+    payload = store.events("m1")[-1].payload
+    assert isinstance(payload.get("ended_at"), str) and payload["ended_at"].endswith("Z")
+    assert {k: v for k, v in payload.items() if k != "ended_at"} == {
+        "reason": "bad output", "tokens_used": 2000, "cost_usd": 1.25,
+    }
     code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass", role="second"))
     assert code == 1 and out["error"] == "BudgetExceededError"
 
@@ -808,7 +812,9 @@ def test_a_failure_without_output_records_only_its_reason(mission, tmp_path, cap
     store, flags = mission
     run_worker(store, flags, capsys, tmp_path, "nothing useful")
     assert run_json(capsys, "collect", *flags, "scout", "--fail", "x")[0] == 0
-    assert store.events("m1")[-1].payload == {"reason": "x"}
+    payload = store.events("m1")[-1].payload
+    assert isinstance(payload.get("ended_at"), str) and payload["ended_at"].endswith("Z")
+    assert {k: v for k, v in payload.items() if k != "ended_at"} == {"reason": "x"}
 
 
 def test_collect_worker_result_reads_the_ledgered_log(mission, tmp_path, capsys):
@@ -817,7 +823,7 @@ def test_collect_worker_result_reads_the_ledgered_log(mission, tmp_path, capsys)
     other = tmp_path / "elsewhere"
     path, result, tokens, cost = collect_worker_result(store, "m1", "scout", squad_dir=other)
     assert path == other / "m1" / "results" / "scout.json" and path.is_file()
-    assert result == worker_json(tokens_used=0, cost_usd=0.0) and (tokens, cost) == (0, 0.0)
+    assert result == worker_json(tokens_used=0, cost_usd=None) and (tokens, cost) == (0, None)
     with pytest.raises(ValueError, match="No such worker"):
         collect_worker_result(store, "m1", "ghost")
     with pytest.raises(ValueError, match="Unknown mission"):
@@ -1910,7 +1916,7 @@ def wrapped(text, width=23):
 def test_terminal_screen_text_with_wrapped_lines_still_yields_the_result():
     result = json.dumps(worker_json(summary="a long enough summary to wrap across several screen rows"))
     out = extract_host_result_and_usage("claude", wrapped(result))
-    assert out[0]["summary"].startswith("a long enough") and out[1:] == (0, 0.0)
+    assert out[0]["summary"].startswith("a long enough") and out[1:] == (0, None)
     assert extract_host_result_and_usage("claude", wrapped("noise " + "x" * 80))[0] is None
 
 
@@ -1970,7 +1976,7 @@ def test_codex_result_is_collected_from_the_output_file_when_there_is_no_log(mis
     codex_output_path_for(log).parent.mkdir(parents=True, exist_ok=True)
     codex_output_path_for(log).write_text(json.dumps(worker_json(summary="from -o")))
     path, result, tokens, cost = collect_worker_result(store, "m1", "scout")
-    assert result["summary"] == "from -o" and (tokens, cost) == (0, 0.0) and path.is_file()
+    assert result["summary"] == "from -o" and (tokens, cost) == (0, None) and path.is_file()
 
 
 def test_resolve_requires_a_reason_and_old_rows_without_one_still_fold(mission, capsys):

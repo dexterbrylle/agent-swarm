@@ -111,6 +111,7 @@ F=(--squad-dir "$WORK/.agent-swarm")
 # The work directory is not part of any repository around it (a --dir inside your checkout included):
 # asw records no base worktree for it, and git looks no higher.
 export GIT_CEILING_DIRECTORIES="${WORK%/*}"
+export ASW_NO_DASHBOARD=1
 cd "$WORK"
 
 step "1/7 asw start: mission, cross-vendor pair $AUTHOR:$REVIEWER, checklist, locked and pinned held-out tests"
@@ -177,7 +178,7 @@ start, end, mode, verify, code = float(sys.argv[3]), float(sys.argv[4]), sys.arg
 gates = finish.get("gate_results", {})
 workers = status.get("workers", {})
 tokens = sum(int(w.get("tokens_used", 0)) for w in workers.values())
-cost = sum(float(w.get("cost_usd", 0.0)) for w in workers.values())
+cost = sum(float(w.get("cost_usd") or 0.0) for w in workers.values())
 print()
 for name in ("G1", "G2", "G3", "G4"):
     gate = gates.get(name, {})

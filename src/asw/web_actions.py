@@ -32,12 +32,16 @@ from asw.schema import EventType
 from asw.store import DB_NAME, LedgerStore, validate_mission_id, validate_role
 from asw.web_lead import (
     LEAD_PROVIDERS,
+    _PROJECT_CONTEXT,
+    _SQUAD_LINK_CONTEXT,
     _lead_identity,
     _lead_running,
+    _project_dir,
     _read_lead_json,
     _start_collector,
     ensure_collectors,
     lead_options,
+    project_scope,
 )
 
 _BUDGET_KEYS = ("max_spawns", "max_usd", "max_tokens", "max_waves", "wall_timeout_s")
@@ -72,10 +76,9 @@ class ActionError(ValueError):
         self.body = {"error": redact_text(str(message)), **details}
 
 
-def project_dir(root: Path) -> Path:
+def project_dir(root: Path, project: Path | None = None) -> Path:
     """The repository the dashboard is anchored to, never the server's working directory."""
-    root = Path(root)
-    return cli.git_toplevel(root.parent) or root.parent.resolve()
+    return _project_dir(root, project)
 
 
 def _config_for(root: Path) -> dict[str, Any]:
@@ -480,19 +483,28 @@ def launch_options(root: Path | str) -> list[dict]:
 
 
 def _command(root: Path, mission: str, command: str, *args: str) -> list[str]:
-    return [sys.executable, "-m", "asw.cli", command, "--squad-dir", str(root), "--mission-id", mission, *args]
+    return [sys.executable, "-P", "-m", "asw.cli", command, "--squad-dir", str(root), "--mission-id", mission, *args]
+
+
+def _cmd_label(argv: list[str]) -> str:
+    if len(argv) > 4 and argv[1] == "-P" and argv[2] == "-m":
+        return argv[4]
+    return argv[3] if len(argv) > 3 else (argv[0] if argv else "command")
 
 
 def _run_process(argv: list[str], timeout: float = 60) -> tuple[int, str, str]:
-    label = argv[3] if len(argv) > 3 else (argv[0] if argv else "command")
-    cwd = None
-    if "--squad-dir" in argv:
+    label = _cmd_label(argv)
+    cwd = _PROJECT_CONTEXT.get()
+    if cwd is not None:
+        cwd = cli.git_toplevel(cwd) or cwd.resolve()
+    elif "--squad-dir" in argv:
         try:
             cwd = project_dir(Path(argv[argv.index("--squad-dir") + 1]))
         except (IndexError, OSError, ValueError):
             cwd = None
     proc = subprocess.Popen(
-        argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        argv, cwd=cwd, env={**resources.safe_python_env(), "ASW_NO_DASHBOARD": "1"},
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, start_new_session=True,
     )
     try:
@@ -517,7 +529,7 @@ def _run_process(argv: list[str], timeout: float = 60) -> tuple[int, str, str]:
 
 
 def _run(argv: list[str], timeout: float = 60) -> None:
-    label = argv[3] if len(argv) > 3 else (argv[0] if argv else "command")
+    label = _cmd_label(argv)
     code, out, _err = _run_process(argv, timeout=timeout)
     if code:
         try:
@@ -528,7 +540,7 @@ def _run(argv: list[str], timeout: float = 60) -> None:
 
 
 def _run_json(argv: list[str], timeout: float = 60) -> tuple[int, dict[str, Any]]:
-    label = argv[3] if len(argv) > 3 else (argv[0] if argv else "command")
+    label = _cmd_label(argv)
     code, out, _err = _run_process(argv, timeout=timeout)
     try:
         payload = json.loads(out) if out.strip() else {}
@@ -660,123 +672,145 @@ def _worker_is_active(root: Path, mission: str, role: str) -> bool:
     return state.workers.get(role, {}).get("state") in ("SPAWNING", "RUNNING")
 
 
-def _launch_wave(root: Path, data: Mapping[str, Any]) -> dict:
-    base = project_dir(root)
-    objective, done, test, held_out, budget_flags = _common_start_inputs(data)
-    allowed_prefixes = _allowed_prefix_list(data)
-    workers = data.get("workers")
-    if not isinstance(workers, list) or not 1 <= len(workers) <= 20:
-        raise ValueError("Choose 1 to 20 workers.")
-    options = launch_options(root)
-    by_key = {(o["profile"], o["provider"]): o for o in options}
-    roles, authors, reviewers = set(), set(), set()
-    commands = []
-    checks = []
-    for worker in workers:
-        if not isinstance(worker, dict) or type(worker.get("write")) is not bool:
-            raise ValueError("Invalid worker settings.")
-        role = validate_role(_field(worker, "role"))
-        task, profile = _field(worker, "task"), _field(worker, "profile")
-        if role.casefold() in roles or role.casefold() in cli.RESERVED_WORKTREE_ROLES:
-            raise ValueError(f"Choose a unique, non-reserved role for {role}.")
-        roles.add(role.casefold())
-        provider = _field(worker, "provider")
-        option = by_key.get((profile, provider))
-        if option is None or not option["installed"]:
-            raise ValueError(f"Check the configuration and installed CLI for {profile}.")
-        if worker["write"] and not option["can_write"]:
-            raise ValueError(option["write_error"] or f"Write access is unavailable for {profile}.")
-        review = cli._reviewer_like(role) or cli._reviewer_like(profile)
-        (reviewers if review else authors).add(provider)
-        if authors & reviewers:
-            raise ValueError("Reviewers and authors must use different providers.")
-        flags = ["--role-profile", profile, "--provider", provider, "--dispatch", "headless"]
-        if worker["write"]:
-            flags.append("--write")
-        commands.append((role, [*flags, "--", role, task]))
-        checks.extend([f"--check={json.dumps({'id': role, 'item': task})}"])
-    writing = any(w["write"] for w in workers)
-    if writing and cli.git_toplevel(base) is None:
-        raise ValueError("Run the dashboard in a Git repository to use write access.")
-    mission = f"web-{cli.mission_slug(objective) or 'mission'}-{secrets.token_hex(4)}"
-    validate_mission_id(mission)
-    start_args = web_lead.start_args(
-        done, "implement" if writing else "investigate", checks, test, held_out, budget_flags, objective,
-        allowed_prefixes=allowed_prefixes,
-    )
-    try:
-        _run(_command(root, mission, "start", *start_args), timeout=_START_SPAWN_TIMEOUT)
-    except (ValueError, OSError) as exc:
-        detail = redact_text(str(exc))
-        try:
-            abort_launch(root, mission, f"Start failed: {detail}")
-        except (ValueError, OSError) as abort_exc:
-            raise ActionError(
-                f"Mission start failed, and rollback failed: {redact_text(str(abort_exc))}",
-                status=400, errors=[detail],
-            ) from abort_exc
-        raise ActionError(f"Mission start failed: {detail}", status=400, errors=[detail]) from exc
-    errors, launched = [], 0
-    for role, args in commands:
-        try:
-            _run(_command(root, mission, "spawn", *args), timeout=_START_SPAWN_TIMEOUT)
-            launched += 1
-            # Collectors survive closing the page or stopping the dashboard.
-            _start_collector(root, mission, role)
-        except (ValueError, OSError) as exc:
-            errors.append(f"{role}: {redact_text(str(exc))}")
-            # If spawn committed the worker as active before failing/timing out, collect it.
-            if _worker_is_active(root, mission, role):
-                launched += 1
-                _start_collector(root, mission, role)
-    if not launched:
-        try:
-            abort_launch(root, mission, "Every worker failed to start.")
-        except (ValueError, OSError) as exc:
-            raise ActionError(
-                f"Every worker failed to start, and rollback failed: {redact_text(str(exc))}",
-                status=400, errors=errors,
-            ) from exc
-        raise ActionError("Every worker failed to start.", status=400, errors=errors)
-    return {"mission": mission, "errors": errors}
+def _start_command(root: Path, mission: str, start_args: list[str], squad_link: Path | None) -> list[str]:
+    link = squad_link if squad_link is not None else _SQUAD_LINK_CONTEXT.get()
+    if link is not None and not (root / DB_NAME).is_file():
+        return [sys.executable, "-P", "-m", "asw.cli", "start", "--mission-id", mission, *start_args]
+    return _command(root, mission, "start", *start_args)
 
 
-def _launch_lead(root: Path, data: Mapping[str, Any]) -> dict:
-    try:
-        return web_lead._launch_lead(
-            root,
-            data,
-            common=_common_start_inputs(data),
-            field_fn=_field,
-            refuse_secret_fn=refuse_secret,
-            command_fn=_command,
-            run_fn=_run,
-            abort_fn=abort_launch,
-            start_filtered_fn=start_filtered,
-            allowed_prefixes=_allowed_prefix_list(data),
+def _launch_wave(
+    root: Path, data: Mapping[str, Any], *, project: Path | None = None, squad_link: Path | None = None,
+) -> dict:
+    with project_scope(project):
+        base = project_dir(root)
+        objective, done, test, held_out, budget_flags = _common_start_inputs(data)
+        allowed_prefixes = _allowed_prefix_list(data)
+        workers = data.get("workers")
+        if not isinstance(workers, list) or not 1 <= len(workers) <= 20:
+            raise ValueError("Choose 1 to 20 workers.")
+        options = launch_options(root)
+        by_key = {(o["profile"], o["provider"]): o for o in options}
+        roles, authors, reviewers = set(), set(), set()
+        commands = []
+        checks = []
+        for worker in workers:
+            if not isinstance(worker, dict) or type(worker.get("write")) is not bool:
+                raise ValueError("Invalid worker settings.")
+            role = validate_role(_field(worker, "role"))
+            task, profile = _field(worker, "task"), _field(worker, "profile")
+            if role.casefold() in roles or role.casefold() in cli.RESERVED_WORKTREE_ROLES:
+                raise ValueError(f"Choose a unique, non-reserved role for {role}.")
+            roles.add(role.casefold())
+            provider = _field(worker, "provider")
+            option = by_key.get((profile, provider))
+            if option is None or not option["installed"]:
+                raise ValueError(f"Check the configuration and installed CLI for {profile}.")
+            if worker["write"] and not option["can_write"]:
+                raise ValueError(option["write_error"] or f"Write access is unavailable for {profile}.")
+            review = cli._reviewer_like(role) or cli._reviewer_like(profile)
+            (reviewers if review else authors).add(provider)
+            if authors & reviewers:
+                raise ValueError("Reviewers and authors must use different providers.")
+            flags = ["--role-profile", profile, "--provider", provider, "--dispatch", "headless"]
+            if worker["write"]:
+                flags.append("--write")
+            commands.append((role, [*flags, "--", role, task]))
+            checks.extend([f"--check={json.dumps({'id': role, 'item': task})}"])
+        writing = any(w["write"] for w in workers)
+        if writing and cli.git_toplevel(base) is None:
+            raise ValueError("Run the dashboard in a Git repository to use write access.")
+        mission = f"web-{cli.mission_slug(objective) or 'mission'}-{secrets.token_hex(4)}"
+        validate_mission_id(mission)
+        start_args = web_lead.start_args(
+            done, "implement" if writing else "investigate", checks, test, held_out, budget_flags, objective,
+            allowed_prefixes=allowed_prefixes,
         )
-    except RuntimeError as exc:
-        raise ActionError(str(exc), status=400, errors=[redact_text(str(exc))]) from exc
+        try:
+            _run(_start_command(root, mission, start_args, squad_link), timeout=_START_SPAWN_TIMEOUT)
+        except (ValueError, OSError) as exc:
+            detail = redact_text(str(exc))
+            try:
+                abort_launch(root, mission, f"Start failed: {detail}")
+            except (ValueError, OSError) as abort_exc:
+                raise ActionError(
+                    f"Mission start failed, and rollback failed: {redact_text(str(abort_exc))}",
+                    status=400, errors=[detail],
+                ) from abort_exc
+            raise ActionError(f"Mission start failed: {detail}", status=400, errors=[detail]) from exc
+        errors, launched = [], 0
+        for role, args in commands:
+            try:
+                _run(_command(root, mission, "spawn", *args), timeout=_START_SPAWN_TIMEOUT)
+                launched += 1
+                # Collectors survive closing the page or stopping the dashboard.
+                _start_collector(root, mission, role)
+            except (ValueError, OSError) as exc:
+                errors.append(f"{role}: {redact_text(str(exc))}")
+                # If spawn committed the worker as active before failing/timing out, collect it.
+                if _worker_is_active(root, mission, role):
+                    launched += 1
+                    _start_collector(root, mission, role)
+        if not launched:
+            try:
+                abort_launch(root, mission, "Every worker failed to start.")
+            except (ValueError, OSError) as exc:
+                raise ActionError(
+                    f"Every worker failed to start, and rollback failed: {redact_text(str(exc))}",
+                    status=400, errors=errors,
+                ) from exc
+            raise ActionError("Every worker failed to start.", status=400, errors=errors)
+        return {"mission": mission, "errors": errors}
 
 
-def launch(root: Path | str, data: dict) -> dict:
+def _launch_lead(
+    root: Path, data: Mapping[str, Any], *, project: Path | None = None, squad_link: Path | None = None,
+) -> dict:
+    def command_fn(r: Path, m: str, cmd: str, *args: str) -> list[str]:
+        if cmd == "start":
+            return _start_command(r, m, list(args), squad_link)
+        return _command(r, m, cmd, *args)
+
+    with project_scope(project):
+        try:
+            return web_lead._launch_lead(
+                root,
+                data,
+                common=_common_start_inputs(data),
+                field_fn=_field,
+                refuse_secret_fn=refuse_secret,
+                command_fn=command_fn,
+                run_fn=_run,
+                abort_fn=abort_launch,
+                start_filtered_fn=start_filtered,
+                allowed_prefixes=_allowed_prefix_list(data),
+            )
+        except RuntimeError as exc:
+            raise ActionError(str(exc), status=400, errors=[redact_text(str(exc))]) from exc
+
+
+def launch(
+    root: Path | str, data: dict, *, project: Path | None = None, squad_link: Path | None = None,
+) -> dict:
     """Validate the entire team before start. Pass only explicit native CLI options."""
     if not isinstance(data, Mapping):
         raise ValueError("Invalid launch plan.")
     mode = data.get("mode", "wave")
     if mode == "wave":
-        return _launch_wave(Path(root), data)
+        return _launch_wave(Path(root), data, project=project, squad_link=squad_link)
     if mode == "lead":
-        return _launch_lead(Path(root), data)
+        return _launch_lead(Path(root), data, project=project, squad_link=squad_link)
     raise ValueError("Unknown launch mode.")
 
 
 # --- POST action handlers ---------------------------------------------------
 
 
-def _start_action(root: Path, data: dict) -> tuple[int, dict]:
+def _start_action(
+    root: Path, data: dict, *, project: Path | None = None, squad_link: Path | None = None,
+) -> tuple[int, dict]:
     try:
-        return 201, launch(root, data)
+        return 201, launch(root, data, project=project, squad_link=squad_link)
     except ActionError as exc:
         return exc.status, exc.body
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
@@ -1164,7 +1198,7 @@ def _replay_claim_commands(
         )
     except ValueError as exc:
         message = redact_text(str(exc))
-        if any(marker in message.lower() for marker in ("claim changed", "checkout changed", "worker changed")):
+        if any(marker in message.lower() for marker in ("claim changed", "checkout changed", "worker changed", "dirty checkout")):
             raise ActionError(message, status=409) from exc
         return 422, {
             "error": message,

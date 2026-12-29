@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+from collections.abc import Mapping
 from importlib import metadata, resources
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -112,6 +113,44 @@ def stable_path(path: str | os.PathLike[str]) -> str:
         except OSError:
             pass
     return original
+
+
+def _same_dir(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def safe_python_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Copy ``env`` without empty or relative ``PYTHONPATH`` entries.
+
+    If a dropped entry points at this running package, prepend its absolute parent
+    directory so self-launched ``python -P -m asw.cli`` still imports this checkout.
+    """
+    out = dict(os.environ if env is None else env)
+    raw = out.get("PYTHONPATH")
+    if raw is None:
+        return out
+    if not raw:
+        out.pop("PYTHONPATH", None)
+        return out
+    pkg_root = str(Path(__file__).resolve().parents[1])
+    kept: list[str] = []
+    dropped_self = False
+    for entry in raw.split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            if _same_dir(entry or ".", pkg_root):
+                dropped_self = True
+            continue
+        kept.append(entry)
+    if dropped_self and not any(_same_dir(p, pkg_root) for p in kept):
+        kept.insert(0, stable_path(pkg_root))
+    if kept:
+        out["PYTHONPATH"] = os.pathsep.join(kept)
+    else:
+        out.pop("PYTHONPATH", None)
+    return out
 
 
 def default_config_text() -> str:

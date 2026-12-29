@@ -307,6 +307,7 @@ def build_worker_policy(
 
 _TOOL_HOOK = r"""#!/usr/bin/env python3
 import json
+import os
 import shlex
 import sys
 from itertools import groupby
@@ -314,9 +315,23 @@ from pathlib import Path
 
 
 SEPARATORS = ";&|()\n"
+BOUNDARY_CHARS = frozenset(" \t\r\n/='\"<>:;,&|()")
+PATH_STOP_CHARS = frozenset(" \t\r\n='\"<>:;,&|()")
+GLOB_META = frozenset("*?[{}")
 BLOCKED_VERBS = {
     "curl", "wget", "scp", "sftp", "rsync", "ssh", "nc", "ncat", "netcat", "mkfs", "dd",
 }
+FILE_PATH_TOOLS = {
+    "read": ("file_path", "path"),
+    "write": ("file_path", "path"),
+    "edit": ("file_path", "path"),
+    "multiedit": ("file_path", "path"),
+    "notebookedit": ("notebook_path", "file_path", "path"),
+    "notebookread": ("notebook_path", "file_path", "path"),
+}
+LIST_TOOLS = {"ls", "list_dir"}
+GLOB_TOOLS = {"glob", "find"}
+GREP_TOOLS = {"grep"}
 
 
 def short_flag(args, letters):
@@ -351,22 +366,489 @@ def segment_blocked(words):
     return False
 
 
-def shell_blocked(command):
+def lex_shell(command):
     if not isinstance(command, str):
-        return True
+        return None
     command = command.replace("\\\n", "")
     # Expansion can introduce commands and separators after lexical inspection.
     if any(marker in command for marker in ("\x60", "$(", "${IFS}")):
-        return True
+        return None
     lexer = shlex.shlex(command, posix=True, punctuation_chars=SEPARATORS)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     # Materialize first so malformed quoting anywhere fails closed.
-    tokens = list(lexer)
+    return list(lexer)
+
+
+def shell_blocked(tokens):
+    if tokens is None:
+        return True
     for separator, group in groupby(tokens, lambda token: bool(token) and all(c in SEPARATORS for c in token)):
         if not separator and segment_blocked(list(group)):
             return True
     return False
+
+
+def fs_case_insensitive(path):
+    if os.name == "nt" or sys.platform == "darwin":
+        return True
+    cur = path
+    while cur and cur != os.sep:
+        parent, name = os.path.split(cur.rstrip(os.sep))
+        swapped = name.swapcase()
+        if swapped and swapped != name and os.path.lexists(cur):
+            try:
+                alt = os.path.join(parent or os.sep, swapped)
+                return os.path.exists(alt) and os.path.samefile(cur, alt)
+            except OSError:
+                return False
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def norm_key(path, ci):
+    p = os.path.normpath(path)
+    return p.casefold() if ci else p
+
+
+def is_under(path, root, ci):
+    p = norm_key(path, ci)
+    r = norm_key(root, ci)
+    if r == os.sep or (os.name == "nt" and r.endswith("\\")):
+        return False
+    return p == r or p.startswith(r + os.sep)
+
+
+def resolve_variants(raw_path, work_dir):
+    expanded = os.path.expanduser(raw_path)
+    joined = expanded if os.path.isabs(expanded) else os.path.join(work_dir, expanded)
+    return os.path.normpath(os.path.abspath(joined)), os.path.realpath(joined)
+
+
+def stat_id(path, *, ignore_errors=False):
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        if ignore_errors:
+            return None
+        raise
+
+
+def ancestor_ids(path, *, include_self=True, ignore_errors=False):
+    cur = os.path.normpath(os.path.abspath(path))
+    ids = set()
+    first = True
+    while True:
+        if include_self or not first:
+            fid = stat_id(cur, ignore_errors=ignore_errors)
+            if fid is not None:
+                ids.add(fid)
+        first = False
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ids
+
+
+def rel_by_id(root, base_id):
+    cur = os.path.normpath(os.path.abspath(root))
+    parts = []
+    while True:
+        parent = os.path.dirname(cur)
+        name = os.path.basename(cur)
+        if parent == cur:
+            return None
+        parts.append(name)
+        pid = stat_id(parent)
+        if pid is not None and pid == base_id:
+            return "/".join(reversed(parts))
+        cur = parent
+
+
+def build_id_info(roots, allowed_files, allowed_dirs):
+    return {
+        "root_ids": {root: stat_id(root) for root in roots},
+        "root_strict_ancestors": {root: ancestor_ids(root, include_self=False) for root in roots},
+        "allowed_file_ids": {fid for af in allowed_files if (fid := stat_id(af, ignore_errors=True)) is not None},
+        "allowed_dir_ids": {ad: stat_id(ad, ignore_errors=True) for ad in allowed_dirs},
+        "allowed_dir_strict_ancestors": {
+            ad: ancestor_ids(ad, include_self=False, ignore_errors=True) for ad in allowed_dirs
+        },
+    }
+
+
+def _strictly_under(inner, outer, outer_ci, id_info, inner_strict_ancestors):
+    if is_under(inner, outer, outer_ci) and norm_key(inner, outer_ci) != norm_key(outer, outer_ci):
+        return True
+    outer_id = id_info["root_ids"][outer]
+    if outer_id is not None and outer_id in inner_strict_ancestors:
+        return True
+    return False
+
+
+def is_path_blocked(candidate, roots, allowed_files, allowed_dirs, ci_map, id_info=None):
+    cand_ids = ancestor_ids(candidate, include_self=True) if id_info is not None else set()
+    cand_self_id = stat_id(candidate) if id_info is not None else None
+    matching = []
+    for root in roots:
+        if is_under(candidate, root, ci_map[root]):
+            matching.append(root)
+        elif id_info is not None:
+            rid = id_info["root_ids"][root]
+            if rid is not None and rid in cand_ids:
+                matching.append(root)
+    if not matching:
+        return False
+    if id_info is not None:
+        most_specific = [
+            root for root in matching
+            if not any(
+                other is not root and _strictly_under(
+                    other, root, ci_map[root], id_info, id_info["root_strict_ancestors"][other],
+                )
+                for other in matching
+            )
+        ]
+    else:
+        deepest = max(matching, key=lambda root: len(norm_key(root, ci_map[root])))
+        most_specific = [deepest]
+    for deepest in most_specific:
+        ci = ci_map[deepest]
+        cand_key = norm_key(candidate, ci)
+        if any(cand_key == norm_key(af, ci) for af in allowed_files):
+            return False
+        if id_info is not None and cand_self_id is not None and cand_self_id in id_info["allowed_file_ids"]:
+            return False
+        deepest_key = norm_key(deepest, ci)
+        deepest_id = id_info["root_ids"][deepest] if id_info is not None else None
+        for ad in allowed_dirs:
+            if id_info is not None:
+                ad_under_deepest = _strictly_under(
+                    ad, deepest, ci, id_info, id_info["allowed_dir_strict_ancestors"][ad],
+                )
+                ad_id = id_info["allowed_dir_ids"][ad]
+                if ad_id is not None and deepest_id is not None and ad_id == deepest_id:
+                    continue
+                if ad_under_deepest and (
+                    is_under(candidate, ad, ci)
+                    or (ad_id is not None and ad_id in cand_ids)
+                ):
+                    return False
+            elif is_under(ad, deepest, ci) and norm_key(ad, ci) != deepest_key and is_under(candidate, ad, ci):
+                return False
+    return True
+
+
+def is_any_blocked(raw_path, work_dir, roots, allowed_files, allowed_dirs, ci_map, id_info=None):
+    lex, real = resolve_variants(raw_path, work_dir)
+    return (
+        is_path_blocked(lex, roots, allowed_files, allowed_dirs, ci_map, id_info)
+        or is_path_blocked(real, roots, allowed_files, allowed_dirs, ci_map, id_info)
+    )
+
+
+def contained_blocked_roots(base_lex, base_real, roots, ci_map, id_info=None):
+    found = []
+    seen = set()
+    for base in (base_lex, base_real):
+        base_id = stat_id(base) if id_info is not None else None
+        for root in roots:
+            ci = ci_map[root]
+            rel = None
+            if is_under(root, base, ci) and norm_key(root, ci) != norm_key(base, ci):
+                rel = os.path.relpath(root, base).replace(os.sep, "/")
+            elif id_info is not None and base_id is not None and base_id in id_info["root_strict_ancestors"][root]:
+                rid = id_info["root_ids"][root]
+                if rid is None or rid != base_id:
+                    rel = rel_by_id(root, base_id)
+            if rel is not None and rel != ".":
+                key = norm_key(rel, ci)
+                if key not in seen:
+                    seen.add(key)
+                    found.append((base, root, rel, ci))
+    # Keep only top-most contained roots (a parent root already covers nested ones).
+    top = []
+    for item in found:
+        _, root, _, ci = item
+        if any(
+            other is not item and (
+                (is_under(root, other[1], other[3]) and norm_key(root, ci) != norm_key(other[1], other[3]))
+                or (
+                    id_info is not None
+                    and _strictly_under(root, other[1], other[3], id_info, id_info["root_strict_ancestors"][root])
+                    and not (
+                        id_info["root_ids"][root] is not None
+                        and id_info["root_ids"][root] == id_info["root_ids"][other[1]]
+                    )
+                )
+            )
+            for other in found
+        ):
+            continue
+        top.append(item)
+    return top
+
+
+def static_pattern_prefix(pattern):
+    is_abs = pattern.startswith("/")
+    norm_pat = pattern.replace("\\", "/") if os.name == "nt" else pattern
+    parts = [p for p in norm_pat.split("/") if p != ""]
+    prefix_parts = []
+    hit_meta = False
+    unsafe_dotdot = False
+    for part in parts:
+        if any(ch in part for ch in GLOB_META):
+            hit_meta = True
+            continue
+        if hit_meta:
+            if part == "..":
+                unsafe_dotdot = True
+            continue
+        prefix_parts.append(part)
+    # Single non-path segment (e.g. "*.py") only matches direct entries and does not descend.
+    descends = len(parts) > 1 or "**" in parts
+    if is_abs:
+        prefix = "/" + "/".join(prefix_parts)
+    else:
+        prefix = "/".join(prefix_parts)
+    return prefix, descends, unsafe_dotdot
+
+
+def safe_search_hint(search_root, roots, allowed_files, allowed_dirs, ci_map, id_info=None):
+    safe = []
+    try:
+        with os.scandir(search_root) as entries:
+            for entry in entries:
+                name = entry.name
+                if name == ".git":
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                entry_path = os.path.join(search_root, name)
+                if is_any_blocked(entry_path, search_root, roots, allowed_files, allowed_dirs, ci_map, id_info):
+                    continue
+                lex, real = resolve_variants(entry_path, search_root)
+                if contained_blocked_roots(lex, real, roots, ci_map, id_info):
+                    continue
+                safe.append(name)
+    except OSError:
+        pass
+    safe.sort()
+    if safe:
+        return "Cannot exclude protected directories from this search; search a subdirectory instead: " + ", ".join(safe[:8])
+    return "Cannot exclude protected directories from this search; search a specific subdirectory instead."
+
+
+def grep_exclude_glob(base_lex, base_real, raw_path, contained):
+    rels = [item[2] for item in contained]
+    if any(ch in rel for rel in rels for ch in GLOB_META) or any("," in rel for rel in rels):
+        return None
+    if raw_path is None or raw_path in ("", ".", "./"):
+        if len(rels) == 1:
+            return f"!{rels[0]}/**"
+        return "!{" + ",".join(rels) + "}/**"
+    # For explicit search paths, !**/rel/** also matches parent directories of search_root.
+    for base, _, rel, ci in contained:
+        first_seg = rel.split("/", 1)[0]
+        first_cmp = first_seg.casefold() if ci else first_seg
+        for candidate in (base_lex, base_real):
+            segs = [s.casefold() if ci else s for s in candidate.split(os.sep) if s]
+            if first_cmp in segs:
+                return None
+    if len(rels) == 1:
+        return f"!**/{rels[0]}/**"
+    return "!{" + ",".join(f"**/{rel}/**" for rel in rels) + "}"
+
+
+def bash_path_blocked(command, tokens, policy):
+    roots = policy.get("blocked_roots", ())
+    if not roots:
+        return False
+    work_dir = policy.get("work_dir") or os.getcwd()
+    allowed_files = policy.get("allowed_files", ())
+    allowed_dirs = policy.get("allowed_dirs", ())
+    ci_map = {root: fs_case_insensitive(root) for root in roots}
+    id_info = build_id_info(roots, allowed_files, allowed_dirs)
+
+    spellings = [(root, ci_map[root]) for root in roots]
+    for root in roots:
+        ci = ci_map[root]
+        rel = os.path.relpath(root, work_dir)
+        if rel not in ("", ".") and rel != ".." and not rel.startswith(".." + os.sep):
+            spellings.append((rel, ci))
+            posix_rel = rel.replace(os.sep, "/")
+            if posix_rel != rel:
+                spellings.append((posix_rel, ci))
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        for root in roots:
+            ci = ci_map[root]
+            if is_under(root, home, ci) and norm_key(root, ci) != norm_key(home, ci):
+                spellings.append(("~" + os.sep + os.path.relpath(root, home), ci))
+
+    spelling_keys = {(s.casefold() if ci else s, ci) for s, ci in spellings}
+    for token in tokens:
+        if token and all(c in SEPARATORS for c in token):
+            continue
+        candidates = [token]
+        if "=" in token:
+            candidates.append(token.split("=", 1)[1])
+        stripped = token.lstrip("<>")
+        if stripped != token:
+            candidates.append(stripped)
+        for cand in candidates:
+            if not cand:
+                continue
+            is_exact = any((cand.casefold() if ci else cand) == key for key, ci in spelling_keys)
+            if is_exact or "/" in cand or cand.startswith("~") or cand.startswith("."):
+                if is_any_blocked(cand, work_dir, roots, allowed_files, allowed_dirs, ci_map, id_info):
+                    return True
+
+    cmd = command.replace("\\\n", "")
+    for spelling, ci in spellings:
+        hay = cmd.casefold() if ci else cmd
+        needle = spelling.casefold() if ci else spelling
+        start = 0
+        while True:
+            idx = hay.find(needle, start)
+            if idx == -1:
+                break
+            start = idx + 1
+            before = cmd[idx - 1] if idx > 0 else ""
+            end_idx = idx + len(needle)
+            after = cmd[end_idx] if end_idx < len(cmd) else ""
+            if (before and before not in BOUNDARY_CHARS) or (after and after not in BOUNDARY_CHARS):
+                continue
+            tail_end = end_idx
+            while tail_end < len(cmd) and cmd[tail_end] not in PATH_STOP_CHARS:
+                tail_end += 1
+            head_start = idx
+            while head_start > 0 and cmd[head_start - 1] not in PATH_STOP_CHARS:
+                head_start -= 1
+            full_path = cmd[head_start:tail_end]
+            parts = full_path.replace("\\", "/").split("/")
+            if ".." in parts:
+                return True
+            if head_start < idx and not (os.path.isabs(full_path) or full_path.startswith("~")):
+                return True
+            if is_any_blocked(full_path, work_dir, roots, allowed_files, allowed_dirs, ci_map, id_info):
+                return True
+    return False
+
+
+def check_tool_paths(tool, tool_input, policy):
+    roots = policy.get("blocked_roots", ())
+    if not roots:
+        return None
+    work_dir = policy.get("work_dir") or os.getcwd()
+    allowed_files = policy.get("allowed_files", ())
+    allowed_dirs = policy.get("allowed_dirs", ())
+    ci_map = {root: fs_case_insensitive(root) for root in roots}
+    id_info = build_id_info(roots, allowed_files, allowed_dirs)
+    tool_key = tool.casefold()
+
+    if tool_key in FILE_PATH_TOOLS:
+        present = [tool_input[key] for key in FILE_PATH_TOOLS[tool_key] if key in tool_input]
+        if not present:
+            reject("Path blocked by worker policy")
+        for raw in present:
+            if not isinstance(raw, str) or not raw:
+                reject("Path blocked by worker policy")
+            if is_any_blocked(raw, work_dir, roots, allowed_files, allowed_dirs, ci_map, id_info):
+                reject("Path blocked by worker policy")
+        return None
+
+    if tool_key in LIST_TOOLS:
+        raw = tool_input.get("path")
+        if raw is None:
+            raw = work_dir
+        elif not isinstance(raw, str):
+            reject("Path blocked by worker policy")
+        if is_any_blocked(raw, work_dir, roots, allowed_files, allowed_dirs, ci_map, id_info):
+            reject("Path blocked by worker policy")
+        return None
+
+    if tool_key in GLOB_TOOLS:
+        raw_path = tool_input.get("path")
+        if raw_path is None:
+            base_raw = work_dir
+        elif not isinstance(raw_path, str):
+            reject("Path blocked by worker policy")
+        else:
+            base_raw = raw_path
+        base_lex, base_real = resolve_variants(base_raw, work_dir)
+        if (
+            is_path_blocked(base_lex, roots, allowed_files, allowed_dirs, ci_map, id_info)
+            or is_path_blocked(base_real, roots, allowed_files, allowed_dirs, ci_map, id_info)
+        ):
+            reject("Path blocked by worker policy")
+        pattern = tool_input.get("pattern")
+        if pattern is not None and not isinstance(pattern, str):
+            reject("Path blocked by worker policy")
+        if pattern:
+            prefix, descends, unsafe_dotdot = static_pattern_prefix(pattern)
+            if unsafe_dotdot:
+                reject("Path blocked by worker policy")
+            if prefix:
+                eff_lex, eff_real = resolve_variants(prefix, base_lex)
+                if (
+                    is_path_blocked(eff_lex, roots, allowed_files, allowed_dirs, ci_map, id_info)
+                    or is_path_blocked(eff_real, roots, allowed_files, allowed_dirs, ci_map, id_info)
+                ):
+                    reject("Path blocked by worker policy")
+                if descends and contained_blocked_roots(eff_lex, eff_real, roots, ci_map, id_info):
+                    reject(safe_search_hint(eff_lex, roots, allowed_files, allowed_dirs, ci_map, id_info))
+            elif descends and contained_blocked_roots(base_lex, base_real, roots, ci_map, id_info):
+                reject(safe_search_hint(base_lex, roots, allowed_files, allowed_dirs, ci_map, id_info))
+        elif contained_blocked_roots(base_lex, base_real, roots, ci_map, id_info):
+            reject(safe_search_hint(base_lex, roots, allowed_files, allowed_dirs, ci_map, id_info))
+        return None
+
+    if tool_key in GREP_TOOLS:
+        raw_path = tool_input.get("path")
+        if raw_path is None:
+            base_raw = work_dir
+        elif not isinstance(raw_path, str):
+            reject("Path blocked by worker policy")
+        else:
+            base_raw = raw_path
+        base_lex, base_real = resolve_variants(base_raw, work_dir)
+        if (
+            is_path_blocked(base_lex, roots, allowed_files, allowed_dirs, ci_map, id_info)
+            or is_path_blocked(base_real, roots, allowed_files, allowed_dirs, ci_map, id_info)
+        ):
+            reject("Path blocked by worker policy")
+        glob_filter = tool_input.get("glob")
+        if glob_filter is not None and not isinstance(glob_filter, str):
+            reject("Path blocked by worker policy")
+        if glob_filter and not glob_filter.startswith("!"):
+            prefix, _, unsafe_dotdot = static_pattern_prefix(glob_filter)
+            if unsafe_dotdot:
+                reject("Path blocked by worker policy")
+            if prefix and is_any_blocked(prefix, base_lex, roots, allowed_files, allowed_dirs, ci_map, id_info):
+                reject("Path blocked by worker policy")
+        contained = contained_blocked_roots(base_lex, base_real, roots, ci_map, id_info)
+        if contained:
+            if glob_filter:
+                reject(safe_search_hint(base_lex, roots, allowed_files, allowed_dirs, ci_map, id_info))
+            exclude = grep_exclude_glob(base_lex, base_real, raw_path, contained)
+            if exclude is None:
+                reject(safe_search_hint(base_lex, roots, allowed_files, allowed_dirs, ci_map, id_info))
+            updated = dict(tool_input)
+            updated["glob"] = exclude
+            return updated
+        return None
+
+    return None
 
 
 def reject(reason):
@@ -376,14 +858,51 @@ def reject(reason):
 
 def main():
     policy = json.loads(Path(__file__).with_name("policy.json").read_text(encoding="utf-8"))
+    if not isinstance(policy, dict):
+        reject("Invalid worker policy")
+    allowed_tools = policy["allowed_tools"]
+    denied_tools = policy["denied_tools"]
+    read_only = policy["read_only"]
+    if (
+        not isinstance(allowed_tools, list) or not all(isinstance(x, str) for x in allowed_tools)
+        or not isinstance(denied_tools, list) or not all(isinstance(x, str) for x in denied_tools)
+        or not isinstance(read_only, bool)
+    ):
+        reject("Invalid worker policy")
+    for key in ("blocked_roots", "allowed_files", "allowed_dirs"):
+        value = policy.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+            reject("Invalid worker policy")
+    work_dir = policy.get("work_dir")
+    if work_dir is not None and not isinstance(work_dir, str):
+        reject("Invalid worker policy")
+
     event = json.load(sys.stdin)
+    if not isinstance(event, dict):
+        reject("Invalid tool event")
     tool = event["tool_name"]
-    if tool not in policy["allowed_tools"] or tool in policy["denied_tools"]:
+    if not isinstance(tool, str) or tool not in allowed_tools or tool in denied_tools:
         reject("Tool blocked by worker policy")
+    tool_input = event.get("tool_input")
+    if not isinstance(tool_input, dict):
+        reject("Invalid tool input")
     if tool.casefold() == "bash":
-        command = event["tool_input"]["command"]
-        if policy["read_only"] or shell_blocked(command):
+        command = tool_input["command"]
+        tokens = lex_shell(command)
+        if read_only or shell_blocked(tokens):
             reject("Bash command blocked by worker policy")
+        if bash_path_blocked(command, tokens, policy):
+            reject("Bash command blocked by worker policy")
+        return
+    updated = check_tool_paths(tool, tool_input, policy)
+    if updated is not None:
+        sys.stdout.write(json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "updatedInput": updated,
+            }
+        }))
 
 
 try:
@@ -407,7 +926,16 @@ export default function (pi) {
         encoding: "utf8",
         timeout: 2000,
       });
-      if (result.status === 0) return;
+      if (result.status === 0) {
+        if (result.stdout?.trim()) {
+          const parsed = JSON.parse(result.stdout);
+          const updated = parsed?.hookSpecificOutput?.updatedInput;
+          if (updated && typeof updated === "object" && event.input && typeof event.input === "object") {
+            Object.assign(event.input, updated);
+          }
+        }
+        return;
+      }
       return { block: true, reason: result.stderr?.trim() || "Worker policy check failed" };
     } catch {
       return { block: true, reason: "Worker policy check failed" };
@@ -417,7 +945,33 @@ export default function (pi) {
 """
 
 
-def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardArtifact:
+def _expand_path_spellings(paths: Iterable[Path | str]) -> tuple[str, ...]:
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        if not raw:
+            continue
+        text = os.path.expanduser(str(raw))
+        if not text:
+            continue
+        for candidate in (os.path.abspath(text), os.path.realpath(text)):
+            if candidate in (os.sep, ".") or (os.name == "nt" and candidate.endswith("\\")):
+                continue
+            if candidate not in seen:
+                seen.add(candidate)
+                expanded.append(candidate)
+    return tuple(expanded)
+
+
+def compile_harness_guard(
+    policy: WorkerPolicy,
+    out_dir: Path,
+    *,
+    blocked_roots: Iterable[Path | str] = (),
+    allowed_files: Iterable[Path | str] = (),
+    allowed_dirs: Iterable[Path | str] = (),
+    work_dir: Path | str | None = None,
+) -> HarnessGuardArtifact:
     harness = policy.harness
     if harness not in SUPPORTED_HARNESSES:
         raise ValueError(f"Unknown harness: {harness}")
@@ -450,11 +1004,19 @@ def compile_harness_guard(policy: WorkerPolicy, out_dir: Path) -> HarnessGuardAr
         tuple(dict.fromkeys(PI_TOOLS.get(name.casefold(), name.casefold()) for name in policy.denied_tools))
         if harness == "pi" else policy.denied_tools
     )
+    resolved_work_dir = (
+        os.path.abspath(os.path.expanduser(str(work_dir)))
+        if work_dir is not None
+        else (os.path.abspath(os.path.expanduser(str(policy.worktree_path))) if policy.worktree_path is not None else None)
+    )
     metadata = {
         "allowed_tools": tools,
         "denied_tools": denied_tools,
         "read_only": policy.read_only,
-        "destructive_patterns": DESTRUCTIVE_COMMAND_PATTERNS,
+        "blocked_roots": _expand_path_spellings(blocked_roots),
+        "allowed_files": _expand_path_spellings(allowed_files),
+        "allowed_dirs": _expand_path_spellings(allowed_dirs),
+        "work_dir": resolved_work_dir,
     }
     policy_path = write_private_text(directory / "policy.json", to_canonical_json(metadata), mode=0o400)
     hook_path = write_private_text(directory / "pre_tool_use.py", _TOOL_HOOK, mode=0o500)
@@ -537,12 +1099,18 @@ def limits_block(limits: dict[str, Any]) -> str:
     pace = limits.get("pace", "normal")
     if pace not in PACE_LINES:
         raise ValueError(f"Unknown pace: {pace!r}")
+    unreported = limits.get("unreported_cost")
+    cost_note = (
+        f"- Cost not reported by: {', '.join(unreported)}; max_usd does not include their spend.\n"
+        if isinstance(unreported, list) and unreported else ""
+    )
     return (
         "## Limits\n"
         f"- Deadline: {limits['deadline']} ({int(limits['wall_timeout_s']):,} s from launch). "
         "asw stops you after this.\n"
         f"- Mission budget remaining at launch: ${float(limits['remaining_usd']):,.2f} "
         f"and {int(limits['remaining_tokens']):,} tokens.\n"
+        f"{cost_note}"
         f"- Pace: {PACE_LINES[pace]}\n"
     )
 
@@ -569,6 +1137,7 @@ def enforce_inline_caps(
     *,
     per_worker_cap: int = 2000,
     wave_cap: int = 6000,
+    write_spills: bool = True,
 ) -> dict[str, dict[str, Any]]:
     if per_worker_cap < 0 or wave_cap < 0:
         raise ValueError("Inline caps must be non-negative")
@@ -585,7 +1154,7 @@ def enforce_inline_caps(
         encoded = output.encode("utf-8")
         truncated = len(inline) < len(output)
         spill_path = None
-        if truncated:
+        if truncated and write_spills:
             private_mkdir(spill_dir)
             path = write_private_text(spill_dir / f"{role}.txt", output, mode=0o600)
             spill_path = str(path)
