@@ -1049,3 +1049,153 @@ class TestMoveLedger:
         assert captured
         assert tmp_path / f"custom-ledger{BEFORE_MOVE_SUFFIX}" in captured[0]
 
+    def test_move_ledger_refuses_live_or_unknown_lead(self, tmp_path, monkeypatch, capsys):
+        from asw import web_lead
+        from asw.spawn import GroupOwnership
+
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        lead_file = squad / "m1" / "lead.json"
+        lead_file.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text(lead_file, json.dumps({"pid": 4242, "pgid": 4242, "pid_start": "t0"}))
+
+        with patch.object(cli, "group_ownership", return_value=GroupOwnership.OWNED):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "lead" in out["message"].lower()
+
+        with patch.object(cli, "group_ownership", return_value=GroupOwnership.UNKNOWN):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "unknown" in out["message"].lower()
+
+        # Also check lead.json in a mission folder without events yet.
+        lead_file.unlink()
+        orphan = squad / "m-orphan" / "lead.json"
+        orphan.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text(orphan, json.dumps({"pid": 5151, "pgid": 5151, "pid_start": "t1"}))
+        with patch.object(cli, "group_ownership", return_value=GroupOwnership.OWNED):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "m-orphan" in out["message"]
+
+        # Confirm _read_lead_json was used and FOREIGN allows the move.
+        with patch.object(web_lead, "_read_lead_json", wraps=web_lead._read_lead_json) as spy, \
+             patch.object(cli, "group_ownership", return_value=GroupOwnership.FOREIGN):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert spy.called
+        assert code == 0 and out["moved"] is True
+
+    def test_move_ledger_rechecks_liveness_after_begin_immediate(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        calls: list[bool] = []
+        real_check = cli._check_no_live_workers
+
+        def check_twice(src, *, src_conn=None):
+            calls.append(src_conn is not None)
+            if src_conn is not None:
+                # Commit check ran inside BEGIN IMMEDIATE with src_conn.
+                assert src_conn.in_transaction
+                raise ValueError("late worker started")
+            return real_check(src, src_conn=src_conn)
+
+        with patch.object(cli, "_check_no_live_workers", side_effect=check_twice):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "late worker started" in out["message"]
+        assert calls == [False, True]
+        assert squad.is_dir() and not squad.is_symlink()
+
+    def test_move_ledger_recovery_drop_trigger_advice_and_prefix_link(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+
+        # Case 1: recovery refused (no matching central target) advises mv AND DROP TRIGGER.
+        squad.rename(backup)
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        assert "mv " in out["message"]
+        assert f"DROP TRIGGER IF EXISTS {cli.MOVED_TRIGGER_NAME}" in out["message"]
+
+        # Case 2: backup rows are a strict prefix of central rows, and a file in backup changed on central.
+        backup.rename(squad)
+        (squad / "m1").mkdir(parents=True, exist_ok=True)
+        (squad / "m1" / "notes.md").write_text("before")
+        (squad / "m1" / "keep.md").write_text("must exist")
+        target.mkdir(parents=True)
+        cli._copy_ledger_tree(squad, target, str(repo))
+        (target / "m1" / "notes.md").write_text("updated while central was used")
+        LedgerStore(target).append("m1", EventType.MISSION_PLAN, {"defaults": {}})
+        squad.rename(backup)
+
+        # Missing backup file still refuses when central is ahead.
+        (target / "m1" / "keep.md").unlink()
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "m1/keep.md" in out["message"]
+        assert "mv " not in out["message"]
+
+        # With backup file present (even though notes.md changed), recovery links to central.
+        (target / "m1" / "keep.md").write_text("must exist")
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["recovered"] is True and out["moved"] is False
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
+
+    def test_move_ledger_rollback_unlinks_and_keeps_central_when_source_not_restored(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        import argparse
+
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        target = target_root / "proj"
+
+        # Simulate symlink creating the link on disk and then raising before flag assignment.
+        real_symlink = os.symlink
+        real_rename = os.rename
+
+        def symlink_then_interrupt(src, dst):
+            real_symlink(src, dst)
+            raise KeyboardInterrupt("boom inside symlink")
+
+        def fail_backup_restore(src, dst):
+            if Path(src) == repo / ".agent-swarm.before-move" and Path(dst) == squad:
+                raise OSError("restore failed")
+            return real_rename(src, dst)
+
+        with patch.object(cli.os, "symlink", side_effect=symlink_then_interrupt), \
+             patch.object(cli.os, "rename", side_effect=fail_backup_restore):
+            with pytest.raises(KeyboardInterrupt):
+                cli.cmd_move_ledger(argparse.Namespace(
+                    squad_dir=str(squad), squad_dir_explicit=False, to=str(target_root), dry_run=False,
+                ))
+        # Link to target must be removed even though created_link was never set.
+        assert not squad.is_symlink()
+        # Central copy must be kept because source is not a real folder again.
+        assert target.is_dir() and (target / DB_NAME).is_file()
+
+    def test_start_refuses_when_before_move_exists_without_ledger(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        squad.rename(backup)
+
+        code, out = _run_asw(capsys, "start", "New mission", "--done", "done")
+        assert code != 0
+        assert "asw move-ledger --to ROOT" in out["message"]
+        assert not os.path.lexists(squad)
+
+        # Also when ledger_root is configured and with explicit --squad-dir.
+        target_root = tmp_path / "central"
+        cli._write_ledger_root(cli.user_config_path(), target_root)
+        code, out = _run_asw(capsys, "start", "New mission", "--done", "done")
+        assert code != 0 and "asw move-ledger --to ROOT" in out["message"]
+        assert not os.path.lexists(squad)
+        assert not target_root.exists()
+
+        code, out = _run_asw(capsys, "start", "--squad-dir", str(squad), "New mission", "--done", "done")
+        assert code != 0 and "asw move-ledger --to ROOT" in out["message"]
+        assert not os.path.lexists(squad)
+

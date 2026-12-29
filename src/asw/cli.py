@@ -74,6 +74,7 @@ from asw.schema import (
 )
 from asw.spawn import (
     BudgetExceededError,
+    GroupOwnership,
     LiveUsageCache,
     PremiseStopError,
     SCREEN_LINES,
@@ -90,6 +91,7 @@ from asw.spawn import (
     discard_launch_capture,
     discard_mission_terminals,
     end_processes,
+    group_ownership,
     host_usage,
     live_processes,
     mission_state,
@@ -441,8 +443,31 @@ def _check_link_slot(squad: Path, link: Path) -> None:
         raise ValueError(f"Refusing to replace existing path: {link}")
 
 
+def _refuse_if_before_move_exists(squad: Path, link: Path | None = None) -> None:
+    """Refuse to start a new empty ledger beside a ``.before-move`` backup from an interrupted move."""
+    for candidate in (link, squad):
+        if candidate is None or os.path.lexists(candidate):
+            continue
+        backup = candidate.parent / f"{candidate.name}{BEFORE_MOVE_SUFFIX}"
+        if os.path.lexists(backup):
+            raise ValueError(
+                f"Incomplete move detected: {candidate} is missing and {backup} exists; "
+                "rerun `asw move-ledger --to ROOT` instead of starting a new ledger"
+            )
+
+
+def _symlink_points_to(link: Path, target: Path) -> bool:
+    if not link.is_symlink():
+        return False
+    try:
+        return link.resolve(strict=False) == target.resolve(strict=False)
+    except OSError:
+        return False
+
+
 def _prepare_central_squad(squad: Path, link: Path) -> None:
     """Create the central ledger folder (0700) and record its owning repository."""
+    _refuse_if_before_move_exists(squad, link)
     _check_link_slot(squad, link)
     assert_local_filesystem(squad)
     repo_key = str(link.parent.resolve())
@@ -740,6 +765,7 @@ def _lock_bundle(paths: list[str], root: Path, bundle_dir: Path) -> tuple[OwnedD
 
 
 def _ensure_squad(squad_dir: str | Path) -> LedgerStore:
+    _refuse_if_before_move_exists(Path(squad_dir))
     store = LedgerStore.init(squad_dir)
     ignore = Path(squad_dir) / ".gitignore"
     if not ignore.exists():  # keep the ledger out of `git status` and out of G3's head listing
@@ -787,6 +813,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     squad = Path(args.squad_dir)
     squad_link_raw = getattr(args, "squad_link", None)
     squad_link = Path(squad_link_raw) if squad_link_raw else None
+    _refuse_if_before_move_exists(squad, squad_link)
     if squad_link is not None:
         _check_link_slot(squad, squad_link)
         assert_local_filesystem(squad)
@@ -3346,6 +3373,17 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
             if key not in active_keys:
                 del race_counts[key]
 
+        if not launched:
+            now_iso = utc_now()
+            if all(
+                (age := _age_seconds(state.workers[r].get("spawned_at", ""), now_iso)) is not None and age > 60
+                for r in active
+            ):
+                return emit_idle(
+                    "unlaunched_workers",
+                    f"active workers were never launched: {', '.join(active)}",
+                )
+
         # 1. Exited workers come first, earliest finish time first.
         exited = [w for w in launched if is_exited(w["details"], w["token"], live_terminals)]
         if exited:
@@ -4207,20 +4245,31 @@ def _read_db_events_from_conn(conn: sqlite3.Connection) -> list[tuple[Any, ...]]
     ))
 
 
-def _check_no_live_workers(source: Path) -> None:
-    """Refuse if any mission has a SPAWNING/RUNNING worker or live recorded process."""
-    store = LedgerStore(source)
-    events = store._read_ledger(lambda conn, ok: (
-        [
+def _check_no_live_workers(source: Path, *, src_conn: sqlite3.Connection | None = None) -> None:
+    """Refuse if any mission has a SPAWNING/RUNNING worker, live process, or running/unknown lead."""
+    from asw import web_lead
+
+    if src_conn is not None:
+        events = [
             LedgerEvent(
                 seq=seq, mission_id=mission, event_type=EventType(et),
                 role=role, timestamp=ts, payload=json.loads(payload),
             )
-            for seq, mission, et, role, ts, payload in conn.execute(
-                "SELECT seq, mission_id, event_type, role, timestamp, payload_json FROM events ORDER BY seq"
-            )
-        ] if ok else []
-    ))
+            for seq, mission, et, role, ts, payload in _read_db_events_from_conn(src_conn)
+        ]
+    else:
+        store = LedgerStore(source)
+        events = store._read_ledger(lambda conn, ok: (
+            [
+                LedgerEvent(
+                    seq=seq, mission_id=mission, event_type=EventType(et),
+                    role=role, timestamp=ts, payload=json.loads(payload),
+                )
+                for seq, mission, et, role, ts, payload in conn.execute(
+                    "SELECT seq, mission_id, event_type, role, timestamp, payload_json FROM events ORDER BY seq"
+                )
+            ] if ok else []
+        ))
     by_mission: dict[str, list[LedgerEvent]] = {}
     for event in events:
         by_mission.setdefault(event.mission_id, []).append(event)
@@ -4236,6 +4285,31 @@ def _check_no_live_workers(source: Path) -> None:
             if g1["herdr_working"]:
                 parts.append(f"herdr working: {', '.join(g1['herdr_working'])}")
             raise ValueError(f"Mission {mission_id} is not idle ({'; '.join(parts)})")
+    mission_ids = set(by_mission)
+    with suppress(OSError):
+        with os.scandir(source) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False) and os.path.lexists(source / entry.name / "lead.json"):
+                    mission_ids.add(entry.name)
+    for mission_id in sorted(mission_ids):
+        record = web_lead._read_lead_json(source, mission_id)
+        if record is None:
+            continue
+        identity = web_lead._lead_identity(record)
+        if identity is None:
+            continue
+        try:
+            ownership = group_ownership(*identity)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValueError(
+                f"Mission {mission_id} has an autonomous lead with unknown ownership ({exc})"
+            ) from exc
+        if ownership is GroupOwnership.OWNED:
+            raise ValueError(f"Mission {mission_id} is not idle (live autonomous lead pid {identity[0]})")
+        if ownership is GroupOwnership.UNKNOWN:
+            raise ValueError(
+                f"Mission {mission_id} has an autonomous lead with unknown ownership (pid {identity[0]})"
+            )
 
 
 def _tree_stats_and_specials(source: Path) -> tuple[int, int, int, list[dict[str, str]]]:
@@ -4477,8 +4551,8 @@ def _add_moved_trigger(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def _compare_tree_with_backup(backup: Path, target: Path) -> None:
-    """Verify every copied regular file hash and symlink target in ``backup`` matches ``target``."""
+def _compare_tree_with_backup(backup: Path, target: Path, *, allow_changed: bool = False) -> None:
+    """Verify backup files and symlinks exist and match ``target`` (allowing changed files when ``allow_changed``)."""
     db_files = {DB_NAME, f"{DB_NAME}-wal", f"{DB_NAME}-shm", f"{DB_NAME}-journal"}
     missing: list[str] = []
     different: list[str] = []
@@ -4517,7 +4591,7 @@ def _compare_tree_with_backup(backup: Path, target: Path) -> None:
                 if os.path.islink(dst_path) or not dst_path.is_file():
                     different.append(rel)
                     continue
-                if _sha256_file(dst_path) != _sha256_file(src_path):
+                if not allow_changed and _sha256_file(dst_path) != _sha256_file(src_path):
                     different.append(rel)
 
     _visit(backup, target, Path("."))
@@ -4536,7 +4610,11 @@ def _recover_interrupted_move(
     """Finish or explain recovery when ``.agent-swarm`` is absent and ``.agent-swarm.before-move`` exists."""
     repo_top = source.parent
     repo_key = str(repo_top.resolve())
-    restore_cmd = f"mv {shlex.quote(str(backup))} {shlex.quote(str(source))}"
+    drop_trigger_cmd = (
+        f"sqlite3 {shlex.quote(str(source / DB_NAME))} "
+        f"{shlex.quote(f'DROP TRIGGER IF EXISTS {MOVED_TRIGGER_NAME};')}"
+    )
+    restore_cmd = f"mv {shlex.quote(str(backup))} {shlex.quote(str(source))} && {drop_trigger_cmd}"
     target = _central_ledger_path(target_root, repo_top, allow_existing_owner=True)
     if target.is_dir() and not target.is_symlink() and _read_repo_owner(target) == repo_key and (target / DB_NAME).is_file():
         if not _check_files(backup / DB_NAME):
@@ -4546,7 +4624,7 @@ def _recover_interrupted_move(
                 f"Nothing was changed. Inspect both directories before retrying."
             )
         backup_conn = _open_database(backup / DB_NAME, "rw")
-        created_trigger = committed = created_link = False
+        created_trigger = committed = False
         try:
             try:
                 backup_conn.execute("PRAGMA busy_timeout=5000")
@@ -4570,33 +4648,41 @@ def _recover_interrupted_move(
                     f"Recovery refused: backup ledger {backup} could not be read for comparison ({exc}). "
                     f"Nothing was changed. Inspect both directories before retrying."
                 ) from exc
-            if target_rows != backup_rows:
+            is_prefix = len(backup_rows) < len(target_rows) and target_rows[:len(backup_rows)] == backup_rows
+            if target_rows != backup_rows and not is_prefix:
                 raise ValueError(
                     f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
                     f"and backup {backup} ({len(backup_rows)}). Nothing was changed. "
                     f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
                 )
             try:
-                _compare_tree_with_backup(backup, target)
+                if is_prefix:
+                    _compare_tree_with_backup(backup, target, allow_changed=True)
+                else:
+                    _compare_tree_with_backup(backup, target)
             except (ValueError, OSError) as exc:
+                advice = (
+                    f"Inspect both directories carefully before changing anything "
+                    f"(central ledger {target} already has newer events than backup {backup})."
+                    if is_prefix
+                    else f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
+                )
                 raise ValueError(
                     f"Recovery refused: copied files differ between central ledger {target} and backup {backup} "
-                    f"({exc}). Nothing was changed. Inspect both directories, or restore the original ledger "
-                    f"with `{restore_cmd}`."
+                    f"({exc}). Nothing was changed. {advice}"
                 ) from exc
             created_trigger = _add_moved_trigger(backup_conn)
             backup_conn.execute("COMMIT")
             committed = True
             os.symlink(target.resolve(), source)
-            created_link = True
         except BaseException:
             if backup_conn.in_transaction:
                 with suppress(sqlite3.Error):
                     backup_conn.execute("ROLLBACK")
-            if created_link and source.is_symlink():
+            if _symlink_points_to(source, target):
                 with suppress(OSError):
                     source.unlink()
-            if committed and created_trigger:
+            if committed and created_trigger and not _symlink_points_to(source, target):
                 with suppress(sqlite3.Error):
                     backup_conn.execute(f"DROP TRIGGER IF EXISTS {MOVED_TRIGGER_NAME}")
             raise
@@ -4742,12 +4828,13 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
 
         private_mkdir(target_root)
         staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
-        renamed_target = renamed_source = created_trigger = committed = created_link = False
+        renamed_target = renamed_source = created_trigger = committed = False
         src_conn = _open_database(source / DB_NAME, "rw")
         try:
             src_conn.execute("PRAGMA busy_timeout=5000")
-            # Hold the write lock from before copying until the guard trigger is committed.
+            # Hold the write lock from before checking/copying until the guard trigger is committed.
             src_conn.execute("BEGIN IMMEDIATE")
+            _check_no_live_workers(source, src_conn=src_conn)
             regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
             _verify_ledger_copy(source, staging, regular_hashes, symlinks, src_conn=src_conn)
             os.rename(staging, target)
@@ -4758,23 +4845,27 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
             src_conn.execute("COMMIT")
             committed = True
             os.symlink(target.resolve(), source)
-            created_link = True
         except BaseException:
             if src_conn.in_transaction:
                 with suppress(sqlite3.Error):
                     src_conn.execute("ROLLBACK")
-            if created_link and source.is_symlink():
+            if _symlink_points_to(source, target):
                 with suppress(OSError):
                     source.unlink()
             if renamed_source and os.path.lexists(backup) and not os.path.lexists(source):
-                os.rename(backup, source)
-            if committed and created_trigger:
+                with suppress(OSError):
+                    os.rename(backup, source)
+            source_is_real = source.is_dir() and not source.is_symlink()
+            if committed and created_trigger and source_is_real:
                 with suppress(sqlite3.Error):
                     src_conn.execute(f"DROP TRIGGER IF EXISTS {MOVED_TRIGGER_NAME}")
-            if renamed_target and os.path.lexists(target) and not os.path.lexists(staging):
-                os.rename(target, staging)
-            if os.path.lexists(staging):
-                shutil.rmtree(staging, ignore_errors=True)
+            if source_is_real:
+                if os.path.lexists(target) and not os.path.lexists(staging) and (
+                    renamed_target or _read_repo_owner(target) == repo_key
+                ):
+                    os.rename(target, staging)
+                if os.path.lexists(staging):
+                    shutil.rmtree(staging, ignore_errors=True)
             raise
         finally:
             src_conn.close()
@@ -5003,6 +5094,7 @@ def _prepare(args: argparse.Namespace) -> None:
             args.squad_dir = str(found)
             args.project_dir = str(found.parent.resolve())
         elif args.squad_policy == "create":
+            _refuse_if_before_move_exists(local)
             args.project_dir = str(local.parent.resolve())
             ledger_root = read_ledger_root()
             if ledger_root is not None:

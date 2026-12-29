@@ -517,3 +517,22 @@ def test_web_uses_ended_at_and_falls_back(tmp_path, capsys, monkeypatch):
     }, "legacy", ts=legacy_ts)
     assert web._role_end_ts(store.events("m1"), "legacy", _iso(datetime.now(timezone.utc))) == legacy_ts
     assert web.worker_detail(store.squad_dir, "m1", "legacy")["ended_at"] == legacy_ts
+
+
+def test_collect_any_stale_unlaunched_spawning_workers_returns_outcome(tmp_path, capsys):
+    store, flags = _init_mission(tmp_path)
+    old_ts = _iso(datetime.now(timezone.utc) - timedelta(seconds=120))
+    _append(store, EventType.WORKER_SPAWNING, {"spawn_token": "tok1", "harness": "claude"}, "w1", ts=old_ts)
+    _append(store, EventType.WORKER_SPAWNING, {"spawn_token": "tok2", "harness": "claude"}, "w2", ts=old_ts)
+
+    # Without --timeout, must return promptly with an outcome naming the unlaunched workers.
+    code, out = _run_json(capsys, "collect", *flags, "--any", "--poll-interval", "0.02")
+    assert code == 0 and out["ok"] is True
+    assert out["outcome"] == "unlaunched_workers"
+    assert "w1" in out["reason"] and "w2" in out["reason"]
+
+    # If a fresh (< 60s) unlaunched SPAWNING worker exists, wait until --timeout instead.
+    fresh_ts = _iso(datetime.now(timezone.utc) - timedelta(seconds=5))
+    _append(store, EventType.WORKER_SPAWNING, {"spawn_token": "tok3", "harness": "claude"}, "w3", ts=fresh_ts)
+    code, out = _run_json(capsys, "collect", *flags, "--any", "--timeout", "0.08", "--poll-interval", "0.02")
+    assert code == 0 and out["outcome"] == "timeout"
