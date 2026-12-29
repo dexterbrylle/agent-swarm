@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -15,10 +16,11 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
@@ -33,6 +35,7 @@ from asw.ownership import OwnedDirectory, claimed_directory, exclusive
 from asw.policy import (
     EnvPolicy,
     _canonical_provider as canonical_provider,
+    _load_basic_toml,
     assert_cross_vendor,
     build_shared_prefix,
     build_worker_policy,
@@ -44,6 +47,7 @@ from asw.policy import (
     resolve_harness,
     resolve_role_model,
     strip_vendor_labels,
+    tomllib,
 )
 from asw.projections import publish
 from asw.redact import (
@@ -96,6 +100,8 @@ from asw.spawn import (
 from asw.store import (
     DB_NAME,
     LedgerStore,
+    _check_files,
+    _open_database,
     assert_local_filesystem,
     active_workers,
     checklist_history,
@@ -231,6 +237,8 @@ def _pin_bundle(tx: Any, mission_id: str, digest: str) -> str:
 
 SQUAD = ".agent-swarm"
 CURRENT = "current"
+REPO_OWNER_FILE = ".asw-repo"
+BEFORE_MOVE_SUFFIX = ".before-move"
 NO_MISSION = "No active mission: run asw start"
 HELD_OUT_PLACEHOLDER = "[held-out bundle]"
 RESERVED_WORKTREE_ROLES = frozenset({"base"})  # <worktree_root>/<mission>/base is the base worktree
@@ -271,13 +279,195 @@ def _search_squad_dir(start: Path | None) -> tuple[Path | None, Path]:
     return None, here / SQUAD
 
 
+def user_config_path() -> Path:
+    """``${XDG_CONFIG_HOME:-~/.config}/agent-swarm/config.toml``."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "agent-swarm" / "config.toml"
+
+
+def _parse_toml_text(text: str) -> dict[str, Any]:
+    return tomllib.loads(text) if tomllib is not None else _load_basic_toml(text)
+
+
+def _validate_ledger_root(raw: Any, source: str, *, validate_fs: bool = False) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"ledger_root in {source} must be a non-empty string")
+    expanded = Path(os.path.expanduser(raw))
+    if not expanded.is_absolute():
+        raise ValueError(f"ledger_root in {source} must be an absolute path: {raw!r}")
+    if validate_fs:
+        assert_local_filesystem(expanded)
+    return Path(os.path.abspath(expanded))
+
+
+def read_ledger_root(*, validate_fs: bool = False) -> Path | None:
+    """Configured ``ledger_root`` from user ``config.toml``, or None if file/key is absent."""
+    cfg_path = user_config_path()
+    if not os.path.lexists(cfg_path):
+        return None
+    if not cfg_path.is_file():
+        raise ValueError(f"User config is not a regular file: {cfg_path}")
+    data = load_config(cfg_path)
+    if "ledger_root" not in data or data["ledger_root"] is None:
+        return None
+    return _validate_ledger_root(data["ledger_root"], str(cfg_path), validate_fs=validate_fs)
+
+
+def _write_ledger_root(cfg_path: Path, root: Path) -> None:
+    """Update top-level ``ledger_root`` in ``cfg_path`` while preserving other keys and tables."""
+    encoded = json.dumps(str(root))
+    new_line = f"ledger_root = {encoded}\n"
+    if not os.path.lexists(cfg_path):
+        new_text = new_line
+    else:
+        existing = cfg_path.read_text(encoding="utf-8")
+        _parse_toml_text(existing)  # never overwrite a malformed config
+        lines = existing.splitlines(keepends=True)
+        table_idx = next(
+            (i for i, line in enumerate(lines) if re.match(r"^\s*\[", line)),
+            len(lines),
+        )
+        key_idx = next(
+            (i for i in range(table_idx) if re.match(r"^\s*ledger_root\s*=", lines[i])),
+            None,
+        )
+        if key_idx is not None:
+            lines[key_idx] = new_line
+        else:
+            lines.insert(table_idx, new_line)
+        new_text = "".join(lines)
+    parsed = _parse_toml_text(new_text)
+    if parsed.get("ledger_root") != str(root):
+        raise ValueError(f"Failed to update ledger_root in {cfg_path}")
+    write_private_text(cfg_path, new_text)
+
+
+def _read_repo_owner(directory: Path) -> str | None:
+    owner_file = directory / REPO_OWNER_FILE
+    try:
+        info = os.lstat(owner_file)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        text = owner_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text or None
+
+
+def _is_central_link(squad_dir: Path) -> bool:
+    """True when ``squad_dir`` is a symlink pointing to this repository's central ledger folder."""
+    if not squad_dir.is_symlink():
+        return False
+    try:
+        target = squad_dir.resolve(strict=True)
+    except OSError:
+        return False
+    if not target.is_dir():
+        return False
+    return _read_repo_owner(target) == str(squad_dir.parent.resolve())
+
+
+def _central_ledger_path(ledger_root: Path, repo_top: Path, *, allow_existing_owner: bool = True) -> Path:
+    """Central folder for ``repo_top`` under ``ledger_root``, avoiding collisions across repos."""
+    repo_key = str(repo_top.resolve())
+    name = repo_top.name or "ledger"
+    short = hashlib.sha256(repo_key.encode("utf-8")).hexdigest()[:8]
+    primary = ledger_root / name
+    hashed = ledger_root / f"{name}-{short}"
+
+    def _owned_by_us(path: Path) -> bool:
+        return path.is_dir() and not path.is_symlink() and _read_repo_owner(path) == repo_key
+
+    if not os.path.lexists(primary):
+        return primary
+    if allow_existing_owner:
+        if _owned_by_us(primary):
+            return primary
+    else:
+        owner = _read_repo_owner(primary) if primary.is_dir() and not primary.is_symlink() else None
+        if owner is None or owner == repo_key:
+            raise ValueError(f"Target ledger directory already exists: {primary}")
+    if not os.path.lexists(hashed):
+        return hashed
+    if allow_existing_owner and _owned_by_us(hashed):
+        return hashed
+    if allow_existing_owner:
+        raise ValueError(f"Central ledger directory {hashed} already exists and does not belong to {repo_key}")
+    raise ValueError(f"Target ledger directory already exists: {hashed}")
+
+
+def _ensure_git_exclude(repo_top: Path, patterns: tuple[str, ...]) -> None:
+    """Add missing ignore patterns to this repository's ``info/exclude`` file once."""
+    if not _is_repository_top(repo_top):
+        return
+    done = _git(repo_top, "rev-parse", "--git-path", "info/exclude", check=False)
+    if done.returncode != 0 or not done.stdout.strip():
+        return
+    raw = Path(done.stdout.strip())
+    exclude = raw if raw.is_absolute() else repo_top / raw
+    existing = exclude.read_text(encoding="utf-8", errors="replace") if exclude.is_file() else ""
+    lines = set(existing.splitlines())
+    missing = [p for p in patterns if p not in lines]
+    if not missing:
+        return
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    prefix = "" if not existing or existing.endswith("\n") else "\n"
+    with open(exclude, "a", encoding="utf-8") as handle:
+        handle.write(prefix + "".join(f"{p}\n" for p in missing))
+
+
+def _check_link_slot(squad: Path, link: Path) -> None:
+    """Ensure ``link`` does not hold an unrelated entry before creating or linking a central ledger."""
+    if squad.is_symlink():
+        raise ValueError(f"Refusing to create a central ledger through a symlink: {squad}")
+    if os.path.lexists(link):
+        if link.is_symlink() and link.resolve(strict=False) == squad.resolve(strict=False):
+            return
+        raise ValueError(f"Refusing to replace existing path: {link}")
+
+
+def _prepare_central_squad(squad: Path, link: Path) -> None:
+    """Create the central ledger folder (0700) and record its owning repository."""
+    _check_link_slot(squad, link)
+    assert_local_filesystem(squad)
+    repo_key = str(link.parent.resolve())
+    if squad.exists():
+        owner = _read_repo_owner(squad)
+        if owner != repo_key:
+            raise ValueError(f"Central ledger directory {squad} does not belong to {repo_key}")
+    else:
+        private_mkdir(squad)
+    owner_file = squad / REPO_OWNER_FILE
+    if not owner_file.exists():
+        write_private_text(owner_file, repo_key + "\n")
+
+
+def _finish_central_link(squad: Path, link: Path) -> None:
+    """Create ``<repo>/.agent-swarm -> <central>`` and ignore the symlink in git."""
+    if not os.path.lexists(link):
+        os.symlink(squad.resolve(), link)
+    elif not (link.is_symlink() and link.resolve(strict=False) == squad.resolve(strict=False)):
+        raise ValueError(f"Refusing to replace existing path: {link}")
+    _ensure_git_exclude(link.parent, (f"/{SQUAD}",))
+
+
 def default_squad_dir(cwd: Path | None = None) -> Path:
-    """Where this invocation's ledger lives: the nearest ``.agent-swarm``, else one at the repository top.
+    """Where this invocation's ledger lives: the nearest ``.agent-swarm``, else central or repo top.
 
     Outside a repository the directory itself. ``asw start`` and ``agent-swarm`` both use this, so a
     watch command and the mission it watches never disagree when launched from a subdirectory.
     """
-    return _search_squad_dir(cwd)[1]
+    found, local = _search_squad_dir(cwd)
+    if found is not None:
+        return found
+    ledger_root = read_ledger_root()
+    if ledger_root is None:
+        return local
+    return _central_ledger_path(ledger_root, local.parent)
 
 
 _LOCK_DEPTH = threading.local()
@@ -568,6 +758,11 @@ def cmd_start(args: argparse.Namespace) -> int:
             raise
         raise ValueError(f"Cannot make a mission id from the objective ({exc}); pass --mission-id") from exc
     squad = Path(args.squad_dir)
+    squad_link_raw = getattr(args, "squad_link", None)
+    squad_link = Path(squad_link_raw) if squad_link_raw else None
+    if squad_link is not None:
+        _check_link_slot(squad, squad_link)
+        assert_local_filesystem(squad)
     current = read_current(squad)
     if args.mission_id is None and current and (squad / DB_NAME).is_file():
         events = LedgerStore(squad).events(current)
@@ -647,7 +842,11 @@ def cmd_start(args: argparse.Namespace) -> int:
                 plan["held_out_bundle_given"] = given_bundle
             if base_identity is not None:
                 plan["worktree_identities"] = {str(base_dir): base_identity}
+            if squad_link is not None:
+                _prepare_central_squad(squad, squad_link)
             store = _ensure_squad(squad)
+            if squad_link is not None:
+                _finish_central_link(squad, squad_link)
             with store.transaction() as tx:
                 if tx.events(mission_id):
                     raise ValueError(f"Mission already exists: {mission_id}")
@@ -3315,9 +3514,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     available = [name for name in AGENT_CLIS if found[name]]
     local_fs, config = _check_local_fs(Path(args.squad_dir)), _check_config(args.config)
     skills = {target: _skill_status(home / relative / SKILL_NAME) for target, relative in SKILL_DIRS.items()}
-    fixed = fix_permissions(args.squad_dir) if args.fix_permissions else None
+    perm_target = Path(args.squad_dir).resolve() if _is_central_link(Path(args.squad_dir)) else args.squad_dir
+    fixed = fix_permissions(perm_target) if args.fix_permissions else None
     ok = local_fs["ok"] and config["ok"] and len(available) >= 1 and (fixed is None or fixed["ok"])
-    permissions = scan_permissions(args.squad_dir)
+    permissions = scan_permissions(perm_target)
     notes = []
     if permissions["insecure"]:
         notes.append(f"{permissions['insecure']} ledger entries can be read by other users: "
@@ -3408,8 +3608,437 @@ def cmd_install_skills(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _sha256_file(path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    digest = hashlib.sha256()
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        while chunk := handle.read(256 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _acquire_existing_locks(source: Path) -> list[int]:
+    """Take non-blocking exclusive locks on every existing ``*.lock`` file under ``source``."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    held: list[int] = []
+    try:
+        for dirpath, _, filenames in os.walk(source, followlinks=False):
+            for name in sorted(filenames):
+                if not name.endswith(".lock"):
+                    continue
+                lock_path = Path(dirpath) / name
+                try:
+                    info = os.lstat(lock_path)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError(f"Lock file is not a regular single-link file: {lock_path}")
+                fd = os.open(lock_path, flags)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    os.close(fd)
+                    raise ValueError(f"Another asw command holds a lock: {lock_path}") from exc
+                except BaseException:
+                    os.close(fd)
+                    raise
+                held.append(fd)
+    except BaseException:
+        for fd in held:
+            os.close(fd)
+        raise
+    return held
+
+
+def _read_db_events_from_conn(conn: sqlite3.Connection) -> list[tuple[Any, ...]]:
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+    ).fetchone()
+    if not has_table:
+        return []
+    return list(conn.execute(
+        "SELECT seq, mission_id, event_type, role, timestamp, payload_json FROM events ORDER BY seq"
+    ))
+
+
+def _check_no_live_workers(source: Path) -> None:
+    """Refuse if any mission has a SPAWNING/RUNNING worker or live recorded process."""
+    store = LedgerStore(source)
+    events = store._read_ledger(lambda conn, ok: (
+        [
+            LedgerEvent(
+                seq=seq, mission_id=mission, event_type=EventType(et),
+                role=role, timestamp=ts, payload=json.loads(payload),
+            )
+            for seq, mission, et, role, ts, payload in conn.execute(
+                "SELECT seq, mission_id, event_type, role, timestamp, payload_json FROM events ORDER BY seq"
+            )
+        ] if ok else []
+    ))
+    by_mission: dict[str, list[LedgerEvent]] = {}
+    for event in events:
+        by_mission.setdefault(event.mission_id, []).append(event)
+    for mission_id, mission_events in sorted(by_mission.items()):
+        state = mission_state(mission_events)
+        g1 = check_g1_liveness(state, processes=recorded_processes(mission_events))
+        if not g1["passed"]:
+            parts = []
+            if g1["active_workers"]:
+                parts.append(f"active workers: {', '.join(g1['active_workers'])}")
+            if g1["live_pids"]:
+                parts.append(f"live pids: {', '.join(str(p) for p in g1['live_pids'])}")
+            if g1["herdr_working"]:
+                parts.append(f"herdr working: {', '.join(g1['herdr_working'])}")
+            raise ValueError(f"Mission {mission_id} is not idle ({'; '.join(parts)})")
+
+
+def _tree_stats_and_specials(source: Path) -> tuple[int, int, int, list[dict[str, str]]]:
+    """Return ``(total_bytes, db_bytes, file_count, skipped_specials)`` without following symlinks."""
+    total = db_bytes = files = 0
+    skipped: list[dict[str, str]] = []
+    seen_inodes: set[tuple[int, int]] = set()
+    db_names = {DB_NAME, f"{DB_NAME}-wal", f"{DB_NAME}-shm", f"{DB_NAME}-journal"}
+    for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        root = Path(dirpath)
+        rel_dir = root.relative_to(source)
+        # Do not descend into symlinked directories.
+        dirnames[:] = [d for d in sorted(dirnames) if not (root / d).is_symlink()]
+        for name in sorted(filenames):
+            path = root / name
+            rel = (rel_dir / name).as_posix()
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            if stat.S_ISSOCK(info.st_mode):
+                skipped.append({"path": rel, "kind": "socket"})
+                continue
+            if stat.S_ISFIFO(info.st_mode):
+                skipped.append({"path": rel, "kind": "fifo"})
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            files += 1
+            key = (info.st_dev, info.st_ino)
+            if key not in seen_inodes:
+                seen_inodes.add(key)
+                total += info.st_size
+                if rel in db_names:
+                    db_bytes += info.st_size
+    return total, db_bytes, files, skipped
+
+
+def _backup_sqlite_db(source: Path, dst_db: Path) -> None:
+    """Copy ``<source>/ledger.db`` (including WAL data) via SQLite's online backup API."""
+    src_db = source / DB_NAME
+    if not _check_files(src_db):
+        raise ValueError(f"No ledger database at {src_db}")
+    info = os.lstat(src_db)
+    wal_exists = os.path.lexists(f"{src_db}-wal")
+    shm_exists = os.path.lexists(f"{src_db}-shm")
+    out_fd = os.open(dst_db, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.close(out_fd)
+
+    def _run_backup(src_conn: sqlite3.Connection) -> None:
+        dst_conn = sqlite3.connect(str(dst_db), isolation_level=None)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+
+    if wal_exists and not shm_exists:
+        with tempfile.TemporaryDirectory(prefix="asw-move-wal-") as scratch:
+            scratch_db = Path(scratch) / DB_NAME
+            shutil.copyfile(src_db, scratch_db)
+            shutil.copyfile(f"{src_db}-wal", f"{scratch_db}-wal")
+            src_conn = _open_database(scratch_db, "rw")
+            try:
+                _run_backup(src_conn)
+            finally:
+                src_conn.close()
+    else:
+        src_conn = _open_database(src_db, "ro")
+        try:
+            _run_backup(src_conn)
+        finally:
+            src_conn.close()
+    os.chmod(dst_db, stat.S_IMODE(info.st_mode) & 0o777)
+    os.utime(dst_db, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def _copy_ledger_tree(
+    source: Path, staging: Path, repo_key: str,
+) -> tuple[dict[str, str], dict[str, str], list[dict[str, str]]]:
+    """Copy ``source`` into ``staging``, preserving modes/times, links, and hard links."""
+    db_sidecars = {f"{DB_NAME}-wal", f"{DB_NAME}-shm", f"{DB_NAME}-journal"}
+    regular_hashes: dict[str, str] = {}
+    symlinks: dict[str, str] = {}
+    skipped: list[dict[str, str]] = []
+    hardlinks: dict[tuple[int, int], tuple[Path, str]] = {}
+    dir_meta: list[tuple[Path, int, int, int]] = []
+    read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+
+    def _visit(src_dir: Path, dst_dir: Path, rel_base: Path) -> None:
+        info = os.lstat(src_dir)
+        dir_meta.append((dst_dir, stat.S_IMODE(info.st_mode) & 0o777, info.st_atime_ns, info.st_mtime_ns))
+        with os.scandir(src_dir) as entries:
+            ordered = sorted(entries, key=lambda e: e.name)
+        for entry in ordered:
+            name = entry.name
+            src_path = src_dir / name
+            dst_path = dst_dir / name
+            rel = (rel_base / name).as_posix()
+            if rel_base == Path(".") and name in db_sidecars:
+                continue
+            if rel_base == Path(".") and name == DB_NAME:
+                _backup_sqlite_db(source, dst_path)
+                continue
+            st = os.lstat(src_path)
+            if stat.S_ISLNK(st.st_mode):
+                link_target = os.readlink(src_path)
+                os.symlink(link_target, dst_path)
+                if os.utime in os.supports_follow_symlinks:
+                    os.utime(dst_path, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+                symlinks[rel] = link_target
+            elif stat.S_ISSOCK(st.st_mode):
+                skipped.append({"path": rel, "kind": "socket"})
+            elif stat.S_ISFIFO(st.st_mode):
+                skipped.append({"path": rel, "kind": "fifo"})
+            elif stat.S_ISDIR(st.st_mode):
+                dst_path.mkdir(mode=0o700)
+                _visit(src_path, dst_path, rel_base / name)
+            elif stat.S_ISREG(st.st_mode):
+                key = (st.st_dev, st.st_ino)
+                if st.st_nlink > 1 and key in hardlinks:
+                    existing_dst, existing_hash = hardlinks[key]
+                    os.link(existing_dst, dst_path)
+                    regular_hashes[rel] = existing_hash
+                    continue
+                in_fd = os.open(src_path, read_flags)
+                digest = hashlib.sha256()
+                try:
+                    if not stat.S_ISREG(os.fstat(in_fd).st_mode):
+                        raise ValueError(f"Entry changed while copying: {src_path}")
+                    out_fd = os.open(dst_path, write_flags, 0o600)
+                    try:
+                        while chunk := os.read(in_fd, 256 * 1024):
+                            digest.update(chunk)
+                            view = memoryview(chunk)
+                            while view:
+                                written = os.write(out_fd, view)
+                                view = view[written:]
+                        os.fchmod(out_fd, stat.S_IMODE(st.st_mode) & 0o777)
+                    finally:
+                        os.close(out_fd)
+                finally:
+                    os.close(in_fd)
+                os.utime(dst_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                hex_digest = digest.hexdigest()
+                regular_hashes[rel] = hex_digest
+                if st.st_nlink > 1:
+                    hardlinks[key] = (dst_path, hex_digest)
+            else:
+                skipped.append({"path": rel, "kind": "special"})
+
+    _visit(source, staging, Path("."))
+    owner_file = staging / REPO_OWNER_FILE
+    if not owner_file.exists():
+        write_private_text(owner_file, repo_key + "\n")
+    for dst_dir, mode, atime_ns, mtime_ns in reversed(dir_meta):
+        os.chmod(dst_dir, mode)
+        os.utime(dst_dir, ns=(atime_ns, mtime_ns))
+    return regular_hashes, symlinks, skipped
+
+
+def _verify_ledger_copy(
+    source: Path, staging: Path, regular_hashes: dict[str, str], symlinks: dict[str, str],
+) -> None:
+    """Verify SQLite integrity, identical event rows, symlink targets, and file SHA-256 digests."""
+    src_rows = LedgerStore(source)._read_ledger(
+        lambda conn, ok: _read_db_events_from_conn(conn) if ok else []
+    )
+    dst_db = staging / DB_NAME
+    dst_conn = _open_database(dst_db, "ro", immutable=True)
+    try:
+        integrity = dst_conn.execute("PRAGMA integrity_check").fetchall()
+        if integrity != [("ok",)]:
+            raise ValueError(f"Copied ledger failed integrity_check: {integrity}")
+        dst_rows = _read_db_events_from_conn(dst_conn)
+    finally:
+        dst_conn.close()
+    if dst_rows != src_rows:
+        raise ValueError(f"Copied ledger event rows differ (source={len(src_rows)}, copy={len(dst_rows)})")
+    for rel, expected in sorted(regular_hashes.items()):
+        actual = _sha256_file(staging / rel)
+        if actual != expected:
+            raise ValueError(f"SHA-256 mismatch after copying {rel}")
+    for rel, expected_target in sorted(symlinks.items()):
+        link_path = staging / rel
+        if not link_path.is_symlink() or os.readlink(link_path) != expected_target:
+            raise ValueError(f"Symlink target mismatch after copying {rel}")
+
+
+def _recover_interrupted_move(
+    source: Path, backup: Path, target_root: Path, save_root: bool,
+) -> int:
+    """Finish or explain recovery when ``.agent-swarm`` is absent and ``.agent-swarm.before-move`` exists."""
+    repo_top = source.parent
+    repo_key = str(repo_top.resolve())
+    target = _central_ledger_path(target_root, repo_top, allow_existing_owner=True)
+    if target.is_dir() and not target.is_symlink() and _read_repo_owner(target) == repo_key and (target / DB_NAME).is_file():
+        os.symlink(target.resolve(), source)
+        _ensure_git_exclude(repo_top, (f"/{SQUAD}", f"/{SQUAD}{BEFORE_MOVE_SUFFIX}"))
+        saved = False
+        if save_root:
+            _write_ledger_root(user_config_path(), target_root)
+            saved = True
+        _emit({
+            "ok": True,
+            "moved": False,
+            "recovered": True,
+            "source": source,
+            "target": target.resolve(),
+            "backup": backup,
+            "ledger_root_saved": saved,
+        })
+        return EXIT_OK
+    raise ValueError(
+        f"Incomplete move detected: {source} is missing, {backup} exists, "
+        f"and no matching central ledger was found at {target}. "
+        f"Restore the original ledger with `mv {shlex.quote(str(backup))} {shlex.quote(str(source))}`."
+    )
+
+
+def cmd_move_ledger(args: argparse.Namespace) -> int:
+    """Move this project's ``.agent-swarm`` into ``ledger_root`` and replace it with a symlink."""
+    if args.squad_dir_explicit:
+        source = Path(args.squad_dir)
+    else:
+        found, local = _search_squad_dir(None)
+        source = found if found is not None else local
+    backup = source.parent / f"{source.name}{BEFORE_MOVE_SUFFIX}"
+
+    if args.to is not None:
+        target_root = _validate_ledger_root(args.to, "--to", validate_fs=False)
+        save_root = True
+    else:
+        target_root = read_ledger_root(validate_fs=False)
+        save_root = False
+    if target_root is None:
+        raise ValueError("No ledger_root configured; pass --to ROOT or set ledger_root in config.toml")
+
+    if not os.path.lexists(source) and os.path.lexists(backup):
+        if args.dry_run:
+            raise ValueError(
+                f"Incomplete move detected: {source} is missing and {backup} exists; "
+                "rerun `asw move-ledger` without --dry-run to recover"
+            )
+        assert_local_filesystem(target_root)
+        return _recover_interrupted_move(source, backup, target_root, save_root)
+
+    if source.is_symlink():
+        raise ValueError(f"Refusing to move {source}: it is already a symlink")
+    if not source.is_dir():
+        raise ValueError(f"No ledger directory at {source}")
+    if os.path.lexists(backup):
+        raise ValueError(f"Backup path already exists: {backup}; move it aside before running move-ledger")
+
+    src_resolved = source.resolve()
+    target_resolved_or_abs = target_root.resolve() if target_root.exists() else target_root
+    if target_resolved_or_abs == src_resolved or src_resolved in target_resolved_or_abs.parents:
+        raise ValueError(f"Target root {target_root} cannot be inside {source}")
+    assert_local_filesystem(target_root)
+
+    repo_top = src_resolved.parent
+    repo_key = str(repo_top.resolve())
+    # If an interrupted move left target in place while source still exists, explain clearly.
+    name = repo_top.name or "ledger"
+    primary = target_root / name
+    if primary.is_dir() and not primary.is_symlink() and _read_repo_owner(primary) == repo_key:
+        raise ValueError(
+            f"Target ledger directory already exists and belongs to this repository: {primary}. "
+            f"If a previous move was interrupted, verify it or move {primary} aside before retrying."
+        )
+    target = _central_ledger_path(target_root, repo_top, allow_existing_owner=False)
+
+    total_bytes, db_bytes, file_count, skipped = _tree_stats_and_specials(source)
+    probe = target_root
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    required = total_bytes + db_bytes + 1024 * 1024
+    free = shutil.disk_usage(probe).free
+    if free < required:
+        raise ValueError(f"Not enough free space on {probe}: need {required} bytes, have {free} bytes")
+
+    if not _check_files(source / DB_NAME):
+        raise ValueError(f"No ledger database at {source / DB_NAME}")
+
+    held_locks = _acquire_existing_locks(source)
+    try:
+        _check_no_live_workers(source)
+        if args.dry_run:
+            _emit({
+                "ok": True,
+                "moved": False,
+                "dry_run": True,
+                "source": source,
+                "target": target,
+                "backup": backup,
+                "files": file_count,
+                "bytes": total_bytes,
+                "skipped": skipped,
+                "ledger_root_saved": False,
+            })
+            return EXIT_OK
+
+        private_mkdir(target_root)
+        staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
+        renamed_target = renamed_source = created_link = False
+        try:
+            regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
+            _verify_ledger_copy(source, staging, regular_hashes, symlinks)
+            os.rename(staging, target)
+            renamed_target = True
+            os.rename(source, backup)
+            renamed_source = True
+            os.symlink(target.resolve(), source)
+            created_link = True
+        except BaseException:
+            if created_link and source.is_symlink():
+                with suppress(OSError):
+                    source.unlink()
+            if renamed_source and os.path.lexists(backup) and not os.path.lexists(source):
+                os.rename(backup, source)
+            if renamed_target and os.path.lexists(target) and not os.path.lexists(staging):
+                os.rename(target, staging)
+            if os.path.lexists(staging):
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+    finally:
+        for fd in held_locks:
+            os.close(fd)
+
+    _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
+    saved = False
+    if save_root:
+        _write_ledger_root(user_config_path(), target_root)
+        saved = True
+    _emit({
+        "ok": True,
+        "moved": True,
+        "dry_run": False,
+        "source": source,
+        "target": target.resolve(),
+        "backup": backup,
+        "skipped": skipped,
+        "ledger_root_saved": saved,
+    })
+    return EXIT_OK
+
+
 VISIBLE_COMMANDS = ("start", "spawn", "collect", "verify", "resolve", "supersede", "finish", "status", "decide", "reap",
-                    "doctor", "audit", "install-skills", "watch")
+                    "doctor", "audit", "install-skills", "watch", "move-ledger")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -3578,6 +4207,11 @@ def _build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
                        help="interactive dashboard (default in a terminal). Use Up/Down to select a worker and Enter for logs")
 
+    move = add("move-ledger", cmd_move_ledger, "move the ledger into the central folder", mission="none",
+               squad="lenient")
+    move.add_argument("--to", metavar="ROOT", help="central ledger root directory (also saved as ledger_root)")
+    move.add_argument("--dry-run", action="store_true", help="check and report what would move; change nothing")
+
     scrub = add("scrub", cmd_scrub, None, mission="none", squad="lenient")
     scrub.add_argument("--file")
     scrub.add_argument("--text")
@@ -3588,11 +4222,20 @@ def _build_parser() -> argparse.ArgumentParser:
 def _prepare(args: argparse.Namespace) -> None:
     """Fill in ``--squad-dir`` (the nearest ``.agent-swarm``) and ``--mission-id`` (``.agent-swarm/current``)."""
     watching = args.squad_policy == "lenient" or (args.squad_policy == "status" and args.watch)
+    args.squad_dir_explicit = args.squad_dir is not None
+    args.squad_link = None
     if args.squad_dir is None:
-        found = find_squad_dir()
+        found, local = _search_squad_dir(None)
         if found is not None:
             args.squad_dir = str(found)
-        elif args.squad_policy == "create" or watching:  # watch looks where start will create it
+        elif args.squad_policy == "create":
+            ledger_root = read_ledger_root()
+            if ledger_root is not None:
+                args.squad_dir = str(_central_ledger_path(ledger_root, local.parent))
+                args.squad_link = str(local)
+            else:
+                args.squad_dir = str(local)
+        elif watching:  # watch looks where start will create it
             args.squad_dir = str(default_squad_dir())
         else:
             raise ValueError("No .agent-swarm directory here or in any parent directory: run asw start")

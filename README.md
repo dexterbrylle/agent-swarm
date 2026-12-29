@@ -110,7 +110,7 @@ Use `NO_COLOR=1 ASW_NO_ANIM=1 asw watch` for a static, color-free layout or `asw
 
 ## Commands
 
-`asw` has fourteen commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `supersede`, `finish`, `status`, `watch`, `decide`, `reap`, `doctor`, `audit`, and `install-skills`.
+`asw` has fifteen commands: `start`, `spawn`, `collect`, `verify`, `resolve`, `supersede`, `finish`, `status`, `watch`, `decide`, `reap`, `doctor`, `audit`, `install-skills`, and `move-ledger`.
 
 ```bash
 asw start --amend --check write-docs --max-usd 5   # add checklist rows (same id: update), tighten budgets
@@ -122,6 +122,7 @@ asw status [--events | --watch | --write-resume]
 asw reap --role coder
 asw reap --abort
 asw audit                                          # read-only report over every mission
+asw move-ledger [--to ROOT] [--dry-run]            # move .agent-swarm into the central ledger folder
 ```
 
 `--squad-dir` and `--mission-id` work on every command. By default `asw` finds the nearest `.agent-swarm/` and reads the mission id from `.agent-swarm/current`.
@@ -238,6 +239,8 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 ## What `.agent-swarm/` stores
 
 Created at the repository root, git-ignored, directories `0700` and files `0600`.
+
+To keep every project's ledger in one folder, set `ledger_root = "/abs/path"` in `${XDG_CONFIG_HOME:-~/.config}/agent-swarm/config.toml`. New projects create `<ledger_root>/<repo>/` and link `.agent-swarm` to it (adding `/.agent-swarm` to `.git/info/exclude`). Existing `.agent-swarm` directories stay where they are until you run `asw move-ledger [--to ROOT] [--dry-run]`, which copies, verifies, links, and keeps the old copy at `.agent-swarm.before-move`.
 
 - `ledger.db`: the append-only event log (refused on network filesystems).
 - `current`: the active mission id.
