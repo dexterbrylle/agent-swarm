@@ -244,3 +244,128 @@ def test_lead_running_or_missing_cost_marks_total_incomplete(tmp_path, monkeypat
     assert task["tokens_used"] == 25 and task["cost_usd"] is None
     spend = view["kpis"]["spend"]
     assert spend["tokens_used"] == 25 and spend["usd_used"] == 0.0 and spend["cost_complete"] is False
+
+
+def _running_worker(tmp_path, store, role, log_text, *, harness="claude", token="b" * 32, mission="m"):
+    log_path = tmp_path / f"{role}.log"
+    log_path.write_text(log_text)
+    store.append(mission, EventType.WORKER_SPAWNING, {"harness": harness, "spawn_token": token}, role)
+    store.append(mission, EventType.WORKER_RUNNING, {
+        "spawn_token": token, "log_path": str(log_path), "pid": 99999999, "pgid": 99999999,
+    }, role)
+
+
+def test_reap_records_and_folds_usage_for_role_abort_and_winner(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(spawn, "end_processes", lambda events, role=None: None)
+    monkeypatch.setattr(spawn, "discard_captures", lambda events, role=None: True)
+    monkeypatch.setattr(cli, "end_processes", lambda events, role=None: None)
+    monkeypatch.setattr(cli, "discard_mission_terminals", lambda mission_id, events: None)
+    monkeypatch.setattr(cli, "owns_group", lambda *args, **kwargs: False)
+
+    partial = _jsonl({"type": "assistant", "message": {
+        "id": "m1", "role": "assistant", "usage": {"input_tokens": 120, "output_tokens": 30},
+    }})
+    priced = _jsonl({"type": "result", "result": "done", "total_cost_usd": 0.4,
+                     "usage": {"input_tokens": 60, "output_tokens": 40}})
+
+    # reap --role records partial usage, feeds budgets, and marks missing cost unreported.
+    store = _store(tmp_path)
+    store.append("m", EventType.MISSION_INIT, {
+        "objective": "o", "done_predicate": "d", "budget": {"max_tokens": 100},
+    })
+    _running_worker(tmp_path, store, "r1", partial, token="1" * 32)
+    assert cli.main(["reap", "--squad-dir", str(store.squad_dir), "--mission-id", "m",
+                     "--role", "r1", "--reason", "stopped"]) == 0
+    reap_ev = [e for e in store.events("m") if e.event_type is EventType.WORKER_REAP][-1]
+    assert reap_ev.payload["tokens_used"] == 150 and reap_ev.payload["cost_usd"] is None
+    assert effective_spend(store.events("m")) == (0.0, 150)
+    state = spawn.mission_state(store.events("m"))
+    assert state.workers["r1"]["tokens_used"] == 150 and state.unreported_cost == ["r1"]
+    with pytest.raises(spawn.BudgetExceededError):
+        spawn.check_budgets_before_spawn(state, "next")
+
+    # reap --winner records loser usage via the terminate_losers path.
+    sub_w = tmp_path / "winner"
+    store_w = _store(sub_w)
+    _running_worker(sub_w, store_w, "win", priced, token="2" * 32)
+    _running_worker(sub_w, store_w, "lose", priced, token="3" * 32)
+    assert cli.main(["reap", "--squad-dir", str(store_w.squad_dir), "--mission-id", "m",
+                     "--winner", "win"]) == 0
+    lose_reap = [e for e in store_w.events("m") if e.event_type is EventType.WORKER_REAP and e.role == "lose"][-1]
+    assert lose_reap.payload["tokens_used"] == 100 and lose_reap.payload["cost_usd"] == 0.4
+    assert effective_spend(store_w.events("m")) == (0.4, 100)
+
+    # reap --abort records usage for active workers.
+    sub_a = tmp_path / "abort"
+    store_a = _store(sub_a)
+    _running_worker(sub_a, store_a, "ab", priced, token="4" * 32)
+    monkeypatch.setattr(cli, "_prune_worktrees",
+                        lambda *a, **kw: type("R", (), {"removed": [], "skipped": [], "errors": []})())
+    assert cli.main(["reap", "--squad-dir", str(store_a.squad_dir), "--mission-id", "m", "--abort"]) == 0
+    ab_reap = [e for e in store_a.events("m") if e.event_type is EventType.WORKER_REAP and e.role == "ab"][-1]
+    assert ab_reap.payload["tokens_used"] == 100 and ab_reap.payload["cost_usd"] == 0.4
+    assert effective_spend(store_a.events("m")) == (0.4, 100)
+
+
+def test_reap_fold_dedups_per_launch_and_ignores_old_or_unlaunched_reaps(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    store = _store(tmp_path)
+    _spawning(store, "both", "claude")
+    _complete(store, "both", 100, 0.5)
+    store.append("m", EventType.WORKER_REAP, {"reason": "cleanup", "tokens_used": 100, "cost_usd": 0.5}, "both")
+
+    _spawning(store, "old_reap", "claude")
+    store.append("m", EventType.WORKER_REAP, {"reason": "crashed before exec"}, "old_reap")
+    store.append("m", EventType.WORKER_REAP, {"reason": "never launched"}, "ghost")
+
+    _spawning(store, "codex_reap", "codex")
+    store.append("m", EventType.WORKER_REAP, {"reason": "stopped", "tokens_used": 40, "cost_usd": 0.0}, "codex_reap")
+
+    cost, tokens, incomplete = effective_spend_detail(store.events("m"))
+    assert (cost, tokens, incomplete) == (0.5, 140, True)
+    state = spawn.mission_state(store.events("m"))
+    assert state.workers["both"]["tokens_used"] == 100 and state.workers["both"]["cost_usd"] == 0.5
+    assert state.unreported_cost == ["codex_reap"]
+    assert "old_reap" not in state.unreported_cost and "ghost" not in state.unreported_cost
+    from asw.store import malformed_spend_count
+    assert malformed_spend_count(store.events("m")) == 0
+
+
+def test_repeated_assistant_message_id_without_usage_keeps_earlier_usage():
+    raw = _jsonl(
+        {"type": "assistant", "message": {
+            "id": "msg_1", "role": "assistant", "usage": {"input_tokens": 100, "output_tokens": 50},
+        }},
+        {"type": "assistant", "message": {"id": "msg_1", "role": "assistant", "content": []}},
+        {"type": "assistant", "message": {"id": "msg_1", "role": "assistant", "usage": {}}},
+        {"type": "assistant", "message": {"id": "msg_1", "role": "assistant", "usage": None}},
+    )
+    assert spawn.extract_host_result_and_usage("claude", raw) == (None, 150, None)
+
+
+def test_web_reported_zero_from_pricing_cli_is_complete(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    store = _store(tmp_path)
+    _spawning(store, "paid_zero", "claude")
+    _complete(store, "paid_zero", 500, 0.0)
+    view = web.snapshot(store.squad_dir, "m", None)
+    assert view["kpis"]["spend"]["cost_complete"] is True
+    assert view["kpis"]["spend"]["usd_used"] == 0.0
+    assert view["kpis"]["spend"]["tokens_used"] == 500
+
+
+def test_lead_usage_truncated_log_shows_partial_and_marks_incomplete(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(web, "_lead_running", lambda record: False)
+    earlier = json.dumps({"type": "assistant", "message": {
+        "id": "m0", "usage": {"input_tokens": 900, "output_tokens": 100},
+    }}) + "\n"
+    tail = _lead_claude_log(tokens_in=200, tokens_out=100, cost=1.5)
+    monkeypatch.setattr(web, "_LEAD_USAGE_BYTES", len(tail.encode("utf-8")) + 10)
+    root, mission = _lead_mission(tmp_path, earlier + tail)
+    view = web.snapshot(root, mission, "lead")
+    lead_task = next(task for task in view["tasks"] if task["kind"] == "lead")
+    assert lead_task["tokens_used"] == 300 and lead_task["cost_usd"] == 1.5
+    spend = view["kpis"]["spend"]
+    assert spend["tokens_used"] == 300 and spend["usd_used"] == 1.5 and spend["cost_complete"] is False

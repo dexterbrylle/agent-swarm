@@ -820,12 +820,18 @@ def _parse_spend_fields(data: Any) -> tuple[float | None, int, bool]:
     return cost, tokens, malformed
 
 
+def _has_spend_fields(data: Any) -> bool:
+    return isinstance(data, dict) and ("tokens_used" in data or "cost_usd" in data)
+
+
 def malformed_spend_count(events: Iterable[LedgerEvent]) -> int:
     """Count terminal worker events carrying invalid, negative, or non-finite spend values."""
     bad = 0
     for event in events:
-        if event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL):
+        if event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP):
             data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
+            if event.event_type is EventType.WORKER_REAP and not _has_spend_fields(data):
+                continue
             _, _, malformed = _parse_spend_fields(data if isinstance(data, dict) else {})
             if malformed:
                 bad += 1
@@ -853,11 +859,13 @@ def effective_spend_by_launch(
             payload = event.payload if isinstance(event.payload, dict) else {}
             harnesses[event.role] = payload.get("harness") if isinstance(payload.get("harness"), str) else None
             continue
-        if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL):
+        if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP):
             continue
         if event_time(event) is None:
             continue
         data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
+        if event.event_type is EventType.WORKER_REAP and not _has_spend_fields(data):
+            continue
         cost, tokens, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
         key = (event.role, current.get(event.role, ("orphan", event.seq)))
         prior = launches.get(key)
@@ -928,9 +936,11 @@ def raw_spend_detail(events: Iterable[LedgerEvent]) -> tuple[float | None, int, 
             payload = event.payload if isinstance(event.payload, dict) else {}
             harnesses[event.role] = payload.get("harness") if isinstance(payload.get("harness"), str) else None
             continue
-        if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL) or event_time(event) is None:
+        if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP) or event_time(event) is None:
             continue
         data = event.payload.get("result") if event.event_type is EventType.WORKER_COMPLETE else event.payload
+        if event.event_type is EventType.WORKER_REAP and not _has_spend_fields(data):
+            continue
         cost, count, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
         if cost == 0.0 and count > 0 and harnesses.get(event.role) in ("codex", "agy"):
             cost = None

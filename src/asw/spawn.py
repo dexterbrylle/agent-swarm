@@ -864,9 +864,10 @@ def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | 
         is_assistant = envelope.get("type") in ("assistant", "message_end") or envelope.get("event") == "assistant"
         if message is not None and is_assistant and message.get("role", "assistant") == "assistant":
             usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
-            key = message.get("id")
-            key = key if isinstance(key, str) and key else ("message", index)
-            streamed[key] = (_usage_tokens(usage), usage_cost(envelope, usage))
+            if usage:
+                key = message.get("id")
+                key = key if isinstance(key, str) and key else ("message", index)
+                streamed[key] = (_usage_tokens(usage), usage_cost(envelope, usage))
             continue
         if envelope.get("event") == "step_update" and step is not None:
             usage = step.get("usage") if isinstance(step.get("usage"), dict) else {}
@@ -1759,6 +1760,17 @@ def reap_worker(
         # Discard what is confirmed gone before reporting the group whose ownership is unknown.
         discard_captures(events, role)
         raise
+    reap_payload: dict[str, Any] = {"reason": redact_text(reason)}
+    prior_latest = next((e.event_type for e in reversed(events) if e.role == role and e.event_type in (
+        EventType.WORKER_SPAWNING, EventType.WORKER_REAP)), None)
+    if prior_latest is not EventType.WORKER_REAP:
+        tokens, cost = host_usage(
+            store, mission_id, role,
+            spawn_token=state.workers[role].get("details", {}).get("spawn_token", _UNSET),
+        )
+        if tokens or cost is not None:
+            reap_payload["tokens_used"] = tokens
+            reap_payload["cost_usd"] = cost
     cleanup_events = None
     with store.transaction() as tx:
         recorded = tx.events(mission_id)
@@ -1775,7 +1787,7 @@ def reap_worker(
         if not started:
             if latest is not EventType.WORKER_REAP:
                 cleanup_events = [*recorded, tx.append(
-                    mission_id, EventType.WORKER_REAP, {"reason": redact_text(reason)}, role)]
+                    mission_id, EventType.WORKER_REAP, reap_payload, role)]
             else:
                 cleanup_events = recorded
     if cleanup_events is not None:
