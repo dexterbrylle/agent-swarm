@@ -428,3 +428,83 @@ console.log(JSON.stringify(results));
         assert str(layout["bundle"]) not in r["reason"]
     # Pi grep at repo root receives updated glob excluding .agent-swarm.
     assert results[10]["input"]["glob"] == "!.agent-swarm/**"
+
+
+def test_spawn_blocks_before_move_sibling_via_link_base_repo_and_work_dir(tmp_path):
+    from asw.schema import EventType
+    from asw.spawn import spawn_worker
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(fake_home)}
+    cmd = [sys.executable, "-c", "pass"]
+
+    def _init_mission(squad: Path, base_repo: Path | None):
+        store = LedgerStore.init(squad)
+        with store.transaction() as tx:
+            tx.append("m1", EventType.MISSION_INIT, {"objective": "obj", "done_predicate": "ok"})
+            if base_repo is not None:
+                tx.append("m1", EventType.MISSION_PLAN, {"defaults": {"base_repo": str(base_repo)}})
+        return store
+
+    policy_for = lambda work: build_worker_policy(
+        "coder", "codebase_write", "anthropic", "sonnet", worktree_path=work,
+    )
+
+    # 1. Spawning via <project>/.agent-swarm blocks .agent-swarm.before-move even before it exists.
+    proj_link = tmp_path / "proj-link"
+    proj_link.mkdir()
+    central_1 = tmp_path / "central-1"
+    central_1.mkdir()
+    link_1 = proj_link / ".agent-swarm"
+    link_1.symlink_to(central_1)
+    before_1 = proj_link / ".agent-swarm.before-move"
+    assert not before_1.exists()
+    other_work = tmp_path / "other-work"
+    other_work.mkdir()
+    _init_mission(central_1, None)
+    store_1 = LedgerStore(link_1)
+    rec_1 = spawn_worker(store_1, "m1", policy_for(other_work), "task", other_work, command_override=cmd)
+    guard_1 = central_1 / "m1" / "guards" / rec_1.spawn_token / "coder"
+    roots_1 = set(json.loads((guard_1 / "policy.json").read_text())["blocked_roots"])
+    assert str(before_1.resolve()) in roots_1
+
+    # 2. Spawning via the resolved central folder finds <project> from recorded base_repo
+    #    without adding a phantom .before-move inside a separate worker worktree.
+    proj_base = tmp_path / "proj-base"
+    proj_base.mkdir()
+    central_2 = tmp_path / "central-2"
+    central_2.mkdir()
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: /nonexistent\n")
+    before_2 = proj_base / ".agent-swarm.before-move"
+    assert not before_2.exists()
+    store_2 = _init_mission(central_2, proj_base)
+    rec_2 = spawn_worker(store_2, "m1", policy_for(worktree), "task", worktree, command_override=cmd)
+    guard_2 = central_2 / "m1" / "guards" / rec_2.spawn_token / "coder"
+    roots_2 = set(json.loads((guard_2 / "policy.json").read_text())["blocked_roots"])
+    assert str(before_2.resolve()) in roots_2
+    assert str((worktree / ".agent-swarm.before-move").resolve()) not in roots_2
+    # Hook blocks reads/bash against the backup folder once created after spawn.
+    (before_2 / "m1" / "results").mkdir(parents=True)
+    secret = before_2 / "m1" / "results" / "other.json"
+    secret.write_text('{"secret": 1}')
+    hook_2 = guard_2 / "pre_tool_use.py"
+    assert _run_hook(hook_2, "Read", {"file_path": str(secret)}, env=env).returncode == 2
+    assert _run_hook(hook_2, "Bash", {"command": f"cat {secret}"}, env=env).returncode == 2
+
+    # 3. Spawning via the resolved central folder with no base_repo finds <project> from work_dir.
+    proj_wd = tmp_path / "proj-wd"
+    sub_wd = proj_wd / "src"
+    sub_wd.mkdir(parents=True)
+    central_3 = tmp_path / "central-3"
+    central_3.mkdir()
+    (proj_wd / ".agent-swarm").symlink_to(central_3)
+    before_3 = proj_wd / ".agent-swarm.before-move"
+    assert not before_3.exists()
+    store_3 = _init_mission(central_3, None)
+    rec_3 = spawn_worker(store_3, "m1", policy_for(sub_wd), "task", sub_wd, command_override=cmd)
+    guard_3 = central_3 / "m1" / "guards" / rec_3.spawn_token / "coder"
+    roots_3 = set(json.loads((guard_3 / "policy.json").read_text())["blocked_roots"])
+    assert str(before_3.resolve()) in roots_3

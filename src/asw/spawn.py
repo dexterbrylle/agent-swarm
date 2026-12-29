@@ -1162,9 +1162,26 @@ def spawn_worker(
     worker_tmp_dir = (base / "tmp").resolve() / role
     raw_brief = squad_root / mission_id / "briefs" / f"{role}.md"
     raw_tmp = squad_root / mission_id / "tmp" / role
+    before_move: list[Path] = []
+    if squad_root.name == ".agent-swarm":
+        before_move.append(squad_root.with_name(".agent-swarm.before-move"))
+    if base_repo := state.defaults.get("base_repo"):
+        before_move.append(Path(base_repo) / ".agent-swarm.before-move")
+    work_path = Path(os.path.abspath(os.path.expanduser(str(work_dir))))
+    ceilings = {
+        Path(p).resolve() for p in os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep)
+        if p and os.path.isabs(p)
+    }
+    for directory in (work_path, *work_path.parents):
+        if directory != work_path and directory.resolve() in ceilings:
+            break
+        if os.path.lexists(directory / ".agent-swarm") or os.path.lexists(directory / ".agent-swarm.before-move"):
+            before_move.append(directory / ".agent-swarm.before-move")
+        if os.path.lexists(directory / ".git"):
+            break
     guard = compile_harness_guard(
         policy, base / "guards" / token,
-        blocked_roots=[squad_root, *bundle_roots],
+        blocked_roots=[squad_root, *before_move, *bundle_roots],
         allowed_files=[prompt_path, raw_brief],
         allowed_dirs=[worker_tmp_dir, raw_tmp, work_dir],
         work_dir=work_dir,

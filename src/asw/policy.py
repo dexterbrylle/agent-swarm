@@ -893,7 +893,6 @@ def compile_harness_guard(
         "allowed_tools": tools,
         "denied_tools": denied_tools,
         "read_only": policy.read_only,
-        "destructive_patterns": DESTRUCTIVE_COMMAND_PATTERNS,
         "blocked_roots": _expand_path_spellings(blocked_roots),
         "allowed_files": _expand_path_spellings(allowed_files),
         "allowed_dirs": _expand_path_spellings(allowed_dirs),
