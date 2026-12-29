@@ -10,7 +10,7 @@ Run parallel coding, investigation, arena, and review missions across Claude Cod
 
 `agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs: Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, and it runs no background daemons.
 
-- **Two commands.** `asw` drives a mission one step at a time and prints JSON. `agent-swarm` opens a two-pane Herdr workspace: a lead agent plus a live `asw watch` dashboard. In a terminal the dashboard is an animated TUI; `asw watch --no-render-tui` gives plain text.
+- **Two commands.** `asw` drives a mission one step at a time and prints JSON. `agent-swarm` starts a lead agent in your terminal and prints the `asw watch` command for a live dashboard. In a terminal the dashboard is an animated TUI; `asw watch --no-render-tui` gives plain text.
 - **Zero runtime dependencies.** Python standard library and an append-only SQLite WAL ledger at `.agent-swarm/ledger.db`. No daemons.
 - **Herdr is optional.** Headless runs need Python and at least one agent CLI.
 
@@ -51,7 +51,7 @@ Once installed, `asw` and `agent-swarm` work in any git repository. Without a lo
 
 Pick one:
 
-- **Herdr workspace:** `agent-swarm "fix auth race in api"`. Add `--lead codex` to pick the lead CLI, or `--dry-run` to print the plan.
+- **Start a mission:** `agent-swarm "fix auth race in api"`. Add `--lead codex` to pick the lead CLI, or `--dry-run` to print the plan.
 - **Existing chat:** ask Claude Code, Codex, Antigravity, or Pi for a multi-agent investigation, implementation, arena, or review. With the skill linked, your session becomes the lead and runs `asw` for you.
 - **Directly with `asw`:**
 

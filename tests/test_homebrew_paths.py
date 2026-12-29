@@ -122,7 +122,7 @@ def test_p3_persisted_commands_run_after_upgrade(brew, tmp_path, monkeypatch):
     child = ["/bin/echo", "ready"]
     filtered = logfilter.filter_command(child)
     shim = policy.terminal_command("claude", {}, child)
-    watch = cli.build_launch_plan(None, None, ".agent-swarm", {}, tmp_path)["watch_argv"]
+    watch = cli.build_launch_plan(None, None, ".agent-swarm", tmp_path)["watch_argv"]
 
     claude = policy.build_worker_policy("coder", "codebase_write", "anthropic", "sonnet")
     settings = policy.compile_harness_guard(claude, tmp_path / "claude guard").config_path

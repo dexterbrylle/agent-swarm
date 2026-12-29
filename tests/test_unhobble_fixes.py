@@ -306,7 +306,7 @@ def test_d10_watch_started_in_a_subdirectory_finds_the_squad_start_creates(repo,
     sub = repo / "src"
     monkeypatch.chdir(sub)
     args = cli._build_parser().parse_args(["status", "--watch", "--once"])
-    cli._prepare(args)  # the watch pane starts before asw start
+    cli._prepare(args)  # the watch command starts before asw start
     assert run(capsys, "start", "x", "--done", "d", "--mission-id", "m1", "--config", config_path)[0] == 0
     assert args.handler(args) == 0
     frame = capsys.readouterr().out
