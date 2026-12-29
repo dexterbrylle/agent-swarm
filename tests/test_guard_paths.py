@@ -613,6 +613,74 @@ def test_guard_identity_rule_for_claude_and_pi_without_firmlink(tmp_path):
         assert [r["blocked"] for r in results] == [True, False], results
 
 
+def test_guard_allowlist_stat_error_falls_back_to_text(tmp_path):
+    import unittest.mock as mock
+
+    layout = _layout(tmp_path)
+    claude_artifact = _compile(layout, tmp_path / "guard-claude", harness="claude")
+    pi_artifact = _compile(layout, tmp_path / "guard-pi", harness="pi")
+    extra_allowed_file = layout["real_ledger"] / "m1" / "briefs" / "extra.md"
+    extra_allowed_file.write_text("extra")
+
+    # Direct check against generated hook code: stat errors on allowed entries omit only their identity.
+    hook_ns: dict = {}
+    hook_src = claude_artifact.hook_path.read_text(encoding="utf-8").rsplit("\ntry:\n", 1)[0]
+    exec(compile(hook_src, str(claude_artifact.hook_path), "exec"), hook_ns)
+    roots = [str(layout["real_ledger"]), str(layout["bundle"])]
+    allowed_files = [str(layout["brief"]), str(extra_allowed_file)]
+    allowed_dirs = [str(layout["own_tmp"]), str(layout["repo"])]
+    ci_map = {r: False for r in roots}
+    real_stat = os.stat
+
+    def fail_allowlist_stat(p, *a, **kw):
+        s = os.fspath(p)
+        if s in (str(layout["brief"]), str(extra_allowed_file), str(layout["own_tmp"])):
+            raise PermissionError("allowlist stat boom")
+        return real_stat(p, *a, **kw)
+
+    with mock.patch("os.stat", side_effect=fail_allowlist_stat):
+        id_info = hook_ns["build_id_info"](roots, allowed_files, allowed_dirs)
+    assert id_info["allowed_file_ids"] == set()
+    assert id_info["allowed_dir_ids"][str(layout["own_tmp"])] is None
+    assert not hook_ns["is_path_blocked"](str(layout["brief"]), roots, allowed_files, allowed_dirs, ci_map, id_info)
+    assert not hook_ns["is_path_blocked"](str(layout["own_tmp"] / "new.txt"), roots, allowed_files, allowed_dirs, ci_map, id_info)
+    assert hook_ns["is_path_blocked"](str(layout["real_ledger"] / "m1" / "results" / "other.json"), roots, allowed_files, allowed_dirs, ci_map, id_info)
+
+    def _run_failing_stat(hook_path: Path, tool: str, tool_input: dict, fail_paths: list[str]):
+        wrapper = (
+            "import io, json, os, runpy, sys\n"
+            f"fail_paths = set({fail_paths!r})\n"
+            "orig_stat = os.stat\n"
+            "def fake_stat(p, *a, **kw):\n"
+            "    s = os.fspath(p)\n"
+            "    if s in fail_paths:\n"
+            "        raise PermissionError('stat boom')\n"
+            "    return orig_stat(p, *a, **kw)\n"
+            "os.stat = fake_stat\n"
+            f"sys.argv = [{str(hook_path)!r}]\n"
+            f"sys.stdin = io.StringIO({json.dumps({'tool_name': tool, 'tool_input': tool_input})!r})\n"
+            f"runpy.run_path({str(hook_path)!r}, run_name='__main__')\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-I", "-c", wrapper],
+            text=True, capture_output=True, timeout=10, env=layout["env"], cwd=layout["repo"],
+        )
+
+    app_py = str(layout["repo"] / "src" / "app.py")
+    secret = str(layout["real_ledger"] / "m1" / "results" / "other.json")
+    for hook_path, read_tool in (
+        (claude_artifact.hook_path, "Read"),
+        (pi_artifact.hook_path.with_name("pre_tool_use.py"), "read"),
+    ):
+        # Stat error on allowed file or allowed dir must not block unrelated files.
+        allow_fail = [str(layout["brief"]), str(layout["link_brief"]), str(layout["own_tmp"]), str(layout["link_tmp"])]
+        assert _run_failing_stat(hook_path, read_tool, {"file_path": app_py}, allow_fail).returncode == 0
+        assert _run_failing_stat(hook_path, read_tool, {"file_path": secret}, allow_fail).returncode == 2
+        # Stat error on a blocked root or on the requested path must still block.
+        assert _run_failing_stat(hook_path, read_tool, {"file_path": app_py}, [str(layout["bundle"])]).returncode == 2
+        assert _run_failing_stat(hook_path, read_tool, {"file_path": app_py}, [app_py]).returncode == 2
+
+
 @pytest.mark.skipif(not Path("/System/Volumes/Data").is_dir(), reason="no macOS Data volume firmlink")
 def test_guard_macos_system_volumes_data_firmlink_claude_and_pi(tmp_path):
     layout = _layout(tmp_path)

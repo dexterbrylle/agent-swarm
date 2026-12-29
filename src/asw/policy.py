@@ -427,21 +427,25 @@ def resolve_variants(raw_path, work_dir):
     return os.path.normpath(os.path.abspath(joined)), os.path.realpath(joined)
 
 
-def stat_id(path):
+def stat_id(path, *, ignore_errors=False):
     try:
         st = os.stat(path)
         return (st.st_dev, st.st_ino)
     except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError:
+        if ignore_errors:
+            return None
+        raise
 
 
-def ancestor_ids(path, *, include_self=True):
+def ancestor_ids(path, *, include_self=True, ignore_errors=False):
     cur = os.path.normpath(os.path.abspath(path))
     ids = set()
     first = True
     while True:
         if include_self or not first:
-            fid = stat_id(cur)
+            fid = stat_id(cur, ignore_errors=ignore_errors)
             if fid is not None:
                 ids.add(fid)
         first = False
@@ -471,9 +475,11 @@ def build_id_info(roots, allowed_files, allowed_dirs):
     return {
         "root_ids": {root: stat_id(root) for root in roots},
         "root_strict_ancestors": {root: ancestor_ids(root, include_self=False) for root in roots},
-        "allowed_file_ids": {fid for af in allowed_files if (fid := stat_id(af)) is not None},
-        "allowed_dir_ids": {ad: stat_id(ad) for ad in allowed_dirs},
-        "allowed_dir_strict_ancestors": {ad: ancestor_ids(ad, include_self=False) for ad in allowed_dirs},
+        "allowed_file_ids": {fid for af in allowed_files if (fid := stat_id(af, ignore_errors=True)) is not None},
+        "allowed_dir_ids": {ad: stat_id(ad, ignore_errors=True) for ad in allowed_dirs},
+        "allowed_dir_strict_ancestors": {
+            ad: ancestor_ids(ad, include_self=False, ignore_errors=True) for ad in allowed_dirs
+        },
     }
 
 

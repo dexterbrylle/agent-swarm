@@ -612,16 +612,26 @@ class TestMoveLedger:
     def test_move_ledger_rolls_back_on_symlink_failure(self, tmp_path, monkeypatch, capsys):
         repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
         target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
 
         with patch.object(cli.os, "symlink", side_effect=OSError("symlink failed")):
             code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
         assert code != 0 and out["ok"] is False
-        squad = repo / ".agent-swarm"
-        assert squad.is_dir() and not squad.is_symlink()
-        assert not os.path.lexists(repo / ".agent-swarm.before-move")
-        assert not os.path.lexists(target_root / "proj")
+        msg = out["message"]
+        assert "symlink failed" in msg
+        assert "asw move-ledger --to ROOT" in msg
+        assert str(backup) in msg and str(target) in msg
+        assert not os.path.lexists(squad)
+        assert backup.is_dir() and not backup.is_symlink()
+        assert target.is_dir() and (target / DB_NAME).is_file()
         assert not (xdg / "agent-swarm" / "config.toml").exists()
-        assert len(LedgerStore(squad).events("m1")) > 0
+        assert len(LedgerStore(target).events("m1")) > 0
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["recovered"] is True
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
 
     def test_move_ledger_crash_recovery(self, tmp_path, monkeypatch, capsys):
         repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
@@ -706,17 +716,28 @@ class TestMoveLedger:
         repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
         target_root = tmp_path / "central"
         squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
         with patch.object(cli.os, "symlink", side_effect=OSError("symlink boom")):
-            code, _ = _run_asw(capsys, "move-ledger", "--to", str(target_root))
-        assert code != 0
-        conn = sqlite3.connect(str(squad / DB_NAME))
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "symlink boom" in out["message"]
+        assert not os.path.lexists(squad)
+        conn = sqlite3.connect(str(backup / DB_NAME))
         try:
             triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
         finally:
             conn.close()
-        assert cli.MOVED_TRIGGER_NAME not in triggers
+        assert cli.MOVED_TRIGGER_NAME in triggers
+        with sqlite3.connect(str(backup / DB_NAME)) as bconn:
+            with pytest.raises(sqlite3.IntegrityError, match=cli.MOVED_TRIGGER_MSG):
+                bconn.execute(
+                    "INSERT INTO events (mission_id, event_type, role, timestamp, payload_json) "
+                    "VALUES ('m1', 'MISSION_PLAN', 'lead', '2026-01-01T00:00:00Z', '{}')"
+                )
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["recovered"] is True
         code, _ = _run_asw(capsys, "decide", "--mission-id", "m1", "--role", "lead",
-                           "--what", "after-rollback", "--why", "ok", "--evidence", "", "--result", "ok")
+                           "--what", "after-recover", "--why", "ok", "--evidence", "", "--result", "ok")
         assert code == 0
 
     def test_move_ledger_recovery_verifies_integrity_and_parity(self, tmp_path, monkeypatch, capsys):
@@ -928,16 +949,18 @@ class TestMoveLedger:
             raise OSError("symlink boom")
 
         with patch.object(cli.os, "symlink", side_effect=check_and_fail):
-            code, _ = _run_asw(capsys, "move-ledger", "--to", str(target_root))
-        assert code != 0
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "symlink boom" in out["message"]
         assert trigger_seen_before_symlink == [True]
-        # Rollback restored source and removed the committed trigger.
-        conn = sqlite3.connect(f"file:{squad / DB_NAME}?mode=ro", uri=True)
+        # Forward-only: backup stays frozen with its trigger and target stays in place.
+        assert not os.path.lexists(squad)
+        assert backup.is_dir() and (target_root / "proj").is_dir()
+        conn = sqlite3.connect(f"file:{backup / DB_NAME}?mode=ro", uri=True)
         try:
             triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
         finally:
             conn.close()
-        assert cli.MOVED_TRIGGER_NAME not in triggers
+        assert cli.MOVED_TRIGGER_NAME in triggers
 
     def test_move_ledger_recovery_locks_backup_adds_trigger_before_symlink_and_rolls_back(
         self, tmp_path, monkeypatch, capsys,
@@ -982,16 +1005,21 @@ class TestMoveLedger:
 
         with patch.object(cli, "_compare_tree_with_backup", side_effect=check_lock), \
              patch.object(cli.os, "symlink", side_effect=check_trigger_and_fail):
-            code, _ = _run_asw(capsys, "move-ledger", "--to", str(target_root))
-        assert code != 0
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "symlink boom" in out["message"]
+        assert "asw move-ledger --to ROOT" in out["message"]
         assert lock_blocked == [True]
         assert trigger_seen == [True]
+        # Forward-only: trigger stays committed on backup; rerunning finishes the link.
         conn = sqlite3.connect(f"file:{backup / DB_NAME}?mode=ro", uri=True)
         try:
             triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
         finally:
             conn.close()
-        assert cli.MOVED_TRIGGER_NAME not in triggers
+        assert cli.MOVED_TRIGGER_NAME in triggers
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["recovered"] is True
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
 
     def test_move_ledger_recovery_checks_file_hashes_and_symlinks(self, tmp_path, monkeypatch, capsys):
         repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
@@ -1167,14 +1195,19 @@ class TestMoveLedger:
 
         with patch.object(cli.os, "symlink", side_effect=symlink_then_interrupt), \
              patch.object(cli.os, "rename", side_effect=fail_backup_restore):
-            with pytest.raises(KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt) as exc_info:
                 cli.cmd_move_ledger(argparse.Namespace(
                     squad_dir=str(squad), squad_dir_explicit=False, to=str(target_root), dry_run=False,
                 ))
-        # Link to target must be removed even though created_link was never set.
-        assert not squad.is_symlink()
-        # Central copy must be kept because source is not a real folder again.
+        msg = str(exc_info.value)
+        assert "boom inside symlink" in msg
+        assert "asw move-ledger --to ROOT" in msg
+        # Forward-only: the link to target is never removed, and backup/target remain intact.
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
         assert target.is_dir() and (target / DB_NAME).is_file()
+        assert (repo / ".agent-swarm.before-move").is_dir()
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["recovered"] is True
 
     def test_start_refuses_when_before_move_exists_without_ledger(self, tmp_path, monkeypatch, capsys):
         repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
@@ -1198,4 +1231,397 @@ class TestMoveLedger:
         code, out = _run_asw(capsys, "start", "--squad-dir", str(squad), "New mission", "--done", "done")
         assert code != 0 and "asw move-ledger --to ROOT" in out["message"]
         assert not os.path.lexists(squad)
+
+    def test_start_refuses_when_symlink_target_has_no_ledger_beside_before_move(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        squad.rename(backup)
+
+        # Case 1: symlink points to an existing empty directory with no ledger.db.
+        empty_target = tmp_path / "empty-central"
+        empty_target.mkdir()
+        squad.symlink_to(empty_target)
+        code, out = _run_asw(capsys, "start", "New mission", "--done", "done")
+        assert code != 0
+        assert "Incomplete move detected:" in out["message"]
+        assert "asw move-ledger --to ROOT" in out["message"]
+        assert not (empty_target / DB_NAME).exists()
+
+        # Case 2: dangling symlink.
+        squad.unlink()
+        squad.symlink_to(tmp_path / "missing-central")
+        code, out = _run_asw(capsys, "start", "New mission", "--done", "done")
+        assert code != 0
+        assert "Incomplete move detected:" in out["message"]
+        assert "asw move-ledger --to ROOT" in out["message"]
+        assert squad.is_symlink()
+
+    def test_move_ledger_rechecks_liveness_directly_before_source_rename(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+        calls: list[str] = []
+        real_check = cli._check_no_live_workers
+        real_rename = os.rename
+
+        def spy_check(src, *, src_conn=None):
+            calls.append("check")
+            if len(calls) == 3:
+                raise ValueError("dashboard lead started during copy")
+            return real_check(src, src_conn=src_conn)
+
+        def spy_rename(src, dst):
+            if Path(src) == squad and Path(dst) == backup:
+                calls.append("rename_source")
+            return real_rename(src, dst)
+
+        with patch.object(cli, "_check_no_live_workers", side_effect=spy_check), \
+             patch.object(cli.os, "rename", side_effect=spy_rename):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "dashboard lead started during copy" in out["message"]
+        assert calls == ["check", "check", "check"]
+        assert squad.is_dir() and not squad.is_symlink()
+        assert not os.path.lexists(backup)
+        assert not os.path.lexists(target)
+
+    def test_move_ledger_restore_advice_prefix_vs_diverged(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+
+        # Case 1: backup holds every event central holds (central is a strict prefix of backup) -> advise mv.
+        target.mkdir(parents=True)
+        cli._copy_ledger_tree(squad, target, str(repo))
+        LedgerStore(squad).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "only-in-backup"}})
+        squad.rename(backup)
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        assert "mv " in out["message"]
+        assert f"DROP TRIGGER IF EXISTS {cli.MOVED_TRIGGER_NAME}" in out["message"]
+
+        # Case 2: diverged histories -> name both, say both hold events the other lacks, NO command.
+        LedgerStore(target).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "only-in-central"}})
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        msg = out["message"]
+        assert "both" in msg.lower() and "lacks" in msg.lower()
+        assert str(target) in msg and str(backup) in msg
+        assert "mv " not in msg and "sqlite3 " not in msg and "DROP TRIGGER" not in msg
+        assert not os.path.lexists(squad)
+
+        # Case 3: corrupt central DB -> NO restore command.
+        (target / DB_NAME).write_bytes(b"corrupt")
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        assert "mv " not in out["message"] and "DROP TRIGGER" not in out["message"]
+
+    def test_move_ledger_concurrent_recoveries_succeed(self, tmp_path, monkeypatch, capsys):
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+
+        target.mkdir(parents=True)
+        cli._copy_ledger_tree(squad, target, str(repo))
+        squad.rename(backup)
+
+        # EEXIST pointing to the right folder is success; unrelated path still fails without removal.
+        real_symlink = os.symlink
+
+        def race_symlink_right(src, dst):
+            real_symlink(src, dst)
+            raise FileExistsError("already exists")
+
+        with patch.object(cli.os, "symlink", side_effect=race_symlink_right):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["recovered"] is True
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
+
+        squad.unlink()
+        (target_root / "other").mkdir()
+        unrelated = target_root / "other"
+
+        def race_symlink_wrong(src, dst):
+            real_symlink(unrelated, dst)
+            raise FileExistsError("already exists")
+
+        with patch.object(cli.os, "symlink", side_effect=race_symlink_wrong):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        assert squad.is_symlink() and squad.resolve() == unrelated.resolve()
+
+        # Two real recovery subprocesses racing at the same time must both succeed.
+        squad.unlink()
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+            "HOME": str(tmp_path / "home"),
+            "XDG_CONFIG_HOME": str(xdg),
+        }
+        cmd = [sys.executable, "-m", "asw.cli", "move-ledger", "--to", str(target_root)]
+        p1 = subprocess.Popen(cmd, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen(cmd, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out1, err1 = p1.communicate(timeout=15)
+        out2, err2 = p2.communicate(timeout=15)
+        assert p1.returncode == 0, f"p1 failed: {out1} {err1}"
+        assert p2.returncode == 0, f"p2 failed: {out2} {err2}"
+        assert json.loads(out1)["recovered"] is True
+        assert json.loads(out2)["recovered"] is True
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
+
+    def test_move_ledger_every_step_kill_and_interrupt(self, tmp_path, monkeypatch, capsys):
+        import argparse
+        import shutil
+        import signal
+
+        # Single list of every FS/DB action performed by cmd_move_ledger.
+        MOVE_STEPS = (
+            "mkdtemp",
+            "copy_tree",
+            "rename_target",
+            "rename_source",
+            "add_trigger",
+            "commit",
+            "symlink",
+            "git_exclude",
+            "write_ledger_root",
+        )
+        POST_RENAME_STEPS = set(MOVE_STEPS[MOVE_STEPS.index("rename_source"):])
+
+        # Build one template repo once to keep the entire test well under 30 seconds.
+        tpl_root = tmp_path / "tpl"
+        tpl_root.mkdir()
+        tpl_repo, _tpl_xdg = self._setup_repo_with_ledger(tpl_root, monkeypatch, capsys)
+        marker_rel = "m1/notes.md"
+        marker_file = tpl_repo / ".agent-swarm" / marker_rel
+        marker_file.parent.mkdir(parents=True, exist_ok=True)
+        marker_file.write_text("must-survive\n", encoding="utf-8")
+        expected_rows = cli._read_snapshot_events(tpl_repo / ".agent-swarm")
+        assert len(expected_rows) >= 1
+
+        src_pythonpath = str(Path(__file__).resolve().parents[1] / "src")
+        child_script = (
+            "import argparse, os, signal, sqlite3, tempfile\n"
+            "from pathlib import Path\n"
+            "from asw import cli\n"
+            "step, repo_s, root_s = os.environ['STEP'], os.environ['REPO'], os.environ['ROOT']\n"
+            "repo, root = Path(repo_s), Path(root_s)\n"
+            "squad, backup, target = repo / '.agent-swarm', repo / '.agent-swarm.before-move', root / repo.name\n"
+            "def boom():\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n"
+            "if step == 'mkdtemp':\n"
+            "    orig = tempfile.mkdtemp\n"
+            "    tempfile.mkdtemp = lambda *a, **kw: (res := orig(*a, **kw), boom())[0]\n"
+            "elif step == 'copy_tree':\n"
+            "    orig = cli._copy_ledger_tree\n"
+            "    cli._copy_ledger_tree = lambda *a, **kw: (res := orig(*a, **kw), boom())[0]\n"
+            "elif step == 'rename_target':\n"
+            "    orig = os.rename\n"
+            "    def w(s, d):\n"
+            "        res = orig(s, d)\n"
+            "        if Path(d) == target:\n"
+            "            boom()\n"
+            "        return res\n"
+            "    cli.os.rename = w\n"
+            "elif step == 'rename_source':\n"
+            "    orig = os.rename\n"
+            "    def w(s, d):\n"
+            "        res = orig(s, d)\n"
+            "        if Path(s) == squad and Path(d) == backup:\n"
+            "            boom()\n"
+            "        return res\n"
+            "    cli.os.rename = w\n"
+            "elif step == 'add_trigger':\n"
+            "    orig = cli._add_moved_trigger\n"
+            "    cli._add_moved_trigger = lambda *a, **kw: (res := orig(*a, **kw), boom())[0]\n"
+            "elif step == 'commit':\n"
+            "    orig_open = cli._open_database\n"
+            "    class Proxy:\n"
+            "        def __init__(self, c): self._c = c\n"
+            "        def __getattr__(self, n): return getattr(self._c, n)\n"
+            "        def execute(self, sql, *a, **kw):\n"
+            "            res = self._c.execute(sql, *a, **kw)\n"
+            "            if isinstance(sql, str) and sql.strip().upper() == 'COMMIT':\n"
+            "                boom()\n"
+            "            return res\n"
+            "    cli._open_database = lambda *a, **kw: Proxy(orig_open(*a, **kw))\n"
+            "elif step == 'symlink':\n"
+            "    orig = os.symlink\n"
+            "    cli.os.symlink = lambda *a, **kw: (res := orig(*a, **kw), boom())[0]\n"
+            "elif step == 'git_exclude':\n"
+            "    orig = cli._ensure_git_exclude\n"
+            "    cli._ensure_git_exclude = lambda *a, **kw: (res := orig(*a, **kw), boom())[0]\n"
+            "elif step == 'write_ledger_root':\n"
+            "    orig = cli._write_ledger_root\n"
+            "    cli._write_ledger_root = lambda *a, **kw: (res := orig(*a, **kw), boom())[0]\n"
+            "cli.cmd_move_ledger(argparse.Namespace(\n"
+            "    squad_dir=str(squad), squad_dir_explicit=False, to=str(root), dry_run=False,\n"
+            "))\n"
+        )
+
+        def _check_invariants(repo: Path, target_root: Path, step: str, mode: str) -> None:
+            squad = repo / ".agent-swarm"
+            backup = repo / ".agent-swarm.before-move"
+            target = target_root / repo.name
+            real_dirs = [p for p in (squad, backup, target) if p.is_dir() and not p.is_symlink()]
+            assert real_dirs, f"{step}/{mode}: no real ledger directory left"
+            complete = 0
+            for d in real_dirs:
+                if (d / DB_NAME).is_file() and (d / marker_rel).is_file():
+                    if (d / marker_rel).read_text(encoding="utf-8") == "must-survive\n":
+                        if cli._read_snapshot_events(d)[:len(expected_rows)] == expected_rows:
+                            complete += 1
+            assert complete >= 1, f"{step}/{mode}: no complete copy preserved"
+
+            # At most one copy accepts an insert through the normal project path.
+            accepting = 0
+            if os.path.lexists(squad) and squad.is_dir():
+                accepting = 1
+            assert accepting <= 1
+            if squad.is_symlink() and backup.is_dir():
+                with sqlite3.connect(str(backup / DB_NAME)) as bconn:
+                    with pytest.raises(sqlite3.IntegrityError, match=cli.MOVED_TRIGGER_MSG):
+                        bconn.execute(
+                            "INSERT INTO events (mission_id, event_type, role, timestamp, payload_json) "
+                            "VALUES ('m1', 'MISSION_PLAN', 'lead', '2026-01-01T00:00:00Z', '{}')"
+                        )
+
+            # Running move-ledger again must end with a working ledger holding all original events and files.
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+            assert code == 0, f"{step}/{mode}: retry failed: {out}"
+            assert squad.is_symlink() and squad.resolve() == target.resolve()
+            assert (squad / marker_rel).read_text(encoding="utf-8") == "must-survive\n"
+            assert cli._read_snapshot_events(squad)[:len(expected_rows)] == expected_rows
+            code, _ = _run_asw(
+                capsys, "decide", "--mission-id", "m1", "--role", "lead",
+                "--what", f"after-{step}-{mode}", "--why", "ok", "--evidence", "", "--result", "ok",
+            )
+            assert code == 0, f"{step}/{mode}: post-recovery insert failed"
+
+        def _setup_case(name: str) -> tuple[Path, Path, Path, Path]:
+            case_dir = tmp_path / name
+            repo = case_dir / "proj"
+            home = case_dir / "home"
+            xdg = case_dir / "xdg"
+            target_root = case_dir / "central"
+            shutil.copytree(tpl_repo, repo, symlinks=True)
+            home.mkdir()
+            xdg.mkdir()
+            monkeypatch.setenv("HOME", str(home))
+            monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+            monkeypatch.chdir(repo)
+            return repo, target_root, home, xdg
+
+        # Pass 1: SIGKILL right after each action in a child process.
+        for step in MOVE_STEPS:
+            repo, target_root, home, xdg = _setup_case(f"kill-{step}")
+            env = {
+                **os.environ,
+                "PYTHONPATH": src_pythonpath,
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(xdg),
+                "STEP": step,
+                "REPO": str(repo),
+                "ROOT": str(target_root),
+            }
+            proc = subprocess.run([sys.executable, "-c", child_script], cwd=repo, env=env, timeout=10)
+            assert proc.returncode == -signal.SIGKILL, f"{step}: expected SIGKILL, got {proc.returncode}"
+            _check_invariants(repo, target_root, step, "kill")
+
+        # Pass 2: KeyboardInterrupt right after each action in-process.
+        for step in MOVE_STEPS:
+            repo, target_root, _home, _xdg = _setup_case(f"int-{step}")
+            squad = repo / ".agent-swarm"
+            backup = repo / ".agent-swarm.before-move"
+            target = target_root / repo.name
+
+            def _raise(s: str = step) -> None:
+                raise KeyboardInterrupt(f"interrupt after {s}")
+
+            ns = argparse.Namespace(
+                squad_dir=str(squad), squad_dir_explicit=False, to=str(target_root), dry_run=False,
+            )
+            with pytest.raises(KeyboardInterrupt) as exc_info:
+                if step == "mkdtemp":
+                    real = tempfile.mkdtemp
+                    def w_mk(*a, _r=real, _b=_raise, **kw):
+                        res = _r(*a, **kw); _b(); return res
+                    with patch.object(cli.tempfile, "mkdtemp", side_effect=w_mk):
+                        cli.cmd_move_ledger(ns)
+                elif step == "copy_tree":
+                    real = cli._copy_ledger_tree
+                    def w_cp(*a, _r=real, _b=_raise, **kw):
+                        res = _r(*a, **kw); _b(); return res
+                    with patch.object(cli, "_copy_ledger_tree", side_effect=w_cp):
+                        cli.cmd_move_ledger(ns)
+                elif step == "rename_target":
+                    real = os.rename
+                    def w_rt(s, d, _r=real, _b=_raise, _t=target):
+                        res = _r(s, d)
+                        if Path(d) == _t:
+                            _b()
+                        return res
+                    with patch.object(cli.os, "rename", side_effect=w_rt):
+                        cli.cmd_move_ledger(ns)
+                elif step == "rename_source":
+                    real = os.rename
+                    def w_rs(s, d, _r=real, _b=_raise, _sq=squad, _bk=backup):
+                        res = _r(s, d)
+                        if Path(s) == _sq and Path(d) == _bk:
+                            _b()
+                        return res
+                    with patch.object(cli.os, "rename", side_effect=w_rs):
+                        cli.cmd_move_ledger(ns)
+                elif step == "add_trigger":
+                    real = cli._add_moved_trigger
+                    def w_tr(*a, _r=real, _b=_raise, **kw):
+                        res = _r(*a, **kw); _b(); return res
+                    with patch.object(cli, "_add_moved_trigger", side_effect=w_tr):
+                        cli.cmd_move_ledger(ns)
+                elif step == "commit":
+                    real_open = cli._open_database
+                    class _Proxy:
+                        def __init__(self, c): self._c = c
+                        def __getattr__(self, n): return getattr(self._c, n)
+                        def execute(self, sql, *a, _b=_raise, **kw):
+                            res = self._c.execute(sql, *a, **kw)
+                            if isinstance(sql, str) and sql.strip().upper() == "COMMIT":
+                                _b()
+                            return res
+                    with patch.object(cli, "_open_database", side_effect=lambda *a, _r=real_open, **kw: _Proxy(_r(*a, **kw))):
+                        cli.cmd_move_ledger(ns)
+                elif step == "symlink":
+                    real = os.symlink
+                    def w_sl(*a, _r=real, _b=_raise, **kw):
+                        res = _r(*a, **kw); _b(); return res
+                    with patch.object(cli.os, "symlink", side_effect=w_sl):
+                        cli.cmd_move_ledger(ns)
+                elif step == "git_exclude":
+                    real = cli._ensure_git_exclude
+                    def w_ge(*a, _r=real, _b=_raise, **kw):
+                        res = _r(*a, **kw); _b(); return res
+                    with patch.object(cli, "_ensure_git_exclude", side_effect=w_ge):
+                        cli.cmd_move_ledger(ns)
+                elif step == "write_ledger_root":
+                    real = cli._write_ledger_root
+                    def w_wr(*a, _r=real, _b=_raise, **kw):
+                        res = _r(*a, **kw); _b(); return res
+                    with patch.object(cli, "_write_ledger_root", side_effect=w_wr):
+                        cli.cmd_move_ledger(ns)
+            msg = str(exc_info.value)
+            assert f"interrupt after {step}" in msg
+            if step in POST_RENAME_STEPS:
+                assert "asw move-ledger --to ROOT" in msg
+            else:
+                # Before source rename: source untouched, target not left behind.
+                assert squad.is_dir() and not squad.is_symlink()
+                assert not os.path.lexists(backup)
+                assert not os.path.lexists(target)
+            _check_invariants(repo, target_root, step, "interrupt")
 

@@ -446,10 +446,14 @@ def _check_link_slot(squad: Path, link: Path) -> None:
 def _refuse_if_before_move_exists(squad: Path, link: Path | None = None) -> None:
     """Refuse to start a new empty ledger beside a ``.before-move`` backup from an interrupted move."""
     for candidate in (link, squad):
-        if candidate is None or os.path.lexists(candidate):
+        if candidate is None:
             continue
         backup = candidate.parent / f"{candidate.name}{BEFORE_MOVE_SUFFIX}"
-        if os.path.lexists(backup):
+        if not os.path.lexists(backup):
+            continue
+        if not os.path.lexists(candidate) or (
+            candidate.is_symlink() and not _check_files(candidate / DB_NAME)
+        ):
             raise ValueError(
                 f"Incomplete move detected: {candidate} is missing and {backup} exists; "
                 "rerun `asw move-ledger --to ROOT` instead of starting a new ledger"
@@ -4604,6 +4608,69 @@ def _compare_tree_with_backup(backup: Path, target: Path, *, allow_changed: bool
         raise ValueError("; ".join(parts))
 
 
+def _same_inode(path: Path, expected: tuple[int, int] | None) -> bool:
+    if expected is None:
+        return False
+    try:
+        st = os.lstat(path)
+        return (st.st_dev, st.st_ino) == expected
+    except OSError:
+        return False
+
+
+def _describe_move_state(source: Path, backup: Path, target: Path, target_root: Path) -> str:
+    parts = []
+    if source.is_symlink():
+        with suppress(OSError):
+            parts.append(f"{source} is a symlink to {os.readlink(source)}")
+    elif os.path.lexists(source):
+        parts.append(f"{source} exists")
+    else:
+        parts.append(f"{source} is missing")
+    if os.path.lexists(backup):
+        parts.append(f"{backup} exists")
+    if os.path.lexists(target):
+        parts.append(f"{target} exists")
+    return (
+        f"Move left in place ({'; '.join(parts)}). "
+        f"Run `asw move-ledger --to ROOT` again (ROOT={shlex.quote(str(target_root))})."
+    )
+
+
+def _raise_post_rename_error(
+    exc: BaseException, source: Path, backup: Path, target: Path, target_root: Path,
+) -> Any:
+    state = _describe_move_state(source, backup, target, target_root)
+    detail = str(exc)
+    msg = f"{detail}\n{state}" if detail else state
+    if isinstance(exc, Exception):
+        raise RuntimeError(msg) from exc
+    if isinstance(exc, KeyboardInterrupt):
+        raise KeyboardInterrupt(msg) from exc
+    raise
+
+
+def _symlink_target_or_ok(target: Path, source: Path) -> None:
+    try:
+        os.symlink(target.resolve(), source)
+    except FileExistsError:
+        if not _symlink_points_to(source, target):
+            raise
+
+
+def _finish_move_metadata(
+    repo_top: Path, source: Path, backup: Path, target: Path, target_root: Path, save_root: bool,
+) -> bool:
+    try:
+        _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
+        if save_root:
+            _write_ledger_root(user_config_path(), target_root)
+            return True
+        return False
+    except BaseException as exc:
+        _raise_post_rename_error(exc, source, backup, target, target_root)
+
+
 def _recover_interrupted_move(
     source: Path, backup: Path, target_root: Path, save_root: bool,
 ) -> int:
@@ -4624,7 +4691,6 @@ def _recover_interrupted_move(
                 f"Nothing was changed. Inspect both directories before retrying."
             )
         backup_conn = _open_database(backup / DB_NAME, "rw")
-        created_trigger = committed = False
         try:
             try:
                 backup_conn.execute("PRAGMA busy_timeout=5000")
@@ -4639,7 +4705,7 @@ def _recover_interrupted_move(
             except (ValueError, OSError, sqlite3.Error) as exc:
                 raise ValueError(
                     f"Recovery refused: central ledger {target} could not be verified ({exc}). "
-                    f"Nothing was changed. Restore the original ledger with `{restore_cmd}`."
+                    f"Nothing was changed. Inspect both directories before changing anything."
                 ) from exc
             try:
                 backup_rows = _read_db_events_from_conn(backup_conn)
@@ -4648,12 +4714,20 @@ def _recover_interrupted_move(
                     f"Recovery refused: backup ledger {backup} could not be read for comparison ({exc}). "
                     f"Nothing was changed. Inspect both directories before retrying."
                 ) from exc
-            is_prefix = len(backup_rows) < len(target_rows) and target_rows[:len(backup_rows)] == backup_rows
+            target_has_all = target_rows[:len(backup_rows)] == backup_rows
+            backup_has_all = backup_rows[:len(target_rows)] == target_rows
+            is_prefix = len(backup_rows) < len(target_rows) and target_has_all
             if target_rows != backup_rows and not is_prefix:
+                if backup_has_all:
+                    raise ValueError(
+                        f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
+                        f"and backup {backup} ({len(backup_rows)}). Nothing was changed. "
+                        f"Restore the original ledger with `{restore_cmd}`."
+                    )
                 raise ValueError(
                     f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
-                    f"and backup {backup} ({len(backup_rows)}). Nothing was changed. "
-                    f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
+                    f"and backup {backup} ({len(backup_rows)}); both folders hold events the other lacks. "
+                    f"Nothing was changed. Inspect both directories."
                 )
             try:
                 if is_prefix:
@@ -4671,28 +4745,19 @@ def _recover_interrupted_move(
                     f"Recovery refused: copied files differ between central ledger {target} and backup {backup} "
                     f"({exc}). Nothing was changed. {advice}"
                 ) from exc
-            created_trigger = _add_moved_trigger(backup_conn)
+            _add_moved_trigger(backup_conn)
             backup_conn.execute("COMMIT")
-            committed = True
-            os.symlink(target.resolve(), source)
-        except BaseException:
+            _symlink_target_or_ok(target, source)
+        except BaseException as exc:
             if backup_conn.in_transaction:
                 with suppress(sqlite3.Error):
                     backup_conn.execute("ROLLBACK")
-            if _symlink_points_to(source, target):
-                with suppress(OSError):
-                    source.unlink()
-            if committed and created_trigger and not _symlink_points_to(source, target):
-                with suppress(sqlite3.Error):
-                    backup_conn.execute(f"DROP TRIGGER IF EXISTS {MOVED_TRIGGER_NAME}")
-            raise
+            if isinstance(exc, ValueError) and str(exc).startswith("Recovery refused:"):
+                raise
+            _raise_post_rename_error(exc, source, backup, target, target_root)
         finally:
             backup_conn.close()
-        _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
-        saved = False
-        if save_root:
-            _write_ledger_root(user_config_path(), target_root)
-            saved = True
+        saved = _finish_move_metadata(repo_top, source, backup, target, target_root, save_root)
         _emit({
             "ok": True,
             "moved": False,
@@ -4755,11 +4820,7 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
                     f"Incomplete move detected: {source} already links to {target} and {backup} exists; "
                     "rerun `asw move-ledger` without --dry-run to finish"
                 )
-            _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
-            saved = False
-            if save_root:
-                _write_ledger_root(user_config_path(), target_root)
-                saved = True
+            saved = _finish_move_metadata(repo_top, source, backup, target, target_root, save_root)
             _emit({
                 "ok": True,
                 "moved": False,
@@ -4786,15 +4847,21 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
 
     repo_top = src_resolved.parent
     repo_key = str(repo_top.resolve())
-    # If an interrupted move left target in place while source still exists, explain clearly.
+    # If an interrupted move left target in place while source still exists, reuse only an exact match.
     name = repo_top.name or "ledger"
     primary = target_root / name
+    reuse_target = False
     if primary.is_dir() and not primary.is_symlink() and _read_repo_owner(primary) == repo_key:
-        raise ValueError(
-            f"Target ledger directory already exists and belongs to this repository: {primary}. "
-            f"If a previous move was interrupted, verify it or move {primary} aside before retrying."
-        )
-    target = _central_ledger_path(target_root, repo_top, allow_existing_owner=False)
+        if not args.dry_run and _check_files(primary / DB_NAME):
+            target = primary
+            reuse_target = True
+        else:
+            raise ValueError(
+                f"Target ledger directory already exists and belongs to this repository: {primary}. "
+                f"If a previous move was interrupted, verify it or move {primary} aside before retrying."
+            )
+    else:
+        target = _central_ledger_path(target_root, repo_top, allow_existing_owner=False)
 
     total_bytes, db_bytes, file_count, skipped = _tree_stats_and_specials(source)
     probe = target_root
@@ -4827,57 +4894,66 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
             return EXIT_OK
 
         private_mkdir(target_root)
-        staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
-        renamed_target = renamed_source = created_trigger = committed = False
+        staging: Path | None = None
+        staging_id: tuple[int, int] | None = None
+        st_src = os.lstat(source)
+        source_id = (st_src.st_dev, st_src.st_ino)
         src_conn = _open_database(source / DB_NAME, "rw")
         try:
             src_conn.execute("PRAGMA busy_timeout=5000")
             # Hold the write lock from before checking/copying until the guard trigger is committed.
             src_conn.execute("BEGIN IMMEDIATE")
             _check_no_live_workers(source, src_conn=src_conn)
-            regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
-            _verify_ledger_copy(source, staging, regular_hashes, symlinks, src_conn=src_conn)
-            os.rename(staging, target)
-            renamed_target = True
+            if reuse_target:
+                try:
+                    target_rows = _read_snapshot_events(target, check_integrity=True)
+                    src_rows = _read_db_events_from_conn(src_conn)
+                    if target_rows != src_rows:
+                        raise ValueError("event rows differ")
+                    _compare_tree_with_backup(source, target)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise ValueError(
+                        f"Target ledger directory already exists and belongs to this repository: {target} ({exc}). "
+                        f"If a previous move was interrupted, verify it or move {target} aside before retrying."
+                    ) from exc
+            else:
+                staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
+                st = os.lstat(staging)
+                staging_id = (st.st_dev, st.st_ino)
+                regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
+                _verify_ledger_copy(source, staging, regular_hashes, symlinks, src_conn=src_conn)
+                os.rename(staging, target)
+            _check_no_live_workers(source, src_conn=src_conn)
             os.rename(source, backup)
-            renamed_source = True
-            created_trigger = _add_moved_trigger(src_conn)
+            _add_moved_trigger(src_conn)
             src_conn.execute("COMMIT")
-            committed = True
-            os.symlink(target.resolve(), source)
-        except BaseException:
+            _symlink_target_or_ok(target, source)
+        except BaseException as exc:
             if src_conn.in_transaction:
                 with suppress(sqlite3.Error):
                     src_conn.execute("ROLLBACK")
-            if _symlink_points_to(source, target):
-                with suppress(OSError):
-                    source.unlink()
-            if renamed_source and os.path.lexists(backup) and not os.path.lexists(source):
-                with suppress(OSError):
-                    os.rename(backup, source)
-            source_is_real = source.is_dir() and not source.is_symlink()
-            if committed and created_trigger and source_is_real:
-                with suppress(sqlite3.Error):
-                    src_conn.execute(f"DROP TRIGGER IF EXISTS {MOVED_TRIGGER_NAME}")
-            if source_is_real:
-                if os.path.lexists(target) and not os.path.lexists(staging) and (
-                    renamed_target or _read_repo_owner(target) == repo_key
-                ):
-                    os.rename(target, staging)
-                if os.path.lexists(staging):
+            # Decide from disk state, not Python flags, because an interrupt can land before flag assignment.
+            before_source_rename = (
+                not os.path.lexists(backup) and not source.is_symlink() and _same_inode(source, source_id)
+            )
+            if before_source_rename:
+                if staging is not None and os.path.lexists(staging):
                     shutil.rmtree(staging, ignore_errors=True)
-            raise
+                if (
+                    os.path.lexists(target)
+                    and not _symlink_points_to(source, target)
+                    and _same_inode(target, staging_id)
+                ):
+                    shutil.rmtree(target, ignore_errors=True)
+                raise
+            _raise_post_rename_error(exc, source, backup, target, target_root)
         finally:
             src_conn.close()
     finally:
         for fd in held_locks:
             os.close(fd)
 
-    _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
-    saved = False
-    if save_root:
-        _write_ledger_root(user_config_path(), target_root)
-        saved = True
+    saved = _finish_move_metadata(repo_top, source, backup, target, target_root, save_root)
     _emit({
         "ok": True,
         "moved": True,
