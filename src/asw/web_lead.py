@@ -132,10 +132,10 @@ _COMMAND_RULES: dict[str, tuple[frozenset[str], frozenset[str], tuple[int, ...]]
     "collect": (
         frozenset({
             "--squad-dir", "--mission-id", "--wall-timeout", "--stall",
-            "--poll-interval", "--fail",
+            "--poll-interval", "--fail", "--timeout",
         }),
-        frozenset({"--no-block"}),
-        (1,),
+        frozenset({"--no-block", "--any"}),
+        (0, 1),
     ),
     "status": (
         frozenset({"--squad-dir", "--mission-id", "--spill-dir"}),
@@ -346,6 +346,8 @@ def check_lead_command(
     roles: list[str] = []
     results: list[str] = []
     positionals: list[str] = []
+    used_flags: set[str] = set()
+    used_opts: set[str] = set()
 
     i = 2
     end_opts = False
@@ -360,10 +362,12 @@ def check_lead_command(
             if opt in flag_opts:
                 if has_eq:
                     return False, f"Option `{opt}` does not take a value."
+                used_flags.add(opt)
                 i += 1
                 continue
             if opt not in value_opts:
                 return False, f"Option `{opt}` is not allowed for `asw {subcommand}`."
+            used_opts.add(opt)
             if has_eq:
                 val = eq_val
             else:
@@ -393,6 +397,11 @@ def check_lead_command(
         return False, f"Every lead command must pass `--mission-id {mission}`."
     if len(positionals) not in pos_counts:
         return False, f"Unexpected argument count for `asw {subcommand}`."
+    if subcommand == "collect":
+        if "--any" in used_flags and (positionals or "--fail" in used_opts or "--no-block" in used_flags):
+            return False, "`asw collect --any` cannot be combined with a role, `--fail`, or `--no-block`."
+        if "--any" not in used_flags and (len(positionals) != 1 or "--timeout" in used_opts):
+            return False, "`asw collect` needs one role unless `--any` is given (and `--timeout` requires `--any`)."
     if subcommand == "reap" and (not roles or any(not r.strip() for r in roles)):
         return False, "`asw reap` requires `--role`."
     if subcommand == "decide" and any(
