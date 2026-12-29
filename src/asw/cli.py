@@ -2936,6 +2936,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 allow_provider_env=bool(args.allow_provider_env),
                 env_policy=env_policy,
                 dispatch_mode=dispatch, limits=limits, extra_details=details,
+                held_out_roots=spellings,
             )
         except BaseException as exc:
             preserved = None
