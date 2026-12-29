@@ -1113,6 +1113,7 @@ def spawn_worker(
     herdr_runner: herdr.Runner | None = None,
     limits: dict[str, Any] | None = None,
     extra_details: dict[str, Any] | None = None,
+    held_out_roots: Iterable[Path | str] = (),
 ) -> SpawnRecord:
     """Commit the intent to spawn, launch in a new process group, then record the pid.
 
@@ -1135,20 +1136,57 @@ def spawn_worker(
 
     # Refuse before writing anything; re-checked authoritatively under the write lock.
     with store.transaction() as tx:
-        _check_spawnable(tx, mission_id, role)
-        earlier = [e for e in tx.events(mission_id) if e.role == role]
+        state = _check_spawnable(tx, mission_id, role)
+        all_events = tx.events(mission_id)
+        earlier = [e for e in all_events if e.role == role]
     if live_processes(earlier, role):
         raise RuntimeError(f"An earlier process of {role} still runs; run `asw reap --role {role}` first")
 
     token = uuid.uuid4().hex
+    squad_root = Path(squad_dir or store.squad_dir)
     for name in ("guards", "briefs", "logs", "results", "tmp"):
-        ledger_path(squad_dir or store.squad_dir, mission_id, name)
-    base = ledger_path(squad_dir or store.squad_dir, mission_id).resolve()
+        ledger_path(squad_root, mission_id, name)
+    base = ledger_path(squad_root, mission_id).resolve()
     # These paths are recorded and read back, so they cannot be redacted.
     refuse_secret("The path of the ledger or the work directory", base, work_dir)
-    guard = compile_harness_guard(policy, base / "guards" / token)
-    schema_path = write_result_schema(base / "guards" / token)
+    bundle_roots: list[Path | str] = list(held_out_roots)
+    if recorded_bundle := state.defaults.get("held_out_bundle"):
+        bundle_roots.append(recorded_bundle)
+    if given_bundle := next(
+        (e.payload["held_out_bundle_given"] for e in reversed(all_events)
+         if e.event_type is EventType.MISSION_PLAN and e.payload.get("held_out_bundle_given")),
+        None,
+    ):
+        bundle_roots.append(given_bundle)
     prompt_path = base / "briefs" / f"{role}.md"
+    worker_tmp_dir = (base / "tmp").resolve() / role
+    raw_brief = squad_root / mission_id / "briefs" / f"{role}.md"
+    raw_tmp = squad_root / mission_id / "tmp" / role
+    before_move: list[Path] = []
+    if squad_root.name == ".agent-swarm":
+        before_move.append(squad_root.with_name(".agent-swarm.before-move"))
+    if base_repo := state.defaults.get("base_repo"):
+        before_move.append(Path(base_repo) / ".agent-swarm.before-move")
+    work_path = Path(os.path.abspath(os.path.expanduser(str(work_dir))))
+    ceilings = {
+        Path(p).resolve() for p in os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep)
+        if p and os.path.isabs(p)
+    }
+    for directory in (work_path, *work_path.parents):
+        if directory != work_path and directory.resolve() in ceilings:
+            break
+        if os.path.lexists(directory / ".agent-swarm") or os.path.lexists(directory / ".agent-swarm.before-move"):
+            before_move.append(directory / ".agent-swarm.before-move")
+        if os.path.lexists(directory / ".git"):
+            break
+    guard = compile_harness_guard(
+        policy, base / "guards" / token,
+        blocked_roots=[squad_root, *before_move, *bundle_roots],
+        allowed_files=[prompt_path, raw_brief],
+        allowed_dirs=[worker_tmp_dir, raw_tmp, work_dir],
+        work_dir=work_dir,
+    )
+    schema_path = write_result_schema(base / "guards" / token)
     log_path = base / "logs" / f"{role}-{token}.log"
     safe_prompt = redact_text(prompt_text)  # before any command is built: agy takes the brief as an argument
     command = list(
