@@ -116,6 +116,7 @@ from asw.verify import (
     replay_code_evidence,
     reset_replay_cancel,
     run_clean_base_g3,
+    track_own_untracked,
     verify_base_worktree,
     verify_query_evidence,
     worktree_fingerprint,
@@ -810,7 +811,7 @@ def _capped_status(state: MissionState, spill_dir: Path | None = None) -> dict[s
     With ``spill_dir`` the worker summary overflow goes to ``<spill_dir>/<role>.txt``; without it
     nothing is written and the printed JSON points to ``asw status --full``.
     """
-    data = json.loads(to_canonical_json(state))
+    data = to_dict(state)
     data, _ = redact_data(data)
     cut = False
     for claim in data.get("claims", {}).values():
@@ -828,9 +829,25 @@ def _capped_status(state: MissionState, spill_dir: Path | None = None) -> dict[s
                 evidence.update(command=_truncate_status_text(command), command_truncated=True,
                                 command_chars=len(command))
                 cut = True
+    for decision in data.get("decisions", []):
+        if not isinstance(decision, dict):
+            continue
+        for field_name in ("what", "why", "evidence", "result"):
+            text = decision.get(field_name)
+            if isinstance(text, str) and len(text) > STATUS_TEXT_CAP:
+                decision[field_name] = _truncate_status_text(text)
+                decision[f"{field_name}_truncated"] = True
+                decision[f"{field_name}_chars"] = len(text)
+                cut = True
     for worker in data.get("workers", {}).values():
         if not isinstance(worker, dict):
             continue
+        blocked_reason = worker.get("blocked_reason")
+        if isinstance(blocked_reason, str) and len(blocked_reason) > STATUS_TEXT_CAP:
+            worker.update(blocked_reason=_truncate_status_text(blocked_reason),
+                          blocked_reason_truncated=True,
+                          blocked_reason_chars=len(blocked_reason))
+            cut = True
         details = worker.get("details")
         if isinstance(details, dict):
             task = details.get("task")
@@ -1896,7 +1913,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if uses_recorded_base and isinstance(recorded_base_dir, str) and isinstance(recorded_base_sha, str)
         else nullcontext({"drifted_after": None})
     )
-    with base_session as base_state:
+    with base_session as base_state, track_own_untracked() as own_untracked:
         before_replay = {path: (git_head(Path(path)), worktree_fingerprint(Path(path)))
                          for path in checkouts if Path(path).is_dir()}
         tasks = [_replay_task(entry["spec"], entry["claim"]) for entry in basis]
@@ -1928,8 +1945,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
         verdicts.append((spec["role"], _verdict_payload(spec["claim_id"], replay, evidence)))
     if base_drifted_after is not None:
         raise RuntimeError(f"The checkout changed during replay, so nothing was recorded; verify again: {base_drifted_after}")
-    if moved := sorted(path for path, (sha, fp) in before_replay.items()
-                       if revision(Path(path)) != sha or worktree_fingerprint(Path(path)) != fp):
+    if moved := sorted(
+        path for path, (sha, fp) in before_replay.items()
+        if revision(Path(path)) != sha
+        or worktree_fingerprint(Path(path), ignore_untracked=own_untracked.get(Path(path).resolve(), ())) != fp
+    ):
         raise RuntimeError(f"The checkout changed during replay, so nothing was recorded; verify again: {moved}")
 
     with store.transaction() as tx:

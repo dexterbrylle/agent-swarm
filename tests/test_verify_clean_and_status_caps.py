@@ -62,9 +62,10 @@ def _repo(path: Path, files: dict[str, str]) -> Path:
     return path
 
 
-def _verify_mission(tmp_path: Path) -> tuple[LedgerStore, Path, Path]:
-    base = _repo(tmp_path / "base-repo", {"marker.txt": "off\n"})
-    head = _repo(tmp_path / "head-repo", {"marker.txt": "off\n"})
+def _verify_mission(tmp_path: Path, extra_files: dict[str, str] | None = None) -> tuple[LedgerStore, Path, Path]:
+    files = {"marker.txt": "off\n", **(extra_files or {})}
+    base = _repo(tmp_path / "base-repo", files)
+    head = _repo(tmp_path / "head-repo", files)
     squad = tmp_path / "squad"
     store = LedgerStore.init(squad)
     store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
@@ -270,3 +271,202 @@ def test_spawn_output_hides_agy_brief_in_printed_json_only(tmp_path, capsys, mon
     assert command[-2] == "-p" and command[-1] == "<brief omitted; see prompt_path>"
     assert brief_text not in json.dumps(out) and "z" * 100 not in json.dumps(out)
     assert brief_text in Path(out["spawn"]["prompt_path"]).read_text()
+
+
+# --- clean-replay-r2 --------------------------------------------------------
+
+
+def test_clean_replay_r2_hidden_edits_refused_and_sparse_checkout_allowed(tmp_path, monkeypatch):
+    base = _repo(tmp_path / "base", {"kept/a.txt": "a\n", "other/b.txt": "b\n"})
+    head = _repo(tmp_path / "head", {"kept/a.txt": "a\n", "other/b.txt": "b\n"})
+
+    # assume-unchanged (even without an edit, and with a hidden edit) is refused.
+    _git(head, "update-index", "--assume-unchanged", "kept/a.txt")
+    (head / "kept/a.txt").write_text("hidden\n")
+    refused = verify.replay_code_evidence("c1", "w", "grep -qx hidden kept/a.txt", base_dir=base, head_dir=head)
+    assert refused.verdict is not ClaimVerdict.VERIFIED and refused.head_exit_code is None
+    assert "assume-unchanged" in refused.reason and "kept/a.txt" in refused.reason
+    ok_base, _restored, msg_base = verify.verify_base_worktree(head, _git(head, "rev-parse", "HEAD"), managed=False)
+    assert not ok_base and "assume-unchanged" in msg_base and "kept/a.txt" in msg_base
+    _git(head, "update-index", "--no-assume-unchanged", "kept/a.txt")
+    _git(head, "checkout", "--", "kept/a.txt")
+
+    # skip-worktree whose file exists on disk is refused.
+    _git(head, "update-index", "--skip-worktree", "other/b.txt")
+    (head / "other/b.txt").write_text("hidden\n")
+    refused = verify.replay_code_evidence("c1", "w", "grep -qx hidden other/b.txt", base_dir=base, head_dir=head)
+    assert refused.verdict is not ClaimVerdict.VERIFIED and refused.head_exit_code is None
+    assert "skip-worktree" in refused.reason and "other/b.txt" in refused.reason
+    _git(head, "update-index", "--no-skip-worktree", "other/b.txt")
+    _git(head, "checkout", "--", "other/b.txt")
+
+    # A normal sparse checkout (skip-worktree entries absent on disk) still works.
+    sparse = tmp_path / "sparse"
+    _git(tmp_path, "clone", "-q", "--no-checkout", str(head), str(sparse))
+    _git(sparse, "sparse-checkout", "init", "--cone")
+    _git(sparse, "sparse-checkout", "set", "kept")
+    _git(sparse, "checkout", "-q")
+    assert (sparse / "kept/a.txt").exists() and not (sparse / "other/b.txt").exists()
+    (base / "kept/a.txt").write_text("base\n")
+    _git(base, "add", "kept/a.txt")
+    _git(base, "commit", "-qm", "base change")
+    allowed = verify.replay_code_evidence("c1", "w", "grep -qx a kept/a.txt", base_dir=base, head_dir=sparse)
+    assert allowed.verdict is ClaimVerdict.VERIFIED, allowed.reason
+
+    # Materializing a sparse-excluded file on disk is refused (Git clears S and reports it modified,
+    # or older Git keeps S and our hidden-edit check refuses it).
+    (sparse / "other").mkdir(parents=True, exist_ok=True)
+    (sparse / "other/b.txt").write_text("injected\n")
+    refused = verify.replay_code_evidence("c1", "w", "grep -qx a kept/a.txt", base_dir=base, head_dir=sparse)
+    assert refused.verdict is not ClaimVerdict.VERIFIED
+    assert "other/b.txt" in refused.reason and "dirty checkout" in refused.reason.lower()
+    (sparse / "other/b.txt").unlink()
+
+    # git ls-files failure fails closed.
+    monkeypatch.setattr(verify, "_hidden_edit_paths", lambda *a, **k: None)
+    failed = verify.replay_code_evidence("c1", "w", "grep -qx a kept/a.txt", base_dir=base, head_dir=sparse)
+    assert failed.verdict is not ClaimVerdict.VERIFIED and "git ls-files failed" in failed.reason
+
+
+def test_clean_replay_r2_hidden_edit_during_replay_refused(tmp_path, capsys):
+    store, base, head = _verify_mission(tmp_path)
+    before = store.events("m1")
+    cmd = (
+        f'if test "$(basename "$PWD")" = {head.name}; then '
+        'git update-index --assume-unchanged marker.txt && echo hack > marker.txt; '
+        'fi; grep -qx hack marker.txt'
+    )
+    flags = ["verify", "--squad-dir", str(store.squad_dir), "--mission-id", "m1"]
+    code = cli.main([*flags, "worker", "c1", cmd])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2 and "changed during replay" in out["message"].lower(), out
+    assert store.events("m1") == before
+
+
+def test_clean_replay_r2_base_command_cannot_dirty_head_and_head_cannot_dirty_base(tmp_path, capsys):
+    store, base, head = _verify_mission(tmp_path)
+    head_ran = tmp_path / "head_ran"
+    before = store.events("m1")
+    # Base command creates an untracked file in head; head command must not run.
+    cmd_untracked = (
+        f'if test "$(basename "$PWD")" = {base.name}; then echo poison > {str(head / "poison.txt")!r}; exit 1; fi; '
+        f'touch {str(head_ran)!r}; test -f poison.txt'
+    )
+    flags = ["verify", "--squad-dir", str(store.squad_dir), "--mission-id", "m1"]
+    code = cli.main([*flags, "worker", "c1", cmd_untracked])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2 and "poison.txt" in out["message"] and "dirty checkout" in out["message"].lower(), out
+    assert not head_ran.exists()
+    assert store.events("m1") == before
+    (head / "poison.txt").unlink()
+
+    # Base command edits a tracked file in head; head command must not run.
+    cmd_tracked = (
+        f'if test "$(basename "$PWD")" = {base.name}; then echo on > {str(head / "marker.txt")!r}; exit 1; fi; '
+        f'touch {str(head_ran)!r}; grep -qx on marker.txt'
+    )
+    code = cli.main([*flags, "worker", "c1", cmd_tracked])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2 and "marker.txt" in out["message"] and "dirty checkout" in out["message"].lower(), out
+    assert not head_ran.exists()
+    assert store.events("m1") == before
+    _git(head, "checkout", "--", "marker.txt")
+
+    # Head command creates an untracked file in base; refused as drift and nothing recorded.
+    cmd_reverse = (
+        f'if test "$(basename "$PWD")" = {head.name}; then echo poison > {str(base / "from_head.txt")!r}; exit 0; fi; '
+        'exit 1'
+    )
+    code = cli.main([*flags, "worker", "c1", cmd_reverse])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2 and "from_head.txt" in out["message"] and "changed during replay" in out["message"].lower(), out
+    assert store.events("m1") == before
+
+
+def test_clean_replay_r2_external_untracked_drift_refused_after_replay(tmp_path, capsys, monkeypatch):
+    store, _base, head = _verify_mission(tmp_path)
+    before = store.events("m1")
+    real = cli.replay_code_evidence
+
+    def dirty_after(*args, **kwargs):
+        res = real(*args, **kwargs)
+        (head / "external.tmp").write_text("drift\n")
+        return res
+
+    monkeypatch.setattr(cli, "replay_code_evidence", dirty_after)
+    flags = ["verify", "--squad-dir", str(store.squad_dir), "--mission-id", "m1"]
+    code = cli.main([*flags, "worker", "c1", '[ "$(basename "$PWD")" = head-repo ]'])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2 and "changed during replay" in out["message"].lower(), out
+    assert store.events("m1") == before
+
+
+def test_clean_replay_r2_own_untracked_stands_then_next_replay_names_it_and_ignored_passes(tmp_path, capsys):
+    store, base, head = _verify_mission(tmp_path, {".gitignore": "cache/\n*.pyc\n"})
+    flags = ["verify", "--squad-dir", str(store.squad_dir), "--mission-id", "m1"]
+
+    # Command writing ignored files passes now and on the next replay.
+    ignored_cmd = 'mkdir -p cache && echo ok > cache/data.pyc && test "$(basename "$PWD")" = head-repo'
+    assert cli.main([*flags, "worker", "c1", ignored_cmd]) == 0
+    capsys.readouterr()
+    assert cli.main([*flags, "worker", "c2", ignored_cmd]) == 0
+    capsys.readouterr()
+
+    # Command writing an untracked non-ignored file in its own checkout: verdict stands,
+    # then the next replay refuses and clearly names the file to clean.
+    own_cmd = 'echo log > own_artifact.log && test "$(basename "$PWD")" = head-repo'
+    code = cli.main([*flags, "worker", "c1", own_cmd])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["ok"] is True, out
+    assert (base / "own_artifact.log").exists() and (head / "own_artifact.log").exists()
+
+    code = cli.main([*flags, "worker", "c2", 'test "$(basename "$PWD")" = head-repo'])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2 and "own_artifact.log" in out["message"] and "commit or remove" in out["message"].lower(), out
+
+
+def test_clean_replay_r2_status_caps_decisions_and_blocked_reason_but_keeps_objective_and_done(tmp_path, capsys):
+    store = LedgerStore.init(tmp_path / "squad")
+    long_objective = "objective-" + "o" * 350
+    long_done = "done-" + "d" * 350
+    long_what = "what-" + "w" * 300
+    long_why = "why-" + "y" * 300
+    long_evidence = "ev-" + "e" * 300
+    long_result = "res-" + "r" * 300
+    long_blocked = "blocked-" + "b" * 300
+    store.append("m1", EventType.MISSION_INIT, {"objective": long_objective, "done_predicate": long_done})
+    store.append("m1", EventType.DECISION, {
+        "what": long_what, "why": long_why, "evidence": long_evidence, "result": long_result,
+    }, "lead")
+    store.append("m1", EventType.WORKER_COMPLETE, {"result": {
+        "role": "coder", "status": "BLOCKED", "summary": "stuck", "blocked_reason": long_blocked,
+        "claims": [],
+    }}, "coder")
+
+    flags = ["status", "--mission-id", "m1", "--squad-dir", str(store.squad_dir)]
+    assert cli.main(flags) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["objective"] == long_objective
+    assert out["done_predicate"] == long_done
+    decision = out["decisions"][0]
+    for field, original in (("what", long_what), ("why", long_why),
+                            ("evidence", long_evidence), ("result", long_result)):
+        assert decision[field].startswith(original[:200])
+        assert f"{len(original)} chars" in decision[field]
+        assert decision[f"{field}_truncated"] is True
+        assert decision[f"{field}_chars"] == len(original)
+    worker = out["workers"]["coder"]
+    assert worker["blocked_reason"].startswith(long_blocked[:200])
+    assert f"{len(long_blocked)} chars" in worker["blocked_reason"]
+    assert worker["blocked_reason_truncated"] is True
+    assert worker["blocked_reason_chars"] == len(long_blocked)
+    assert out["full_hint"] == "asw status --full"
+
+    assert cli.main([*flags, "--full"]) == 0
+    full = json.loads(capsys.readouterr().out)
+    assert full["decisions"][0]["what"] == long_what
+    assert full["decisions"][0]["why"] == long_why
+    assert full["decisions"][0]["evidence"] == long_evidence
+    assert full["decisions"][0]["result"] == long_result
+    assert full["workers"]["coder"]["blocked_reason"] == long_blocked
+    assert "full_hint" not in full

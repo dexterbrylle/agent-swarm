@@ -20,6 +20,8 @@ import subprocess
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Callable, Iterable
@@ -179,21 +181,57 @@ def replay_code_evidence(
     for side, directory in (("base", base_dir), ("head", head_dir)):
         if refusal := _dirty_checkout_reason(side, directory):
             return result(ClaimVerdict.NOT_VERIFIED, refusal)
+    git_dirs = {"base": _inside_repository(base_dir), "head": _inside_repository(head_dir)}
     revisions = {"base": git_head(base_dir), "head": git_head(head_dir)}
-    for side, directory in (("base", base_dir), ("head", head_dir)):
-        if revisions[side] is None and _inside_repository(directory):
+    for side in ("base", "head"):
+        if revisions[side] is None and git_dirs[side]:
             return result(ClaimVerdict.NOT_VERIFIED, f"{side} HEAD cannot be resolved inside a Git repository")
     try:
         base_code = _run(command, base_dir, timeout_s, env_policy=env_policy)[0]
+    except OSError as exc:
+        return result(ClaimVerdict.INCONCLUSIVE, f"command could not start: {exc}")
+    base_own_untracked: set[str] | None = None
+    if git_dirs["base"]:
+        base_own_untracked = _untracked_paths(base_dir)
+        if base_own_untracked is None:
+            return result(ClaimVerdict.NOT_VERIFIED, f"{DIRTY_REFUSAL}git status failed for base checkout {base_dir}",
+                          base_code, None)
+        _record_own_untracked(base_dir, base_own_untracked)
+    # Re-check head right before its own command runs so base cannot poison it.
+    if refusal := _dirty_checkout_reason("head", head_dir):
+        return result(ClaimVerdict.NOT_VERIFIED, refusal, base_code, None)
+    head_before_run = git_head(head_dir)
+    if head_before_run is None and git_dirs["head"]:
+        return result(ClaimVerdict.NOT_VERIFIED, "head HEAD cannot be resolved inside a Git repository",
+                      base_code, None)
+    if head_before_run != revisions["head"]:
+        return result(ClaimVerdict.NOT_VERIFIED, "head HEAD changed during replay", base_code, None)
+    try:
         head_code = _run(command, head_dir, timeout_s, env_policy=env_policy)[0]
     except OSError as exc:
         return result(ClaimVerdict.INCONCLUSIVE, f"command could not start: {exc}")
+    if git_dirs["base"] and base_own_untracked is not None:
+        base_after_untracked = _untracked_paths(base_dir)
+        if base_after_untracked is None:
+            return result(ClaimVerdict.NOT_VERIFIED, f"{DIRTY_REFUSAL}git status failed for base checkout {base_dir}",
+                          base_code, head_code)
+        extra_base = sorted(base_after_untracked - base_own_untracked)
+        if extra_base:
+            return result(
+                ClaimVerdict.NOT_VERIFIED,
+                f"{DIRTY_REFUSAL}base checkout {base_dir} changed during replay: {_format_paths(extra_base)}",
+                base_code, head_code,
+            )
+    if git_dirs["head"]:
+        head_own_untracked = _untracked_paths(head_dir)
+        if head_own_untracked is not None:
+            _record_own_untracked(head_dir, head_own_untracked)
     if base_code is None or head_code is None:
         side = "base" if base_code is None else "head"
         return result(ClaimVerdict.INCONCLUSIVE, f"{side} command timed out", base_code, head_code)
     for side, directory, before in (("base", base_dir, revisions["base"]), ("head", head_dir, revisions["head"])):
         after = git_head(directory)
-        if after is None and _inside_repository(directory):
+        if after is None and git_dirs[side]:
             return result(ClaimVerdict.NOT_VERIFIED, f"{side} HEAD cannot be resolved inside a Git repository",
                           base_code, head_code)
         if after != before:
@@ -277,7 +315,8 @@ def replay_claims_parallel(
             )
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        return list(pool.map(one, tasks))
+        futures = [pool.submit(copy_context().run, one, task) for task in tasks]
+        return [future.result() for future in futures]
 
 
 # --- I3: held-out bundle ----------------------------------------------------
@@ -496,7 +535,7 @@ def _status_porcelain(directory: Path, *, include_untracked: bool = True) -> str
     untracked_mode = "--untracked-files=all" if include_untracked else "--untracked-files=no"
     try:
         done = subprocess.run(
-            ["git", "-C", str(path), "-c", "core.fsmonitor=false",
+            ["git", "-C", str(path), "--no-optional-locks", "-c", "core.fsmonitor=false",
              "status", "--porcelain=v1", "-z", untracked_mode],
             capture_output=True, text=True, timeout=30, env=_git_env(),
         )
@@ -506,9 +545,42 @@ def _status_porcelain(directory: Path, *, include_untracked: bool = True) -> str
 
 
 DIRTY_REFUSAL = "dirty checkout: "
+_OWN_UNTRACKED_VAR: ContextVar[tuple[threading.Lock, dict[Path, set[str]]] | None] = ContextVar(
+    "_OWN_UNTRACKED_VAR", default=None,
+)
 
 
-def _porcelain_paths(status: str) -> list[str]:
+@contextmanager
+def track_own_untracked() -> Iterable[dict[Path, set[str]]]:
+    """Collect untracked files each replay command creates inside its own checkout."""
+    lock = threading.Lock()
+    recorded: dict[Path, set[str]] = {}
+    token = _OWN_UNTRACKED_VAR.set((lock, recorded))
+    try:
+        yield recorded
+    finally:
+        _OWN_UNTRACKED_VAR.reset(token)
+
+
+def _record_own_untracked(directory: Path, paths: Iterable[str]) -> None:
+    tracker = _OWN_UNTRACKED_VAR.get()
+    if tracker is None:
+        return
+    names = set(paths)
+    if not names:
+        return
+    lock, recorded = tracker
+    key = Path(directory).resolve()
+    with lock:
+        recorded.setdefault(key, set()).update(names)
+
+
+def _format_paths(paths: list[str]) -> str:
+    shown, more = paths[:5], len(paths) - 5
+    return ", ".join(shown) + (f" (and {more} more)" if more > 0 else "")
+
+
+def _porcelain_paths(status: str, *, untracked_only: bool = False) -> list[str]:
     """Changed paths from ``git status --porcelain=v1 -z``; asw's own untracked ledger is ignored."""
     parts = status.split("\0")
     paths: list[str] = []
@@ -521,10 +593,93 @@ def _porcelain_paths(status: str) -> list[str]:
         code, name = entry[:2], entry[3:]
         if "R" in code or "C" in code:
             index += 1  # the original path of a rename or copy follows
-        if code == "??" and (name == ".agent-swarm" or name.startswith(".agent-swarm/")):
+        if code == "??":
+            if name == ".agent-swarm" or name.startswith(".agent-swarm/"):
+                continue
+        elif untracked_only:
             continue
         paths.append(name)
     return paths
+
+
+def _filtered_porcelain(status: str | None, ignore_untracked: Iterable[str] = ()) -> str | None:
+    """Keep porcelain status entries except asw's own ledger and allowed untracked paths."""
+    if status is None:
+        return None
+    ignored = set(ignore_untracked)
+    parts = status.split("\0")
+    kept: list[str] = []
+    index = 0
+    while index < len(parts):
+        entry = parts[index]
+        index += 1
+        if not entry or len(entry) < 4:
+            continue
+        code, name = entry[:2], entry[3:]
+        if code == "??" and (
+            name == ".agent-swarm" or name.startswith(".agent-swarm/") or name in ignored
+        ):
+            continue
+        kept.append(entry)
+        if ("R" in code or "C" in code) and index < len(parts):
+            kept.append(parts[index])
+            index += 1
+    return "\0".join(kept)
+
+
+def _untracked_paths(directory: Path) -> set[str] | None:
+    status = _status_porcelain(directory, include_untracked=True)
+    if status is None:
+        return None
+    return set(_porcelain_paths(status, untracked_only=True))
+
+
+def _hidden_edit_paths(directory: Path) -> tuple[list[str], list[str]] | None:
+    """``(assume_unchanged, skip_worktree_on_disk)`` from ``git ls-files -v -z``, or None on failure."""
+    path = Path(directory)
+    if not path.is_dir():
+        return None
+    env = _git_env()
+    toplevel = path
+    cmd = ["git", "-C", str(path), "-c", "core.fsmonitor=false", "ls-files", "-v", "-z"]
+    try:
+        if not (path / ".git").exists():
+            top = subprocess.run(
+                ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, timeout=30, env=env,
+            )
+            if top.returncode != 0 or not top.stdout.strip():
+                return None
+            toplevel = Path(top.stdout.strip())
+            cmd.append("--full-name")
+        done = subprocess.run(cmd, capture_output=True, timeout=30, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    assume_unchanged: list[str] = []
+    skip_worktree: list[str] = []
+    for entry in done.stdout.split(b"\0"):
+        if len(entry) < 3 or entry[1:2] != b" ":
+            continue
+        tag = chr(entry[0])
+        name = os.fsdecode(entry[2:])
+        if tag.islower():
+            assume_unchanged.append(name)
+        elif tag == "S" and os.path.lexists(toplevel / name):
+            skip_worktree.append(name)
+    return assume_unchanged, skip_worktree
+
+
+def _hidden_edit_reason(side: str, directory: Path, assume_unchanged: list[str], skip_worktree: list[str]) -> str:
+    reasons = []
+    if assume_unchanged:
+        reasons.append(f"assume-unchanged ({_format_paths(assume_unchanged)})")
+    if skip_worktree:
+        reasons.append(f"skip-worktree on disk ({_format_paths(skip_worktree)})")
+    return (f"{DIRTY_REFUSAL}{side} checkout {directory} has hidden-edit index flags: "
+            f"{'; '.join(reasons)}. Clear them with git update-index "
+            f"--no-assume-unchanged / --no-skip-worktree before replaying.")
 
 
 def _dirty_checkout_reason(side: str, directory: Path) -> str | None:
@@ -534,25 +689,34 @@ def _dirty_checkout_reason(side: str, directory: Path) -> str | None:
         if (path / ".git").exists():
             return f"{DIRTY_REFUSAL}git status failed for {side} checkout {path}"
         return None
+    hidden = _hidden_edit_paths(path)
+    if hidden is None:
+        return f"{DIRTY_REFUSAL}git ls-files failed for {side} checkout {path}"
+    if hidden[0] or hidden[1]:
+        return _hidden_edit_reason(side, path, hidden[0], hidden[1])
     status = _status_porcelain(path, include_untracked=True)
     if status is None:
         return f"{DIRTY_REFUSAL}git status failed for {side} checkout {path}"
     paths = _porcelain_paths(status)
     if not paths:
         return None
-    shown, more = paths[:5], len(paths) - 5
-    listing = ", ".join(shown) + (f" (and {more} more)" if more > 0 else "")
     return (f"{DIRTY_REFUSAL}{side} checkout {path} has uncommitted or untracked changes: "
-            f"{listing}. Commit or remove them before replaying.")
+            f"{_format_paths(paths)}. Commit or remove them before replaying.")
 
 
-def worktree_fingerprint(directory: Path) -> tuple[str | None, str | None, str | None] | None:
-    """``(head_sha, tracked_status_porcelain, diff_head_sha256)`` for detecting drift even without a HEAD move."""
+def worktree_fingerprint(
+    directory: Path,
+    *,
+    ignore_untracked: Iterable[str] = (),
+) -> tuple[str | None, str | None, str | None, tuple[tuple[str, ...], tuple[str, ...]] | None] | None:
+    """``(head_sha, status_porcelain, diff_head_sha256, hidden_flags)`` for detecting drift even without a HEAD move."""
     path = Path(directory)
     if not path.is_dir():
         return None
     head = git_head(path)
-    status = _status_porcelain(path, include_untracked=False)
+    hidden_raw = _hidden_edit_paths(path)
+    hidden = (tuple(hidden_raw[0]), tuple(hidden_raw[1])) if hidden_raw is not None else None
+    status = _filtered_porcelain(_status_porcelain(path, include_untracked=True), ignore_untracked)
     diff_hash: str | None = None
     if head is not None and status is not None:
         try:
@@ -565,7 +729,7 @@ def worktree_fingerprint(directory: Path) -> tuple[str | None, str | None, str |
                 diff_hash = hashlib.sha256(done.stdout).hexdigest()
         except (OSError, subprocess.SubprocessError):
             diff_hash = None
-    return (head, status, diff_hash)
+    return (head, status, diff_hash, hidden)
 
 
 def restore_command(directory: Path, sha: str) -> str:
@@ -590,6 +754,11 @@ def verify_base_worktree(base_dir: Path, base_sha: str, *, managed: bool) -> tup
     tracked_status = _status_porcelain(path, include_untracked=False)
     cmd = restore_command(path, base_sha)
     if head == base_sha and tracked_status == "":
+        hidden = _hidden_edit_paths(path)
+        if hidden is None:
+            return False, False, f"{DIRTY_REFUSAL}git ls-files failed for base checkout {path}"
+        if hidden[0] or hidden[1]:
+            return False, False, _hidden_edit_reason("base", path, hidden[0], hidden[1])
         if not managed:
             return True, False, ""
         full_status = _status_porcelain(path, include_untracked=True)

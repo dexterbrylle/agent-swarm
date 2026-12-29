@@ -103,12 +103,14 @@ def checkouts(tmp_path, monkeypatch):
     for path in (base, head):
         path.mkdir()
         git(path, "init", "-q")
+        if path is head:
+            (path / "pass").touch()
+            git(path, "add", "pass")
         for message in ("original", "replay destination"):
             git(path, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit",
                 "--allow-empty", "-qm", message)
         git(path, "branch", "replay-target")
         git(path, "switch", "-q", "--detach", "HEAD^")
-    (head / "pass").touch()
     return base, head
 
 
@@ -123,9 +125,11 @@ def test_verify_refuses_moved_checkout_then_succeeds(mission, checkouts, moving_
     starting_sha = git(moving, "rev-parse", "HEAD")
     destination_sha = git(moving, "rev-parse", "replay-target")
     stationary_sha = git(stationary, "rev-parse", "HEAD")
-    (moving / "move").touch()
     contrast = "test -f pass"
-    move_and_test = f"if test -f move; then git switch -q --detach replay-target || exit 99; fi; {contrast}"
+    move_and_test = (
+        f'if test "$(basename "$PWD")" = {moving.name}; then '
+        f'git switch -q --detach replay-target || exit 99; fi; {contrast}'
+    )
     flags = ["--base-dir", str(base), "--head-dir", str(head), "--timeout", "10"]
 
     def verify(command):
