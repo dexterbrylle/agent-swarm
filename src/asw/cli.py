@@ -4882,7 +4882,8 @@ def _recover_interrupted_move(
     raise ValueError(
         f"Incomplete move detected: {source} is missing, {backup} exists, "
         f"and no matching central ledger was found at {target}. "
-        f"Restore the original ledger with `{restore_cmd}`."
+        f"Rerun `asw move-ledger --to ROOT` with the ROOT of the interrupted move to finish it, "
+        f"or to cancel the move, restore the original ledger with `{restore_cmd}`."
     )
 
 
@@ -4975,16 +4976,29 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
     repo_key = str(repo_top.resolve())
     # If an interrupted move left target in place while source still exists, reuse only an exact match.
     name = repo_top.name or "ledger"
+    short = hashlib.sha256(repo_key.encode("utf-8")).hexdigest()[:8]
     primary = target_root / name
+    hashed = target_root / f"{name}-{short}"
+    primary_owner = _read_repo_owner(primary) if primary.is_dir() and not primary.is_symlink() else None
+    if primary_owner == repo_key:
+        existing_owned: Path | None = primary
+    elif (
+        primary_owner is not None
+        and hashed.is_dir() and not hashed.is_symlink()
+        and _read_repo_owner(hashed) == repo_key
+    ):
+        existing_owned = hashed
+    else:
+        existing_owned = None
     reuse_target = False
-    if primary.is_dir() and not primary.is_symlink() and _read_repo_owner(primary) == repo_key:
-        if not args.dry_run and _check_files(primary / DB_NAME):
-            target = primary
+    if existing_owned is not None:
+        if not args.dry_run and _check_files(existing_owned / DB_NAME):
+            target = existing_owned
             reuse_target = True
         else:
             raise ValueError(
-                f"Target ledger directory already exists and belongs to this repository: {primary}. "
-                f"If a previous move was interrupted, verify it or move {primary} aside before retrying."
+                f"Target ledger directory already exists and belongs to this repository: {existing_owned}. "
+                f"If a previous move was interrupted, verify it or move {existing_owned} aside before retrying."
             )
     else:
         target = _central_ledger_path(target_root, repo_top, allow_existing_owner=False)
@@ -5040,23 +5054,32 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
                 try:
                     target_rows = _read_snapshot_events(target, check_integrity=True)
                     src_rows = _read_db_events_from_conn(src_conn)
+                    link_points_here = (
+                        _symlink_points_to(source, target)
+                        or (source != repo_top / SQUAD and _symlink_points_to(repo_top / SQUAD, target))
+                    )
+                    need_recopy = False
                     if target_rows != src_rows:
-                        link_points_here = (
-                            _symlink_points_to(source, target)
-                            or (source != repo_top / SQUAD and _symlink_points_to(repo_top / SQUAD, target))
-                        )
                         if (
                             not link_points_here
                             and len(target_rows) < len(src_rows)
                             and src_rows[:len(target_rows)] == target_rows
                         ):
-                            outdated = _free_sibling_path(target, OUTDATED_SUFFIX)
-                            os.rename(target, outdated)
-                            reuse_target = False
+                            need_recopy = True
                         else:
                             raise ValueError("event rows differ")
                     else:
-                        _compare_tree_with_backup(source, target)
+                        try:
+                            _compare_tree_with_backup(source, target)
+                        except ValueError:
+                            if link_points_here:
+                                raise
+                            # Before source rename, source is authoritative even when only non-event files changed.
+                            need_recopy = True
+                    if need_recopy:
+                        outdated = _free_sibling_path(target, OUTDATED_SUFFIX)
+                        os.rename(target, outdated)
+                        reuse_target = False
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise ValueError(
                         f"Target ledger directory already exists and belongs to this repository: {target} ({exc}). "
@@ -5340,6 +5363,67 @@ def _prepare(args: argparse.Namespace) -> None:
             raise ValueError(NO_MISSION)
 
 
+_MOVE_LOCK_WAIT_S = 5.0
+_COMMAND_LOCK_WAIT_S = 60.0
+
+
+def _ledger_lock_dir(args: argparse.Namespace) -> Path:
+    """Folder containing ``.agent-swarm`` for locking (never follows a symlink at ``--squad-dir``)."""
+    if args.squad_dir is not None:
+        squad = Path(os.path.abspath(args.squad_dir))
+        owner = None if squad.is_symlink() else _read_repo_owner(squad)
+        if owner:
+            return Path(owner)
+        return squad.parent
+    found, local = _search_squad_dir(None)
+    return (found if found is not None else local).parent
+
+
+@contextmanager
+def _project_move_lock(directory: Path, *, exclusive: bool, require_lock: bool, wait_s: float):
+    """Hold a directory ``flock`` (no lock file, non-inheritable) for the duration of a CLI command."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(directory, flags)
+    except OSError as exc:
+        if require_lock:
+            raise ValueError(f"Cannot lock project directory {directory}: {exc}") from exc
+        yield None
+        return
+    try:
+        os.set_inheritable(fd, False)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        deadline = time.monotonic() + max(0.0, wait_s)
+        delay = 0.01
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if exclusive:
+                        raise ValueError(
+                            f"Cannot move ledger in {directory}: another asw command holds the project lock. "
+                            "Wait for running asw commands to finish and close this project's dashboard or watcher, "
+                            "then rerun `asw move-ledger`."
+                        ) from None
+                    raise ValueError(
+                        f"Timed out waiting for a running `asw move-ledger` on {directory}. "
+                        "Wait for the move to finish and rerun the command."
+                    ) from None
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 1.5, 0.05)
+            except OSError as exc:
+                if require_lock:
+                    raise ValueError(f"Cannot lock project directory {directory}: {exc}") from exc
+                yield None
+                return
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     try:
@@ -5347,8 +5431,16 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code or 0)
     try:
-        _prepare(args)
-        return args.handler(args)
+        if args.command in ("install-skills", "scrub"):
+            _prepare(args)
+            return args.handler(args)
+        is_move = args.command == "move-ledger"
+        exclusive = is_move and not args.dry_run
+        wait_s = _MOVE_LOCK_WAIT_S if exclusive else _COMMAND_LOCK_WAIT_S
+        lock_dir = _ledger_lock_dir(args)
+        with _project_move_lock(lock_dir, exclusive=exclusive, require_lock=is_move, wait_s=wait_s):
+            _prepare(args)
+            return args.handler(args)
     except (BudgetExceededError, PremiseStopError) as exc:
         _emit({"ok": False, "error": type(exc).__name__, "message": redact_text(str(exc))})
         return EXIT_GATE_BLOCKED
