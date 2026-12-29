@@ -789,7 +789,9 @@ class TestMoveLedger:
         os.symlink(target.resolve(), squad)
 
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root), "--dry-run")
-        assert code != 0 and "without --dry-run" in out["message"]
+        assert code == 0 and out["already_moved"] is True
+        assert str(squad) in out["message"] and str(target.resolve()) in out["message"] and str(backup) in out["message"]
+        assert "git exclude" in out["message"] and "ledger_root" in out["message"]
 
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
         assert code == 0 and out["recovered"] is True and out["moved"] is False
@@ -798,6 +800,66 @@ class TestMoveLedger:
         assert "/.agent-swarm" in exclude_lines
         assert "/.agent-swarm.before-move" in exclude_lines
         assert cli.read_ledger_root() == target_root.resolve()
+
+    def test_search_squad_dir_stops_at_before_move_outside_git(self, tmp_path, monkeypatch, capsys):
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+        parent = tmp_path / "parent"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        # Parent has a real ledger; child has only .agent-swarm.before-move (no .git anywhere).
+        monkeypatch.chdir(parent)
+        code, _ = _run_asw(capsys, "start", "Parent mission", "--done", "done")
+        assert code == 0
+        parent_events_before = LedgerStore(parent / ".agent-swarm").events(
+            (parent / ".agent-swarm" / "CURRENT").read_text(encoding="utf-8").strip()
+        )
+        (child / ".agent-swarm.before-move").mkdir()
+        monkeypatch.chdir(child)
+        assert cli._search_squad_dir(None) == (None, (child / ".agent-swarm").resolve())
+        code, out = _run_asw(capsys, "start", "Child mission", "--done", "done")
+        assert code != 0 and "Incomplete move detected:" in out["message"]
+        mission_id = (parent / ".agent-swarm" / "CURRENT").read_text(encoding="utf-8").strip()
+        assert len(LedgerStore(parent / ".agent-swarm").events(mission_id)) == len(parent_events_before)
+        target_root = tmp_path / "central"
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and str(child / ".agent-swarm") in out["message"]
+        assert (parent / ".agent-swarm").is_dir() and not (parent / ".agent-swarm").is_symlink()
+
+    def test_move_ledger_dry_run_after_completed_move_and_missing_metadata(self, tmp_path, monkeypatch, capsys):
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = (target_root / "proj").resolve()
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["moved"] is True
+
+        # Completed move: dry-run exits 0, names source, target, backup, and reports nothing pending.
+        for args in (("move-ledger", "--dry-run"), ("move-ledger", "--to", str(target_root), "--dry-run")):
+            code, dry = _run_asw(capsys, *args)
+            assert code == 0 and dry["already_moved"] is True and dry["pending"] == []
+            assert "Incomplete move detected" not in dry["message"]
+            assert "already moved" in dry["message"].lower()
+            assert str(squad) in dry["message"] and str(target) in dry["message"] and str(backup) in dry["message"]
+
+        # Only git exclude missing -> exits 0 and says rerun completes git exclude.
+        exclude = _git_exclude_path(repo)
+        saved_exclude = exclude.read_text(encoding="utf-8")
+        exclude.write_text("", encoding="utf-8")
+        code, dry = _run_asw(capsys, "move-ledger", "--dry-run")
+        assert code == 0 and dry["pending"] == ["git exclude"]
+        assert "git exclude" in dry["message"] and "complete" in dry["message"].lower()
+        exclude.write_text(saved_exclude, encoding="utf-8")
+
+        # Only saved ledger_root missing -> exits 0 and says rerun completes saved ledger_root.
+        cfg = xdg / "agent-swarm" / "config.toml"
+        cfg.unlink()
+        code, dry = _run_asw(capsys, "move-ledger", "--to", str(target_root), "--dry-run")
+        assert code == 0 and dry["pending"] == ["saved ledger_root"]
+        assert "ledger_root" in dry["message"] and "complete" in dry["message"].lower()
 
     def test_dashboard_new_central_project_and_symlink_project(self, tmp_path, monkeypatch):
         import urllib.request

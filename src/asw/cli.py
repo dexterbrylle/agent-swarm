@@ -287,6 +287,8 @@ def _search_squad_dir(start: Path | None) -> tuple[Path | None, Path]:
             break
         if (directory / SQUAD).is_dir():
             return directory / SQUAD, directory / SQUAD
+        if os.path.lexists(directory / f"{SQUAD}{BEFORE_MOVE_SUFFIX}"):
+            return None, directory / SQUAD
         if _is_repository_top(directory):
             return None, directory / SQUAD
     return None, here / SQUAD
@@ -413,18 +415,26 @@ def _central_ledger_path(ledger_root: Path, repo_top: Path, *, allow_existing_ow
     raise ValueError(f"Target ledger directory already exists: {hashed}")
 
 
-def _ensure_git_exclude(repo_top: Path, patterns: tuple[str, ...]) -> None:
-    """Add missing ignore patterns to this repository's ``info/exclude`` file once."""
+def _git_exclude_state(repo_top: Path, patterns: tuple[str, ...]) -> tuple[Path, str, list[str]] | None:
     if not _is_repository_top(repo_top):
-        return
+        return None
     done = _git(repo_top, "rev-parse", "--git-path", "info/exclude", check=False)
     if done.returncode != 0 or not done.stdout.strip():
-        return
+        return None
     raw = Path(done.stdout.strip())
     exclude = raw if raw.is_absolute() else repo_top / raw
     existing = exclude.read_text(encoding="utf-8", errors="replace") if exclude.is_file() else ""
     lines = set(existing.splitlines())
     missing = [p for p in patterns if p not in lines]
+    return exclude, existing, missing
+
+
+def _ensure_git_exclude(repo_top: Path, patterns: tuple[str, ...]) -> None:
+    """Add missing ignore patterns to this repository's ``info/exclude`` file once."""
+    state = _git_exclude_state(repo_top, patterns)
+    if state is None:
+        return
+    exclude, existing, missing = state
     if not missing:
         return
     exclude.parent.mkdir(parents=True, exist_ok=True)
@@ -4943,10 +4953,28 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
             points_here = False
         if points_here:
             if args.dry_run:
-                raise ValueError(
-                    f"Incomplete move detected: {source} already links to {target} and {backup} exists; "
-                    "rerun `asw move-ledger` without --dry-run to finish"
-                )
+                pending: list[str] = []
+                exclude_state = _git_exclude_state(repo_top, (f"/{source.name}", f"/{backup.name}"))
+                if exclude_state is not None and exclude_state[2]:
+                    pending.append("git exclude")
+                if save_root and read_ledger_root(validate_fs=False) != target_root:
+                    pending.append("saved ledger_root")
+                resolved_target = target.resolve()
+                message = f"Ledger is already moved: {source} -> {resolved_target} (backup: {backup})"
+                if pending:
+                    message += f"; rerun `asw move-ledger` without --dry-run to complete {', '.join(pending)}"
+                _emit({
+                    "ok": True,
+                    "moved": False,
+                    "already_moved": True,
+                    "dry_run": True,
+                    "source": source,
+                    "target": resolved_target,
+                    "backup": backup,
+                    "pending": pending,
+                    "message": message,
+                })
+                return EXIT_OK
             saved = _finish_move_metadata(repo_top, source, backup, target, target_root, save_root)
             _emit({
                 "ok": True,

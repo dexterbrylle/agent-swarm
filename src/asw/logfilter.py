@@ -33,8 +33,10 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from asw.redact import (
+    _delete_ranges,
     _multiline_pattern,
     _multiline_patterns,
+    _sequence_ranges,
     _strip_sequences,
     PEM_BEGIN_RE,
     REDACTED_SECRET,
@@ -51,6 +53,7 @@ READ_SIZE = 256 * 1024
 MAX_LINE = 4 * 1024 * 1024
 OVERLAP = 64 * 1024  # longer than any credential, so one that starts before a cut ends before the buffer does
 MAX_WAITING = 1024 * 1024
+MAX_INPUT_BUF = 64 * 1024
 TAIL_WINDOW = 16 * 1024 * 1024
 MAX_SIDECAR = 64 * 1024 * 1024
 MAX_TERMINAL_LOG = MAX_SIDECAR
@@ -454,6 +457,119 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
+class _TerminalSanitizer:
+    """Wrap ``StreamSanitizer`` so known secrets broken across line wraps are redacted before writing."""
+
+    def __init__(self, secrets: tuple[str, ...]) -> None:
+        self._inner = StreamSanitizer(secrets)
+        self._secrets = tuple(s for s in secrets if "\n" not in s and "\r" not in s and len(s) > 1)
+        self._pending = ""
+        self._tail = b""
+
+    def _decode(self, data: bytes, *, final: bool = False) -> str:
+        data = self._tail + data
+        if final:
+            self._tail = b""
+            return data.decode("utf-8", "surrogateescape")
+        cut = len(data)
+        for back in range(1, min(4, len(data)) + 1):
+            byte = data[-back]
+            if byte >= 0xC0:
+                if back < (2 if byte < 0xE0 else 3 if byte < 0xF0 else 4):
+                    cut = len(data) - back
+                break
+            if byte < 0x80:
+                break
+        self._tail = data[cut:]
+        return data[:cut].decode("utf-8", "surrogateescape")
+
+    def _process(self, text: str, *, final: bool = False) -> bytes:
+        text = self._pending + text
+        self._pending = ""
+        if not text:
+            return self._inner.finish() if final else b""
+        if not self._secrets:
+            out = self._inner.feed(text.encode("utf-8", "surrogateescape"))
+            return out + self._inner.finish() if final else out
+        drop = _sequence_ranges(text) if ("\x1b" in text or "\x9b" in text or "\x9d" in text) else []
+        idx = 0
+        while (idx := text.find("\n", idx)) != -1:
+            drop.append((idx - 1, idx + 1) if idx and text[idx - 1] == "\r" else (idx, idx + 1))
+            idx += 1
+        if drop:
+            merged: list[tuple[int, int]] = []
+            for start, end in sorted(drop):
+                if merged and start <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+                else:
+                    merged.append((start, end))
+            joined, original = _delete_ranges(text, merged)
+        else:
+            joined, original = text, None
+        spans: list[tuple[int, int]] = []
+        hold_from = len(joined)
+        for secret in self._secrets:
+            start = joined.find(secret)
+            while start != -1:
+                end = start + len(secret)
+                raw_start = original(start) if original is not None else start
+                raw_end = original(end - 1) + 1 if original is not None else end
+                spans.append((raw_start, raw_end))
+                start = joined.find(secret, start + 1)
+            longest = min(len(secret) - 1, len(joined))
+            if final:
+                for n in range(longest, 5, -1):
+                    if joined.endswith(secret[:n]):
+                        edge_start = len(joined) - n
+                        spans.append((original(edge_start) if original is not None else edge_start, len(text)))
+                        break
+            else:
+                for n in range(longest, 0, -1):
+                    if joined.endswith(secret[:n]):
+                        hold_from = min(hold_from, len(joined) - n)
+                        break
+        if not final:
+            cut = original(hold_from) if (original is not None and hold_from < len(joined)) else (
+                len(text) if hold_from == len(joined) else hold_from
+            )
+            if cut == len(text) and text.endswith("\r"):
+                cut -= 1
+            for s_start, s_end in spans:
+                if s_start < cut < s_end:
+                    cut = s_start
+            if cut < len(text) and len(text) - cut > OVERLAP:
+                if len(joined) - hold_from >= 6:
+                    spans.append((cut, len(text)))
+                cut = len(text)
+            head, self._pending = text[:cut], text[cut:]
+            head_spans = [(a, b) for a, b in spans if b <= cut]
+        else:
+            head, head_spans = text, spans
+        if head_spans:
+            merged_spans: list[tuple[int, int]] = []
+            for start, end in sorted(head_spans):
+                if merged_spans and start <= merged_spans[-1][1]:
+                    merged_spans[-1] = (merged_spans[-1][0], max(end, merged_spans[-1][1]))
+                else:
+                    merged_spans.append((start, end))
+            parts: list[str] = []
+            pos = 0
+            for start, end in merged_spans:
+                parts.append(head[pos:start])
+                parts.append(REDACTED_SECRET)
+                pos = end
+            parts.append(head[pos:])
+            head = "".join(parts)
+        out = self._inner.feed(head.encode("utf-8", "surrogateescape")) if head else b""
+        return out + self._inner.finish() if final else out
+
+    def feed(self, data: bytes) -> bytes:
+        return self._process(self._decode(data))
+
+    def finish(self) -> bytes:
+        return self._process(self._decode(b"", final=True), final=True)
+
+
 class _TerminalLog:
     """Owner-only, size-bounded file keeping the tail of sanitized PTY output."""
 
@@ -530,6 +646,35 @@ def _exit_like_child(code: int) -> int:
     return code
 
 
+def _child_exited(proc: subprocess.Popen[bytes]) -> bool:
+    if proc.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+
+
+def _end_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:  # macOS reports this when only zombies remain
+            break
+        time.sleep(0.01)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def _watch_child(read_fd: int, child_pid: int, close_fds: tuple[int | None, ...]) -> None:
     """In its own session, end ``child_pid``'s process group if the wrapper dies without finishing (e.g. SIGKILL)."""
     os.setsid()
@@ -552,19 +697,6 @@ def _watch_child(read_fd: int, child_pid: int, close_fds: tuple[int | None, ...]
             os._exit(0)
         break
     try:
-        os.killpg(child_pid, signal.SIGTERM)
-    except OSError:
-        os._exit(0)
-    deadline = time.monotonic() + 0.5
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(child_pid, 0)
-        except ProcessLookupError:
-            os._exit(0)
-        except PermissionError:  # macOS reports this when only zombies remain
-            break
-        time.sleep(0.01)
-    try:
         os.killpg(child_pid, signal.SIGKILL)
     except OSError:
         pass
@@ -582,28 +714,32 @@ def _pump_pty(
     wake_fd: int | None = None,
     forward_pending: Callable[[], None] = lambda: None,
 ) -> None:
-    sanitizer = StreamSanitizer(secrets)
+    sanitizer = _TerminalSanitizer(secrets)
     os.set_blocking(master_fd, False)
     stdout_open = True
     open_fds = {master_fd}
+    input_buf = bytearray()
+    master_events = selectors.EVENT_READ
+    stdin_registered = stdin_fd is not None
     if stdin_fd is not None:
         open_fds.add(stdin_fd)
     with selectors.SelectSelector() as selector:
-        for fd in open_fds:
-            selector.register(fd, selectors.EVENT_READ)
+        selector.register(master_fd, master_events)
+        if stdin_fd is not None:
+            selector.register(stdin_fd, selectors.EVENT_READ)
         if wake_fd is not None:
             selector.register(wake_fd, selectors.EVENT_READ)
         deadline: float | None = None
-        while master_fd in open_fds or proc.poll() is None:
+        while master_fd in open_fds or not _child_exited(proc):
             forward_pending()
-            exited = proc.poll() is not None
+            exited = _child_exited(proc)
             if exited and deadline is None:
                 deadline = time.monotonic() + DRAIN_S
             ready = selector.select(0.05 if exited else 0.5)
-            fds = [key.fd for key, _ in ready]
+            events_by_fd = {key.fd: events for key, events in ready}
             if exited and not ready and master_fd in open_fds:
-                fds.append(master_fd)
-            for fd in fds:
+                events_by_fd[master_fd] = selectors.EVENT_READ
+            for fd, events in events_by_fd.items():
                 if fd == wake_fd:
                     try:
                         os.read(wake_fd, 64)
@@ -611,25 +747,48 @@ def _pump_pty(
                         pass
                     forward_pending()
                 elif fd == master_fd:
-                    try:
-                        chunk = os.read(master_fd, READ_SIZE)
-                    except BlockingIOError:
-                        chunk = None
-                    except OSError as exc:
-                        if exc.errno != errno.EIO:
-                            raise
-                        chunk = b""
-                    if chunk:
-                        if stdout_open:
-                            try:
-                                _write_all(stdout_fd, chunk)
-                            except OSError:
-                                stdout_open = False
-                        if log is not None:
-                            log.write(sanitizer.feed(chunk))
-                    elif chunk == b"" or (exited and deadline is not None and time.monotonic() > deadline):
-                        selector.unregister(master_fd)
-                        open_fds.discard(master_fd)
+                    if events & selectors.EVENT_READ:
+                        try:
+                            chunk = os.read(master_fd, READ_SIZE)
+                        except BlockingIOError:
+                            chunk = None
+                        except OSError as exc:
+                            if exc.errno != errno.EIO:
+                                raise
+                            chunk = b""
+                        if chunk:
+                            if stdout_open:
+                                try:
+                                    _write_all(stdout_fd, chunk)
+                                except OSError:
+                                    stdout_open = False
+                            if log is not None:
+                                log.write(sanitizer.feed(chunk))
+                        elif chunk == b"" or (exited and deadline is not None and time.monotonic() > deadline):
+                            selector.unregister(master_fd)
+                            open_fds.discard(master_fd)
+                            input_buf.clear()
+                            if stdin_fd is not None and stdin_fd in open_fds:
+                                if stdin_registered:
+                                    selector.unregister(stdin_fd)
+                                    stdin_registered = False
+                                open_fds.discard(stdin_fd)
+                            continue
+                    if (events & selectors.EVENT_WRITE) and input_buf and master_fd in open_fds:
+                        try:
+                            written = os.write(master_fd, input_buf)
+                        except BlockingIOError:
+                            written = 0
+                        except OSError:
+                            input_buf.clear()
+                            if stdin_fd is not None and stdin_fd in open_fds:
+                                if stdin_registered:
+                                    selector.unregister(stdin_fd)
+                                    stdin_registered = False
+                                open_fds.discard(stdin_fd)
+                            written = 0
+                        if written:
+                            del input_buf[:written]
                 else:
                     try:
                         data = os.read(fd, READ_SIZE)
@@ -639,13 +798,23 @@ def _pump_pty(
                         data = b""
                     if not data:
                         selector.unregister(fd)
+                        stdin_registered = False
                         open_fds.discard(fd)
                         continue
-                    try:
-                        _write_all(master_fd, data)
-                    except OSError:
-                        selector.unregister(fd)
-                        open_fds.discard(fd)
+                    input_buf.extend(data)
+            if master_fd in open_fds:
+                want_master = selectors.EVENT_READ | (selectors.EVENT_WRITE if input_buf else 0)
+                if want_master != master_events:
+                    selector.modify(master_fd, want_master)
+                    master_events = want_master
+            if stdin_fd is not None and stdin_fd in open_fds:
+                want_stdin = len(input_buf) <= MAX_INPUT_BUF
+                if want_stdin and not stdin_registered:
+                    selector.register(stdin_fd, selectors.EVENT_READ)
+                    stdin_registered = True
+                elif not want_stdin and stdin_registered:
+                    selector.unregister(stdin_fd)
+                    stdin_registered = False
             if exited and deadline is not None and time.monotonic() > deadline:
                 break
     if log is not None:
@@ -687,7 +856,7 @@ def pty_main(argv: list[str]) -> int:
                 _copy_winsize(win_source, master_fd)
         while pending_signals:
             number = pending_signals.pop(0)
-            if proc is not None and proc.poll() is None:
+            if proc is not None and not _child_exited(proc):
                 try:
                     os.killpg(proc.pid, number)
                 except OSError:
@@ -736,7 +905,7 @@ def pty_main(argv: list[str]) -> int:
             except OSError as exc:
                 message = f"asw pty: {exc}\n"
                 if log is not None:
-                    sanitizer = StreamSanitizer(secrets)
+                    sanitizer = _TerminalSanitizer(secrets)
                     log.write(sanitizer.feed(message.encode("utf-8", "replace")))
                     log.write(sanitizer.finish())
                 try:
@@ -771,11 +940,13 @@ def pty_main(argv: list[str]) -> int:
                 proc, master_fd, stdin_fd if forward_stdin else None, stdout_fd, log, secrets,
                 wake_fd=wake_r, forward_pending=forward_pending,
             )
-            exit_code = proc.wait()
     finally:
         signal.set_wakeup_fd(-1)
+        if proc is not None and proc.returncode is None:
+            _end_group(proc.pid)
+            exit_code = proc.wait()
         if watch_w is not None:
-            if proc is None or proc.poll() is not None:
+            if proc is None or proc.returncode is not None:
                 try:
                     os.write(watch_w, b"1")
                 except OSError:
