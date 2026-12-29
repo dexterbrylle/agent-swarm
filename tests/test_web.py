@@ -333,7 +333,7 @@ def test_launch_runs_in_project_dir_and_rolls_back_when_every_spawn_fails(tmp_pa
         web_actions.launch(root, plan)
     assert error.value.status == 400
     assert "spawn exploded" in json.dumps(error.value.body)
-    assert [argv[3] for argv, _ in calls] == ["start", "spawn", "reap", "decide"]
+    assert [web_actions._cmd_label(argv) for argv, _ in calls] == ["start", "spawn", "reap", "decide"]
     missions = {argv[argv.index("--mission-id") + 1] for argv, _ in calls}
     assert len(missions) == 1
     mission = missions.pop()
@@ -341,7 +341,8 @@ def test_launch_runs_in_project_dir_and_rolls_back_when_every_spawn_fails(tmp_pa
         assert argv[argv.index("--squad-dir") + 1] == str(root)
     assert cli.read_current(root) is None
     assert not (home / ".local" / "share" / "agent-swarm" / "worktrees" / mission / "base").exists()
-    assert web_actions._command(root, "m1", "start", "--done=x")[3:] == [
+    assert web_actions._command(root, "m1", "start", "--done=x")[1:4] == ["-P", "-m", "asw.cli"]
+    assert web_actions._command(root, "m1", "start", "--done=x")[4:] == [
         "start", "--squad-dir", str(root), "--mission-id", "m1", "--done=x"
     ]
     cwd_file = tmp_path / "cwd.txt"

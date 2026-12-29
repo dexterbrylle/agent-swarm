@@ -272,7 +272,7 @@ def test_cli_has_no_checkout_relative_lookups_or_pythonpath_injection():
 
 def test_launcher_runs_watch_with_the_current_interpreter_only(tmp_path):
     plan = cli.build_launch_plan(None, None, ".agent-swarm", tmp_path)
-    assert plan["watch_argv"] == [sys.executable, "-m", "asw.cli", "watch", "--render-tui",
+    assert plan["watch_argv"] == [sys.executable, "-P", "-m", "asw.cli", "watch", "--render-tui",
                                   "--squad-dir", str((tmp_path / ".agent-swarm").resolve())]
 
 
@@ -488,5 +488,5 @@ def test_installed_wheel_runs_a_mission_without_the_checkout(wheel_env, tmp_path
     launch = subprocess.run([str(root / "venv" / "bin" / "agent-swarm"), "--dry-run"], cwd=project, env=env,
                             capture_output=True, text=True, timeout=60)
     plan = json.loads(launch.stdout)
-    assert plan["watch_argv"][:3] == [str(root / "venv" / "bin" / "python"), "-m", "asw.cli"]
+    assert plan["watch_argv"][:4] == [str(root / "venv" / "bin" / "python"), "-P", "-m", "asw.cli"]
     assert "PYTHONPATH" not in " ".join(plan["watch_argv"])

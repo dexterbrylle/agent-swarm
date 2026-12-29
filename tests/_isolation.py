@@ -18,6 +18,10 @@ def git_ceiling(tmp_path_factory):
     xdg_dir.mkdir(exist_ok=True)
     previous_xdg = os.environ.get("XDG_CONFIG_HOME")
     os.environ["XDG_CONFIG_HOME"] = str(xdg_dir.resolve())
+    previous_dash = os.environ.get("ASW_NO_DASHBOARD")
+    os.environ["ASW_NO_DASHBOARD"] = "1"
+    previous_browser = os.environ.get("BROWSER")
+    os.environ["BROWSER"] = "true"
     yield
     if previous is None:
         os.environ.pop("GIT_CEILING_DIRECTORIES", None)
@@ -27,3 +31,11 @@ def git_ceiling(tmp_path_factory):
         os.environ.pop("XDG_CONFIG_HOME", None)
     else:
         os.environ["XDG_CONFIG_HOME"] = previous_xdg
+    if previous_dash is None:
+        os.environ.pop("ASW_NO_DASHBOARD", None)
+    else:
+        os.environ["ASW_NO_DASHBOARD"] = previous_dash
+    if previous_browser is None:
+        os.environ.pop("BROWSER", None)
+    else:
+        os.environ["BROWSER"] = previous_browser

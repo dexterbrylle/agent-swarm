@@ -416,8 +416,9 @@ def test_lead_launch_start_failure_uses_long_timeout_and_aborts(tmp_path, monkey
     real_run = web_actions._run
 
     def fail_start(argv, timeout=60):
-        seen_timeouts.append((argv[3], timeout))
-        if argv[3] == "start":
+        label = web_actions._cmd_label(argv)
+        seen_timeouts.append((label, timeout))
+        if label == "start":
             # Record mission in ledger before start fails to verify abort + decision run.
             real_run(argv, timeout=timeout)
             raise ValueError("asw start timed out after 240s; the process group was stopped.")

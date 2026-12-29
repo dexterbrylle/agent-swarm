@@ -22,7 +22,7 @@ from asw.fsutil import open_private_exclusive, private_mkdir, write_private_text
 from asw.logfilter import start_filtered
 from asw.policy import env_policy_from_config, worker_env
 from asw.redact import redact_text, sensitive_env_values
-from asw.resources import stable_path
+from asw.resources import safe_python_env, stable_path
 from asw.store import DB_NAME, utc_now, validate_mission_id
 
 LEAD_PROVIDERS = {"claude": "anthropic", "codex": "openai", "agy": "google", "pi": "pi"}
@@ -132,10 +132,10 @@ _COMMAND_RULES: dict[str, tuple[frozenset[str], frozenset[str], tuple[int, ...]]
     "collect": (
         frozenset({
             "--squad-dir", "--mission-id", "--wall-timeout", "--stall",
-            "--poll-interval", "--fail",
+            "--poll-interval", "--fail", "--timeout",
         }),
-        frozenset({"--no-block"}),
-        (1,),
+        frozenset({"--no-block", "--any"}),
+        (0, 1),
     ),
     "status": (
         frozenset({"--squad-dir", "--mission-id", "--spill-dir"}),
@@ -205,7 +205,7 @@ def _config_for(root: Path) -> dict[str, Any]:
 
 
 def _default_command(root: Path, mission: str, command: str, *args: str) -> list[str]:
-    return [stable_path(sys.executable), "-m", "asw.cli", command, "--squad-dir", str(root), "--mission-id", mission, *args]
+    return [stable_path(sys.executable), "-P", "-m", "asw.cli", command, "--squad-dir", str(root), "--mission-id", mission, *args]
 
 
 def start_args(
@@ -346,6 +346,8 @@ def check_lead_command(
     roles: list[str] = []
     results: list[str] = []
     positionals: list[str] = []
+    used_flags: set[str] = set()
+    used_opts: set[str] = set()
 
     i = 2
     end_opts = False
@@ -360,10 +362,12 @@ def check_lead_command(
             if opt in flag_opts:
                 if has_eq:
                     return False, f"Option `{opt}` does not take a value."
+                used_flags.add(opt)
                 i += 1
                 continue
             if opt not in value_opts:
                 return False, f"Option `{opt}` is not allowed for `asw {subcommand}`."
+            used_opts.add(opt)
             if has_eq:
                 val = eq_val
             else:
@@ -393,6 +397,11 @@ def check_lead_command(
         return False, f"Every lead command must pass `--mission-id {mission}`."
     if len(positionals) not in pos_counts:
         return False, f"Unexpected argument count for `asw {subcommand}`."
+    if subcommand == "collect":
+        if "--any" in used_flags and (positionals or "--fail" in used_opts or "--no-block" in used_flags):
+            return False, "`asw collect --any` cannot be combined with a role, `--fail`, or `--no-block`."
+        if "--any" not in used_flags and (len(positionals) != 1 or "--timeout" in used_opts):
+            return False, "`asw collect` needs one role unless `--any` is given (and `--timeout` requires `--any`)."
     if subcommand == "reap" and (not roles or any(not r.strip() for r in roles)):
         return False, "`asw reap` requires `--role`."
     if subcommand == "decide" and any(
@@ -530,7 +539,7 @@ def _start_collector(
 ) -> subprocess.Popen[Any]:
     cmd = (command_fn or _default_command)(root, mission, "collect", role)
     collector = subprocess.Popen(
-        cmd, cwd=_project_dir(root), start_new_session=True,
+        cmd, cwd=_project_dir(root), env=safe_python_env(), start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     threading.Thread(target=collector.wait, daemon=True).start()
@@ -784,6 +793,7 @@ def _launch_lead(
         stdin_file = open(stdin_path, "rb")
         env = worker_env(lead, env_policy=env_policy)
         env["ASW_SPAWN_TOKEN"] = token
+        env["ASW_NO_DASHBOARD"] = "1"
         env["PATH"] = str(wrapper_dir) + os.pathsep + env.get("PATH", os.defpath)
 
         def record_lead(started: subprocess.Popen[Any]) -> None:

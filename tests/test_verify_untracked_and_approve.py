@@ -330,3 +330,27 @@ def test_approve_strict_before_allows_untracked_after_and_cleans_only_managed(tm
         "claim_commands": {"c1": '[ "$(basename "$PWD")" = base ] || echo dirty > app.txt; test -f feature.txt'},
     })
     assert code_t == 409, body_t
+
+
+def test_batch_verify_does_not_verify_from_other_claims_untracked_file(tmp_path):
+    from asw.schema import ClaimVerdict
+    from asw.verify import DIRTY_REFUSAL, replay_claims_parallel
+
+    ctx = _setup_verify_mission(tmp_path, managed_base=True, head_managed=True)
+    # Run sequentially (max_workers=1) so c1 deterministically leaves poison.tmp before c2 runs,
+    # with no timing dependency. c2 passes only if it sees c1's untracked file in the head checkout.
+    tasks = [
+        {
+            "claim_id": "c1", "role": "worker",
+            "command": '[ "$(basename "$PWD")" = base ] || echo ok > poison.tmp; test -f feature.txt',
+            "base_dir": ctx["base_dir"], "head_dir": ctx["head_dir"],
+        },
+        {
+            "claim_id": "c2", "role": "worker",
+            "command": "test -f poison.tmp",
+            "base_dir": ctx["base_dir"], "head_dir": ctx["head_dir"],
+        },
+    ]
+    replays = replay_claims_parallel(tasks, max_workers=1)
+    assert [r.verdict for r in replays] == [ClaimVerdict.VERIFIED, ClaimVerdict.NOT_VERIFIED], replays
+    assert DIRTY_REFUSAL in replays[1].reason and "poison.tmp" in replays[1].reason, replays[1]

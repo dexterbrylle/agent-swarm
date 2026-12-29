@@ -508,3 +508,234 @@ def test_spawn_blocks_before_move_sibling_via_link_base_repo_and_work_dir(tmp_pa
     guard_3 = central_3 / "m1" / "guards" / rec_3.spawn_token / "coder"
     roots_3 = set(json.loads((guard_3 / "policy.json").read_text())["blocked_roots"])
     assert str(before_3.resolve()) in roots_3
+
+
+def test_guard_identity_rule_for_claude_and_pi_without_firmlink(tmp_path):
+    layout = _layout(tmp_path)
+    claude_artifact = _compile(layout, tmp_path / "guard-claude", harness="claude")
+    pi_artifact = _compile(layout, tmp_path / "guard-pi", harness="pi")
+    alias_prefix = str(tmp_path / "virtual-firmlink-root")
+    real_prefix = str(layout["real_ledger"].parent.resolve())
+
+    def _run_with_alias(hook_path: Path, tool: str, tool_input: dict, *, stat_error: bool = False):
+        wrapper = (
+            "import io, json, os, runpy, sys\n"
+            f"alias_p = {alias_prefix!r}\n"
+            f"real_p = {real_prefix!r}\n"
+            f"stat_error = {stat_error!r}\n"
+            "orig_stat = os.stat\n"
+            "def fake_stat(p, *a, **kw):\n"
+            "    if stat_error:\n"
+            "        raise PermissionError('stat boom')\n"
+            "    s = os.fspath(p)\n"
+            "    if s == alias_p or s.startswith(alias_p + os.sep):\n"
+            "        s = real_p + s[len(alias_p):]\n"
+            "    return orig_stat(s, *a, **kw)\n"
+            "os.stat = fake_stat\n"
+            f"sys.argv = [{str(hook_path)!r}]\n"
+            f"sys.stdin = io.StringIO({json.dumps({'tool_name': tool, 'tool_input': tool_input})!r})\n"
+            f"runpy.run_path({str(hook_path)!r}, run_name='__main__')\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-I", "-c", wrapper],
+            text=True, capture_output=True, timeout=10, env=layout["env"], cwd=layout["repo"],
+        )
+
+    alias_ledger = f"{alias_prefix}/{layout['real_ledger'].name}"
+    alias_secret = f"{alias_ledger}/m1/results/other.json"
+    alias_missing = f"{alias_ledger}/m1/results/does-not-exist.json"
+    alias_brief = f"{alias_ledger}/m1/briefs/coder.md"
+    alias_own_tmp = f"{alias_ledger}/m1/tmp/coder/new.txt"
+    alias_other_tmp = f"{alias_ledger}/m1/tmp/other/scratch.txt"
+
+    for hook_path, tool_map in (
+        (claude_artifact.hook_path, {"read": "Read", "write": "Write", "grep": "Grep", "glob": "Glob", "bash": "Bash"}),
+        (pi_artifact.hook_path.with_name("pre_tool_use.py"), {"read": "read", "write": "write", "grep": "grep", "glob": "find", "bash": "bash"}),
+    ):
+        assert _run_with_alias(hook_path, tool_map["read"], {"file_path": alias_secret}).returncode == 2
+        assert _run_with_alias(hook_path, tool_map["write"], {"file_path": alias_missing, "content": "x"}).returncode == 2
+        assert _run_with_alias(hook_path, tool_map["read"], {"file_path": alias_other_tmp}).returncode == 2
+        assert _run_with_alias(hook_path, tool_map["bash"], {"command": f"cat {alias_secret}"}).returncode == 2
+        # Exceptions keep working for both spellings.
+        assert _run_with_alias(hook_path, tool_map["read"], {"file_path": alias_brief}).returncode == 0
+        assert _run_with_alias(hook_path, tool_map["write"], {"file_path": alias_own_tmp, "content": "ok"}).returncode == 0
+        # Search folder containing blocked root via alias.
+        glob_res = _run_with_alias(hook_path, tool_map["glob"], {"path": alias_prefix, "pattern": "**/*.py"})
+        assert glob_res.returncode == 2
+        grep_res = _run_with_alias(hook_path, tool_map["grep"], {"path": alias_prefix, "pattern": "SECRET"})
+        assert grep_res.returncode == 0
+        updated = json.loads(grep_res.stdout)["hookSpecificOutput"]["updatedInput"]
+        assert layout["real_ledger"].name in updated["glob"]
+        assert layout["bundle"].name in updated["glob"]
+        # Stat error must block, not allow.
+        err_res = _run_with_alias(hook_path, tool_map["read"], {"file_path": str(layout["repo"] / "src" / "app.py")}, stat_error=True)
+        assert err_res.returncode == 2
+
+    # Also verify real hardlink identity through the unmodified generated Pi guard.mjs (works on Linux too).
+    node = shutil.which("node")
+    if node:
+        secret = layout["real_ledger"] / "m1" / "results" / "other.json"
+        hardlink_secret = layout["repo"] / "src" / "hardlinked_secret.json"
+        os.link(secret, hardlink_secret)
+        pi_file_policy = build_worker_policy(
+            "coder", "codebase_write", "pi", "deepseek-v4",
+            worktree_path=layout["repo"],
+            allowed_tools=["Read", "Glob", "Grep", "LS", "Edit", "Write", "Bash"],
+        )
+        pi_file_artifact = compile_harness_guard(
+            pi_file_policy, tmp_path / "guard-pi-file",
+            blocked_roots=[secret],
+            allowed_dirs=[layout["repo"]],
+            work_dir=layout["repo"],
+        )
+        extension = pi_file_artifact.hook_path
+        script = (
+            "import fs from 'node:fs';\n"
+            "const mod = await import(process.argv[1]);\n"
+            "let handler;\n"
+            "mod.default({ on: (name, fn) => { if (name === 'tool_call') handler = fn; } });\n"
+            "const cases = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "const out = cases.map(([toolName, input]) => {\n"
+            "  const res = handler({ toolName, input });\n"
+            "  return { blocked: Boolean(res?.block), reason: res?.reason || '', input };\n"
+            "});\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        cases = [
+            ("read", {"file_path": str(hardlink_secret)}),
+            ("read", {"file_path": str(layout["repo"] / "src" / "app.py")}),
+        ]
+        out = subprocess.run(
+            [node, "--input-type=module", "-e", script, str(extension)],
+            input=json.dumps(cases), text=True, capture_output=True, check=True, timeout=15, env=layout["env"],
+        )
+        results = json.loads(out.stdout)
+        assert [r["blocked"] for r in results] == [True, False], results
+
+
+def test_guard_allowlist_stat_error_falls_back_to_text(tmp_path):
+    import unittest.mock as mock
+
+    layout = _layout(tmp_path)
+    claude_artifact = _compile(layout, tmp_path / "guard-claude", harness="claude")
+    pi_artifact = _compile(layout, tmp_path / "guard-pi", harness="pi")
+    extra_allowed_file = layout["real_ledger"] / "m1" / "briefs" / "extra.md"
+    extra_allowed_file.write_text("extra")
+
+    # Direct check against generated hook code: stat errors on allowed entries omit only their identity.
+    hook_ns: dict = {}
+    hook_src = claude_artifact.hook_path.read_text(encoding="utf-8").rsplit("\ntry:\n", 1)[0]
+    exec(compile(hook_src, str(claude_artifact.hook_path), "exec"), hook_ns)
+    roots = [str(layout["real_ledger"]), str(layout["bundle"])]
+    allowed_files = [str(layout["brief"]), str(extra_allowed_file)]
+    allowed_dirs = [str(layout["own_tmp"]), str(layout["repo"])]
+    ci_map = {r: False for r in roots}
+    real_stat = os.stat
+
+    def fail_allowlist_stat(p, *a, **kw):
+        s = os.fspath(p)
+        if s in (str(layout["brief"]), str(extra_allowed_file), str(layout["own_tmp"])):
+            raise PermissionError("allowlist stat boom")
+        return real_stat(p, *a, **kw)
+
+    with mock.patch("os.stat", side_effect=fail_allowlist_stat):
+        id_info = hook_ns["build_id_info"](roots, allowed_files, allowed_dirs)
+    assert id_info["allowed_file_ids"] == set()
+    assert id_info["allowed_dir_ids"][str(layout["own_tmp"])] is None
+    assert not hook_ns["is_path_blocked"](str(layout["brief"]), roots, allowed_files, allowed_dirs, ci_map, id_info)
+    assert not hook_ns["is_path_blocked"](str(layout["own_tmp"] / "new.txt"), roots, allowed_files, allowed_dirs, ci_map, id_info)
+    assert hook_ns["is_path_blocked"](str(layout["real_ledger"] / "m1" / "results" / "other.json"), roots, allowed_files, allowed_dirs, ci_map, id_info)
+
+    def _run_failing_stat(hook_path: Path, tool: str, tool_input: dict, fail_paths: list[str]):
+        wrapper = (
+            "import io, json, os, runpy, sys\n"
+            f"fail_paths = set({fail_paths!r})\n"
+            "orig_stat = os.stat\n"
+            "def fake_stat(p, *a, **kw):\n"
+            "    s = os.fspath(p)\n"
+            "    if s in fail_paths:\n"
+            "        raise PermissionError('stat boom')\n"
+            "    return orig_stat(p, *a, **kw)\n"
+            "os.stat = fake_stat\n"
+            f"sys.argv = [{str(hook_path)!r}]\n"
+            f"sys.stdin = io.StringIO({json.dumps({'tool_name': tool, 'tool_input': tool_input})!r})\n"
+            f"runpy.run_path({str(hook_path)!r}, run_name='__main__')\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-I", "-c", wrapper],
+            text=True, capture_output=True, timeout=10, env=layout["env"], cwd=layout["repo"],
+        )
+
+    app_py = str(layout["repo"] / "src" / "app.py")
+    secret = str(layout["real_ledger"] / "m1" / "results" / "other.json")
+    for hook_path, read_tool in (
+        (claude_artifact.hook_path, "Read"),
+        (pi_artifact.hook_path.with_name("pre_tool_use.py"), "read"),
+    ):
+        # Stat error on allowed file or allowed dir must not block unrelated files.
+        allow_fail = [str(layout["brief"]), str(layout["link_brief"]), str(layout["own_tmp"]), str(layout["link_tmp"])]
+        assert _run_failing_stat(hook_path, read_tool, {"file_path": app_py}, allow_fail).returncode == 0
+        assert _run_failing_stat(hook_path, read_tool, {"file_path": secret}, allow_fail).returncode == 2
+        # Stat error on a blocked root or on the requested path must still block.
+        assert _run_failing_stat(hook_path, read_tool, {"file_path": app_py}, [str(layout["bundle"])]).returncode == 2
+        assert _run_failing_stat(hook_path, read_tool, {"file_path": app_py}, [app_py]).returncode == 2
+
+
+@pytest.mark.skipif(not Path("/System/Volumes/Data").is_dir(), reason="no macOS Data volume firmlink")
+def test_guard_macos_system_volumes_data_firmlink_claude_and_pi(tmp_path):
+    layout = _layout(tmp_path)
+    real_parent = str(layout["real_ledger"].parent.resolve())
+    alias_parent = "/System/Volumes/Data" + real_parent
+    if not os.path.exists(alias_parent) or not os.path.samefile(real_parent, alias_parent):
+        pytest.skip("tmp_path is not aliased under /System/Volumes/Data")
+
+    claude_artifact = _compile(layout, tmp_path / "guard-claude", harness="claude")
+    pi_artifact = _compile(layout, tmp_path / "guard-pi", harness="pi")
+    alias_ledger = f"{alias_parent}/{layout['real_ledger'].name}"
+    alias_secret = f"{alias_ledger}/m1/results/other.json"
+    alias_missing = f"{alias_ledger}/m1/results/new.json"
+    alias_brief = f"{alias_ledger}/m1/briefs/coder.md"
+    alias_own_tmp = f"{alias_ledger}/m1/tmp/coder/new.txt"
+
+    # Claude hook
+    assert _run_hook(claude_artifact.hook_path, "Read", {"file_path": alias_secret}, env=layout["env"]).returncode == 2
+    assert _run_hook(claude_artifact.hook_path, "Write", {"file_path": alias_missing, "content": "x"}, env=layout["env"]).returncode == 2
+    assert _run_hook(claude_artifact.hook_path, "Read", {"file_path": alias_brief}, env=layout["env"]).returncode == 0
+    assert _run_hook(claude_artifact.hook_path, "Write", {"file_path": alias_own_tmp, "content": "ok"}, env=layout["env"]).returncode == 0
+    assert _run_hook(claude_artifact.hook_path, "Glob", {"path": alias_parent, "pattern": "**/*.py"}, env=layout["env"]).returncode == 2
+    grep_res = _run_hook(claude_artifact.hook_path, "Grep", {"path": alias_parent, "pattern": "SECRET"}, env=layout["env"])
+    assert grep_res.returncode == 0
+    updated = json.loads(grep_res.stdout)["hookSpecificOutput"]["updatedInput"]
+    assert layout["real_ledger"].name in updated["glob"]
+
+    # Pi guard.mjs
+    node = shutil.which("node")
+    if node:
+        extension = pi_artifact.hook_path
+        script = (
+            "import fs from 'node:fs';\n"
+            "const mod = await import(process.argv[1]);\n"
+            "let handler;\n"
+            "mod.default({ on: (name, fn) => { if (name === 'tool_call') handler = fn; } });\n"
+            "const cases = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "const out = cases.map(([toolName, input]) => {\n"
+            "  const res = handler({ toolName, input });\n"
+            "  return { blocked: Boolean(res?.block), reason: res?.reason || '', input };\n"
+            "});\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        cases = [
+            ("read", {"file_path": alias_secret}),
+            ("write", {"file_path": alias_missing, "content": "x"}),
+            ("read", {"file_path": alias_brief}),
+            ("write", {"file_path": alias_own_tmp, "content": "ok"}),
+            ("find", {"path": alias_parent, "pattern": "**/*.py"}),
+            ("grep", {"path": alias_parent, "pattern": "SECRET"}),
+        ]
+        out = subprocess.run(
+            [node, "--input-type=module", "-e", script, str(extension)],
+            input=json.dumps(cases), text=True, capture_output=True, check=True, timeout=15, env=layout["env"],
+        )
+        results = json.loads(out.stdout)
+        assert [r["blocked"] for r in results] == [True, True, False, False, True, False], results
+        assert layout["real_ledger"].name in results[5]["input"]["glob"]

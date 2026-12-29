@@ -799,7 +799,11 @@ def test_failed_runs_still_count_toward_max_usd(mission, tmp_path, capsys):
     assert run_json(capsys, "start", "--amend", *flags, *config, "--max-usd", "1.0")[0] == 0
     run_worker(store, flags, capsys, tmp_path, envelope("claude", worker_json(**SPOOF)))
     assert run_json(capsys, "collect", *flags, "scout", "--fail", "bad output")[0] == 0
-    assert store.events("m1")[-1].payload == {"reason": "bad output", "tokens_used": 2000, "cost_usd": 1.25}
+    payload = store.events("m1")[-1].payload
+    assert isinstance(payload.get("ended_at"), str) and payload["ended_at"].endswith("Z")
+    assert {k: v for k, v in payload.items() if k != "ended_at"} == {
+        "reason": "bad output", "tokens_used": 2000, "cost_usd": 1.25,
+    }
     code, out = run_json(capsys, *spawn_args(flags, tmp_path, "pass", role="second"))
     assert code == 1 and out["error"] == "BudgetExceededError"
 
@@ -808,7 +812,9 @@ def test_a_failure_without_output_records_only_its_reason(mission, tmp_path, cap
     store, flags = mission
     run_worker(store, flags, capsys, tmp_path, "nothing useful")
     assert run_json(capsys, "collect", *flags, "scout", "--fail", "x")[0] == 0
-    assert store.events("m1")[-1].payload == {"reason": "x"}
+    payload = store.events("m1")[-1].payload
+    assert isinstance(payload.get("ended_at"), str) and payload["ended_at"].endswith("Z")
+    assert {k: v for k, v in payload.items() if k != "ended_at"} == {"reason": "x"}
 
 
 def test_collect_worker_result_reads_the_ledgered_log(mission, tmp_path, capsys):

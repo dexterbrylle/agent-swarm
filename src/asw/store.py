@@ -46,6 +46,7 @@ from asw.schema import (
 )
 
 DB_NAME = "ledger.db"
+BEFORE_MOVE_SUFFIX = ".before-move"
 FINISHED_STATUS = "FINISHED"
 
 ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -838,6 +839,14 @@ def malformed_spend_count(events: Iterable[LedgerEvent]) -> int:
     return bad
 
 
+def _legacy_zero_unreported(payload: Any) -> bool:
+    return (
+        isinstance(payload, dict)
+        and payload.get("harness") in ("codex", "agy")
+        and payload.get("null_unreported_cost") is not True
+    )
+
+
 def effective_spend_by_launch(
     events: Iterable[LedgerEvent],
 ) -> dict[tuple[str | None, Any], tuple[float | None, int]]:
@@ -847,17 +856,17 @@ def effective_spend_by_launch(
     followed by a completion of the same launch reads the same log, so both carry the same
     figures: the larger of the launch's terminal events stands. A terminal event with no launch
     before it is its own launch. Raw events are untouched; this is a view of them. A missing
-    cost stays ``None``; legacy codex/agy zero cost with tokens is treated as not reported.
+    cost stays ``None``; legacy codex/agy launches without ``null_unreported_cost`` treat zero
+    cost with tokens as not reported.
     """
     launches: dict[tuple[str | None, Any], tuple[float | None, int]] = {}
     current: dict[str | None, Any] = {}
-    harnesses: dict[str | None, str | None] = {}
-    launch_harness: dict[tuple[str | None, Any], str | None] = {}
+    legacy: dict[str | None, bool] = {}
+    launch_legacy: dict[tuple[str | None, Any], bool] = {}
     for event in sorted(events, key=lambda e: e.seq):
         if event.event_type is EventType.WORKER_SPAWNING:
             current[event.role] = event.seq
-            payload = event.payload if isinstance(event.payload, dict) else {}
-            harnesses[event.role] = payload.get("harness") if isinstance(payload.get("harness"), str) else None
+            legacy[event.role] = _legacy_zero_unreported(event.payload)
             continue
         if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP):
             continue
@@ -875,8 +884,10 @@ def effective_spend_by_launch(
             reported = [c for c in (prior[0], cost) if c is not None]
             merged_cost = max(reported) if reported else None
             merged_tokens = max(prior[1], tokens)
-        harness = launch_harness.setdefault(key, harnesses.get(event.role) if event.role in current else None)
-        if merged_cost == 0.0 and merged_tokens > 0 and harness in ("codex", "agy"):
+        is_legacy = launch_legacy.setdefault(
+            key, legacy.get(event.role, False) if event.role in current else False,
+        )
+        if merged_cost == 0.0 and merged_tokens > 0 and is_legacy:
             merged_cost = None
         launches[key] = (merged_cost, merged_tokens)
     return launches
@@ -930,11 +941,10 @@ def raw_spend_detail(events: Iterable[LedgerEvent]) -> tuple[float | None, int, 
     """Raw dated terminal ``(cost_usd, tokens, cost_incomplete)`` before launch reconciliation."""
     costs: list[float | None] = []
     tokens = 0
-    harnesses: dict[str | None, str | None] = {}
+    legacy: dict[str | None, bool] = {}
     for event in sorted(events, key=lambda e: e.seq):
         if event.event_type is EventType.WORKER_SPAWNING:
-            payload = event.payload if isinstance(event.payload, dict) else {}
-            harnesses[event.role] = payload.get("harness") if isinstance(payload.get("harness"), str) else None
+            legacy[event.role] = _legacy_zero_unreported(event.payload)
             continue
         if event.event_type not in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP) or event_time(event) is None:
             continue
@@ -942,7 +952,7 @@ def raw_spend_detail(events: Iterable[LedgerEvent]) -> tuple[float | None, int, 
         if event.event_type is EventType.WORKER_REAP and not _has_spend_fields(data):
             continue
         cost, count, _ = _parse_spend_fields(data if isinstance(data, dict) else {})
-        if cost == 0.0 and count > 0 and harnesses.get(event.role) in ("codex", "agy"):
+        if cost == 0.0 and count > 0 and legacy.get(event.role, False):
             cost = None
         costs.append(cost)
         tokens += count

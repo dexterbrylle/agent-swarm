@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import webbrowser
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from functools import cache
@@ -54,6 +55,7 @@ from asw.redact import (
     command_has_secret,
     redact_data,
     redact_output,
+    redact_screen,
     redact_text,
     refuse_secret,
     refuse_secret_command,
@@ -72,9 +74,15 @@ from asw.schema import (
 )
 from asw.spawn import (
     BudgetExceededError,
+    GroupOwnership,
+    LiveUsageCache,
     PremiseStopError,
+    SCREEN_LINES,
+    SCREEN_POLL_S,
     SpawnRecord,
+    WaitOutcome,
     _check_spawnable,
+    _log_signature,
     _spend,
     check_g1_liveness,
     codex_capture_path_for,
@@ -83,14 +91,17 @@ from asw.spawn import (
     discard_launch_capture,
     discard_mission_terminals,
     end_processes,
+    group_ownership,
     host_usage,
     live_processes,
     mission_state,
     model_effort_flags,
     owns_group,
     reap_worker,
+    record_labels,
     recorded_processes,
     spawn_worker,
+    stop_worker,
     terminate_losers,
     uses_herdr,
     validate_budget,
@@ -98,6 +109,7 @@ from asw.spawn import (
     worker_exited,
 )
 from asw.store import (
+    BEFORE_MOVE_SUFFIX,
     DB_NAME,
     LedgerStore,
     _check_files,
@@ -240,7 +252,6 @@ def _pin_bundle(tx: Any, mission_id: str, digest: str) -> str:
 SQUAD = ".agent-swarm"
 CURRENT = "current"
 REPO_OWNER_FILE = ".asw-repo"
-BEFORE_MOVE_SUFFIX = ".before-move"
 NO_MISSION = "No active mission: run asw start"
 HELD_OUT_PLACEHOLDER = "[held-out bundle]"
 RESERVED_WORKTREE_ROLES = frozenset({"base"})  # <worktree_root>/<mission>/base is the base worktree
@@ -432,8 +443,35 @@ def _check_link_slot(squad: Path, link: Path) -> None:
         raise ValueError(f"Refusing to replace existing path: {link}")
 
 
+def _refuse_if_before_move_exists(squad: Path, link: Path | None = None) -> None:
+    """Refuse to start a new empty ledger beside a ``.before-move`` backup from an interrupted move."""
+    for candidate in (link, squad):
+        if candidate is None:
+            continue
+        backup = candidate.parent / f"{candidate.name}{BEFORE_MOVE_SUFFIX}"
+        if not os.path.lexists(backup):
+            continue
+        if not os.path.lexists(candidate) or (
+            candidate.is_symlink() and not _check_files(candidate / DB_NAME)
+        ):
+            raise ValueError(
+                f"Incomplete move detected: {candidate} is missing and {backup} exists; "
+                "rerun `asw move-ledger --to ROOT` instead of starting a new ledger"
+            )
+
+
+def _symlink_points_to(link: Path, target: Path) -> bool:
+    if not link.is_symlink():
+        return False
+    try:
+        return link.resolve(strict=False) == target.resolve(strict=False)
+    except OSError:
+        return False
+
+
 def _prepare_central_squad(squad: Path, link: Path) -> None:
     """Create the central ledger folder (0700) and record its owning repository."""
+    _refuse_if_before_move_exists(squad, link)
     _check_link_slot(squad, link)
     assert_local_filesystem(squad)
     repo_key = str(link.parent.resolve())
@@ -731,11 +769,28 @@ def _lock_bundle(paths: list[str], root: Path, bundle_dir: Path) -> tuple[OwnedD
 
 
 def _ensure_squad(squad_dir: str | Path) -> LedgerStore:
+    _refuse_if_before_move_exists(Path(squad_dir))
     store = LedgerStore.init(squad_dir)
     ignore = Path(squad_dir) / ".gitignore"
     if not ignore.exists():  # keep the ledger out of `git status` and out of G3's head listing
         write_private_text(ignore, "*\n")
     return store
+
+
+def _open_dashboard(squad: Path) -> dict[str, Any]:
+    try:
+        from asw.web import ensure_dashboard
+
+        info = ensure_dashboard(squad)
+        url = info["url"]
+        ci = bool(os.environ.get("CI"))
+        if not (ci or os.environ.get("SSH_CONNECTION")):
+            webbrowser.open(url)
+        if ci:
+            url = url.partition("#")[0]
+        return {"url": url, "started": bool(info["started"])}
+    except Exception as exc:
+        return {"error": redact_text(str(exc))}
 
 
 def cmd_start(args: argparse.Namespace) -> int:
@@ -762,6 +817,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     squad = Path(args.squad_dir)
     squad_link_raw = getattr(args, "squad_link", None)
     squad_link = Path(squad_link_raw) if squad_link_raw else None
+    _refuse_if_before_move_exists(squad, squad_link)
     if squad_link is not None:
         _check_link_slot(squad, squad_link)
         assert_local_filesystem(squad)
@@ -866,8 +922,17 @@ def cmd_start(args: argparse.Namespace) -> int:
         _roll_back(store, mission_id, bundle, base, base_repo)
         raise
     _write_current(squad, mission_id)
-    _emit({"ok": True, "mission_id": mission_id, "squad_dir": squad.resolve(), "ledger": store.db_path.resolve(),
-           "defaults": defaults, **({BUNDLE_PIN: pin} if pin else {})})
+    runtime = config.get("runtime", {})
+    open_dashboard = runtime.get("open_dashboard", True) if isinstance(runtime, dict) else True
+    dashboard: dict[str, Any] | None = None
+    if open_dashboard is not False and not args.no_dashboard and os.environ.get("ASW_NO_DASHBOARD") != "1":
+        dashboard = _open_dashboard(squad)
+    payload = {"ok": True, "mission_id": mission_id, "squad_dir": squad.resolve(), "ledger": store.db_path.resolve(),
+               "defaults": defaults, **({BUNDLE_PIN: pin} if pin else {})}
+    safe = redact_data(to_dict(payload))[0]
+    if dashboard is not None:
+        safe["dashboard"] = dashboard
+    print(to_canonical_json(safe), flush=True)
     return EXIT_OK
 
 
@@ -2450,6 +2515,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
             web_kwargs["project"] = Path(args.project_dir)
         if getattr(args, "squad_link", None):
             web_kwargs["squad_link"] = Path(args.squad_link)
+        if getattr(args, "auto", False) or getattr(args, "lock_held", False):
+            web_kwargs["auto"] = bool(args.auto)
+            web_kwargs["lock_held"] = bool(args.lock_held)
         return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval, **web_kwargs)
     tui = args.render_tui
     if tui is None:  # pipes and --once keep the plain text that scripts read
@@ -3041,47 +3109,455 @@ def _worker_running(mission_id: str, details: dict[str, Any]) -> bool:
     return owns_group(details["pid"], details["pgid"], details.get("pid_start"), details.get("spawn_token"))
 
 
+BUDGET_CHECK_INTERVAL_S = 15.0
+_COLLECT_RACE = object()
+_COLLECT_RACE_MAX_ATTEMPTS = 3
+
+
+def _parse_utc(ts: str | None) -> datetime | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _worker_ended_at(
+    squad_dir: Path, mission_id: str, role: str, worker_details: Mapping[str, Any],
+    spawned_at: str | None,
+) -> str | None:
+    """Last write time of the worker's log, clamped between launch and now."""
+    from asw.watch_log import worker_log_mtime
+    end_dt = _parse_utc(worker_log_mtime(squad_dir, mission_id, role, worker_details))
+    now_dt = _parse_utc(utc_now())
+    if end_dt is None or now_dt is None:
+        return None
+    start_dt = _parse_utc(spawned_at)
+    if start_dt is not None and end_dt < start_dt:
+        end_dt = start_dt
+    if end_dt > now_dt:
+        end_dt = now_dt
+    return end_dt.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _live_budget_check(
+    store: LedgerStore, mission_id: str, usage_cache: LiveUsageCache,
+) -> tuple[str, str, str, int, float | None] | None:
+    """Return ``(role, token, reason, tokens, cost)`` when recorded + live usage hits budget."""
+    events = store.events(mission_id)
+    state = mission_state(events)
+    if state.status != "ACTIVE":
+        return None
+    active = active_workers(state)
+    if not active:
+        return None
+    recorded_usd, recorded_tokens = _spend(events)
+    live_usd = 0.0
+    live_tokens = 0
+    per_worker: list[tuple[str, str, int, float | None]] = []
+    for role in active:
+        worker = state.workers.get(role, {})
+        details = worker.get("details", {})
+        log_path = details.get("log_path")
+        harness = details.get("harness", "")
+        token = details.get("spawn_token") or ""
+        tokens, cost = 0, None
+        if log_path and harness:
+            tokens, cost = usage_cache.read((token, str(log_path)), harness, Path(log_path))
+        live_tokens += tokens
+        if cost is not None:
+            live_usd += cost
+        in_terminal = details.get("dispatch_mode") == "herdr-core"
+        if details.get("terminal_id") if in_terminal else details.get("pid"):
+            per_worker.append((role, token, tokens, cost))
+    if not per_worker:
+        return None
+    total_usd = recorded_usd + live_usd
+    total_tokens = recorded_tokens + live_tokens
+    budget = state.budget
+    if total_usd >= budget.max_usd:
+        reason = f"budget_exceeded: max_usd {total_usd:.4f}/{budget.max_usd}"
+        culprit = max(per_worker, key=lambda item: (item[3] or 0.0, item[2], item[0]))
+    elif total_tokens >= budget.max_tokens:
+        reason = f"budget_exceeded: max_tokens {total_tokens}/{budget.max_tokens}"
+        culprit = max(per_worker, key=lambda item: (item[2], item[3] or 0.0, item[0]))
+    else:
+        return None
+    role, token, tokens, cost = culprit
+    return role, token, reason, tokens, cost
+
+
 def _record_if_current(
-    store: LedgerStore, args: argparse.Namespace, token: str | None, event_type: EventType, payload: dict[str, Any],
+    store: LedgerStore, args: argparse.Namespace, token: str | None, event_type: EventType,
+    payload: dict[str, Any], *, role: str | None = None,
 ) -> tuple[LedgerEvent | None, MissionState]:
     """Append only while that launch of the worker is still the active one."""
+    target = args.role if role is None else role
     with store.transaction() as tx:
         current = _state_in(tx, args.mission_id)
-        latest = current.workers[args.role]
-        if (current.status == "ACTIVE" and args.role in active_workers(current)
+        latest = current.workers.get(target, {})
+        if (current.status == "ACTIVE" and target in active_workers(current)
                 and latest.get("details", {}).get("spawn_token") == token):
-            event = tx.append(args.mission_id, event_type, payload, args.role)
+            event = tx.append(args.mission_id, event_type, payload, target)
             return event, _state_in(tx, args.mission_id)
     return None, current
 
 
+def _collect_limit(requested: float | None, budget: float) -> float:
+    return budget if requested is None else min(requested, budget)  # may only tighten
+
+
+def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
+    """Wait for the first active worker to exit or hit a limit, then record that launch."""
+    from asw.watch_log import worker_log_mtime
+
+    start_mono = time.monotonic()
+    deadline_mono = (start_mono + args.timeout) if args.timeout is not None else None
+    usage_cache = LiveUsageCache()
+    last_budget_check: float | None = None
+    watches: dict[tuple[str, str], dict[str, Any]] = {}
+    race_counts: dict[tuple[str, str], int] = {}
+    timeout_sentinel = object()
+
+    def record_race(role: str, token: str, err: list[RuntimeError]) -> bool:
+        """Track a ``_COLLECT_RACE``; raise once the same launch stays active too long."""
+        latest = mission_state(store.events(args.mission_id))
+        if latest.status != "ACTIVE" or role not in active_workers(latest):
+            return False
+        if latest.workers.get(role, {}).get("details", {}).get("spawn_token") != token:
+            return False
+        key = (role, token)
+        attempts = race_counts.get(key, 0) + 1
+        race_counts[key] = attempts
+        if attempts >= _COLLECT_RACE_MAX_ATTEMPTS:
+            if err:
+                raise err[-1]
+            if deadline_mono is None:
+                raise RuntimeError(f"Worker {role} could not be collected after {attempts} attempts while still active")
+        return True
+
+    def sleep_or_timeout(now_s: float) -> bool:
+        """Sleep up to ``poll_interval`` (capped to ``--timeout``); True if timed out."""
+        if deadline_mono is not None:
+            remaining = deadline_mono - now_s
+            if remaining <= 0:
+                return True
+            time.sleep(max(0.0, min(args.poll_interval, remaining)))
+            return time.monotonic() >= deadline_mono
+        time.sleep(max(0.0, args.poll_interval))
+        return False
+
+    def sync_watch(role: str, worker: dict[str, Any], state: MissionState, now_mono: float) -> dict[str, Any]:
+        details = worker.get("details", {})
+        token = details.get("spawn_token") or ""
+        key = (role, token)
+        watch = watches.get(key)
+        if watch is None:
+            record = _spawn_record(args.mission_id, role, worker)
+            spawned = _parse_utc(worker.get("spawned_at")) or _parse_utc(utc_now())
+            age = (datetime.now(timezone.utc) - spawned).total_seconds() if spawned else 0.0
+            wall_budget = (details.get("limits") or {}).get("wall_timeout_s", state.budget.wall_timeout_s)
+            wall_limit_s = max(0.0, _collect_limit(args.wall_timeout, wall_budget) - age)
+            stall_limit_s = (
+                math.inf if not record.streams_output
+                else _collect_limit(args.stall, state.budget.no_output_stall_s)
+            )
+            sig = _log_signature(record.log_path)
+            last_output = now_mono - (max(0.0, time.time() - sig[1] / 1e9) if sig else 0.0)
+            watch = {
+                "role": role,
+                "token": token,
+                "worker": worker,
+                "details": details,
+                "record": record,
+                "started_mono": now_mono,
+                "wall_deadline": now_mono + wall_limit_s,
+                "stall_limit_s": stall_limit_s,
+                "last_sig": sig,
+                "last_output": last_output,
+                "last_screen_text": None,
+                "last_screen_poll": now_mono - SCREEN_POLL_S,
+            }
+            watches[key] = watch
+        else:
+            watch["worker"] = worker
+            watch["details"] = details
+        return watch
+
+    def is_launched(details: dict[str, Any]) -> bool:
+        return bool(details.get("terminal_id") if details.get("dispatch_mode") == "herdr-core" else details.get("pid"))
+
+    def is_exited(details: dict[str, Any], token: str, live_terminals: set[tuple[str, str]] | None) -> bool:
+        if details.get("dispatch_mode") == "herdr-core":
+            if live_terminals is not None and (details.get("terminal_id"), token) not in live_terminals:
+                return True
+            return worker_exited(details)
+        return worker_exited(details)
+
+    def current_live_terminals(state: MissionState, active: list[str]) -> set[tuple[str, str]] | None:
+        if not any(
+            (d := state.workers[r].get("details", {})).get("dispatch_mode") == "herdr-core" and d.get("terminal_id")
+            for r in active
+        ):
+            return None
+        return {(t["terminal_id"], t["token"]) for t in herdr.list_mission_terminals(args.mission_id) if t["live"]}
+
+    def stop_and_record(watch: dict[str, Any], *, timed_out: bool = False, stalled: bool = False,
+                        budget_reason: str | None = None,
+                        race_error: list[RuntimeError] | None = None) -> int | object:
+        # Re-check the ledger right before signalling so we never stop a replaced or exited launch.
+        latest = mission_state(store.events(args.mission_id))
+        if latest.status != "ACTIVE" or watch["role"] not in active_workers(latest):
+            return _COLLECT_RACE
+        latest_worker = latest.workers[watch["role"]]
+        latest_details = latest_worker.get("details", {})
+        if latest_details.get("spawn_token") != watch["token"]:
+            return _COLLECT_RACE
+        live_terms = current_live_terminals(latest, [watch["role"]])
+        if is_exited(latest_details, watch["token"], live_terms):
+            if budget_reason is not None:
+                return _collect_role(
+                    args, store, watch["role"], expected_token=watch["token"],
+                    from_any=True, race_error=race_error,
+                )
+            return _COLLECT_RACE
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            return timeout_sentinel
+        ownership_unknown = stop_worker(watch["record"])
+        outcome = WaitOutcome(
+            role=watch["role"],
+            exit_code=None,
+            timed_out=timed_out,
+            stalled=stalled,
+            elapsed_s=time.monotonic() - watch["started_mono"],
+            log_path=watch["record"].log_path,
+            ownership_unknown=ownership_unknown,
+            budget_reason=budget_reason,
+        )
+        return _collect_role(
+            args, store, watch["role"], expected_token=watch["token"],
+            pre_outcome=outcome, from_any=True, race_error=race_error,
+        )
+
+    def finish_sort_key(watch: dict[str, Any]) -> tuple[float, str]:
+        ts = worker_log_mtime(args.squad_dir, args.mission_id, watch["role"], watch["details"])
+        dt = _parse_utc(ts) or _parse_utc(watch["worker"].get("spawned_at"))
+        return (dt.timestamp() if dt else 0.0, watch["role"])
+
+    def emit_idle(outcome: str, reason: str | None) -> int:
+        _emit({"ok": True, "mission_id": args.mission_id, "role": None, "outcome": outcome,
+               "reason": reason, "state": None, "wait": None, "event": None})
+        return EXIT_OK
+
+    while True:
+        now_mono = time.monotonic()
+        state = mission_state(store.events(args.mission_id))
+        if state.status != "ACTIVE":
+            raise ValueError(f"Mission already finished: {args.mission_id}")
+        active = list(active_workers(state))
+        if not active:
+            return emit_idle("no_active_workers", "no active workers")
+        live_terminals = current_live_terminals(state, active)
+        active_keys: set[tuple[str, str]] = set()
+        launched: list[dict[str, Any]] = []
+        for role in active:
+            worker = state.workers[role]
+            details = worker.get("details", {})
+            if not is_launched(details):
+                continue
+            watch = sync_watch(role, worker, state, now_mono)
+            active_keys.add((role, watch["token"]))
+            launched.append(watch)
+        for key in list(watches):
+            if key not in active_keys:
+                del watches[key]
+        for key in list(race_counts):
+            if key not in active_keys:
+                del race_counts[key]
+
+        if not launched:
+            now_iso = utc_now()
+            if all(
+                (age := _age_seconds(state.workers[r].get("spawned_at", ""), now_iso)) is not None and age > 60
+                for r in active
+            ):
+                return emit_idle(
+                    "unlaunched_workers",
+                    f"active workers were never launched: {', '.join(active)}",
+                )
+
+        # 1. Exited workers come first, earliest finish time first.
+        exited = [w for w in launched if is_exited(w["details"], w["token"], live_terminals)]
+        if exited:
+            exited.sort(key=finish_sort_key)
+            for chosen in exited:
+                err: list[RuntimeError] = []
+                res = _collect_role(
+                    args, store, chosen["role"], expected_token=chosen["token"],
+                    from_any=True, race_error=err,
+                )
+                if res is not _COLLECT_RACE:
+                    return res  # type: ignore[return-value]
+                record_race(chosen["role"], chosen["token"], err)
+            if sleep_or_timeout(time.monotonic()):
+                return emit_idle("timeout", None)
+            continue
+
+        # 2. --timeout expires before killing any still-running worker.
+        if deadline_mono is not None and now_mono >= deadline_mono:
+            return emit_idle("timeout", None)
+
+        # 3. Per-worker wall and stall limits.
+        hit_limit: tuple[dict[str, Any], bool, bool] | None = None
+        not_found_raced = False
+        for watch in launched:
+            record = watch["record"]
+            if record.dispatch_mode == "herdr-core" and record.terminal_id:
+                if now_mono - watch["last_screen_poll"] >= SCREEN_POLL_S:
+                    watch["last_screen_poll"] = now_mono
+                    try:
+                        text = herdr.read_terminal(
+                            record.terminal_id, lines=SCREEN_LINES, labels=record_labels(record),
+                        )
+                    except herdr.HerdrError as exc:
+                        if exc.kind == "not_found":
+                            err = []
+                            res = _collect_role(
+                                args, store, watch["role"], expected_token=watch["token"],
+                                from_any=True, race_error=err,
+                            )
+                            if res is not _COLLECT_RACE:
+                                return res  # type: ignore[return-value]
+                            record_race(watch["role"], watch["token"], err)
+                            not_found_raced = True
+                            hit_limit = None
+                            break
+                        watch["last_output"] = now_mono
+                    else:
+                        if text != watch["last_screen_text"]:
+                            watch["last_screen_text"] = text
+                            watch["last_output"] = now_mono
+                            if text.count("\n") >= SCREEN_LINES:
+                                text = text.partition("\n")[2]
+                            write_private_text(record.log_path, redact_screen(text), mode=0o600)
+            else:
+                sig = _log_signature(record.log_path)
+                if sig != watch["last_sig"]:
+                    watch["last_sig"], watch["last_output"] = sig, now_mono
+            if now_mono >= watch["wall_deadline"]:
+                hit_limit = (watch, True, False)
+                break
+            if now_mono - watch["last_output"] >= watch["stall_limit_s"]:
+                hit_limit = (watch, False, True)
+                break
+        if not_found_raced:
+            if sleep_or_timeout(time.monotonic()):
+                return emit_idle("timeout", None)
+            continue
+        if hit_limit is not None:
+            watch, timed_out, stalled = hit_limit
+            err = []
+            res = stop_and_record(watch, timed_out=timed_out, stalled=stalled, race_error=err)
+            if res is timeout_sentinel:
+                return emit_idle("timeout", None)
+            if res is not _COLLECT_RACE:
+                return res  # type: ignore[return-value]
+            record_race(watch["role"], watch["token"], err)
+            if sleep_or_timeout(time.monotonic()):
+                return emit_idle("timeout", None)
+            continue
+
+        # 4. Live budget check across all active workers.
+        if launched and (last_budget_check is None or now_mono - last_budget_check >= BUDGET_CHECK_INTERVAL_S):
+            last_budget_check = now_mono
+            hit = _live_budget_check(store, args.mission_id, usage_cache)
+            if hit is not None:
+                culprit_role, culprit_token, reason, _, _ = hit
+                watch = watches.get((culprit_role, culprit_token))
+                if watch is not None:
+                    err = []
+                    res = stop_and_record(watch, budget_reason=reason, race_error=err)
+                    if res is timeout_sentinel:
+                        return emit_idle("timeout", None)
+                    if res is not _COLLECT_RACE:
+                        return res  # type: ignore[return-value]
+                    record_race(watch["role"], watch["token"], err)
+                    if sleep_or_timeout(time.monotonic()):
+                        return emit_idle("timeout", None)
+                    continue
+
+        sleep_s = args.poll_interval
+        if deadline_mono is not None:
+            sleep_s = min(sleep_s, deadline_mono - now_mono)
+        for watch in launched:
+            sleep_s = min(sleep_s, watch["wall_deadline"] - now_mono)
+            if math.isfinite(watch["stall_limit_s"]):
+                sleep_s = min(sleep_s, watch["stall_limit_s"] - (now_mono - watch["last_output"]))
+        if launched and last_budget_check is not None:
+            sleep_s = min(sleep_s, BUDGET_CHECK_INTERVAL_S - (now_mono - last_budget_check))
+        time.sleep(max(0.0, sleep_s))
+
+
 def cmd_collect(args: argparse.Namespace) -> int:
     """Wait for a worker, then record its result (``WORKER_COMPLETE``) or its failure (``WORKER_FAIL``)."""
-    from asw.guard import AnomalyFlag
-    from asw.spawn import discard_launch_capture, strip_unknown_result_keys
-    validate_role(args.role)
-    if sum(bool(x) for x in (args.fail is not None, args.result_file is not None, args.no_block)) > 1:
-        raise ValueError("Give at most one of --fail, --result-file and --no-block")
     # Zero is a valid tightening ("do not wait"); NaN would silently disable a timeout.
     for flag, value, least in (("--wall-timeout", args.wall_timeout, 0), ("--stall", args.stall, 0),
-                               ("--poll-interval", args.poll_interval, None)):
+                               ("--poll-interval", args.poll_interval, None),
+                               ("--timeout", args.timeout, 0)):
         if value is not None and not (math.isfinite(value) and (value >= least if least is not None else value > 0)):
             kind = "non-negative" if least is not None else "positive"
             raise ValueError(f"{flag} must be a finite {kind} number of seconds, got {value}")
+    if args.any:
+        if args.role is not None:
+            raise ValueError("--any cannot be combined with ROLE")
+        if args.fail is not None or args.result_file is not None or args.no_block:
+            raise ValueError("--any cannot be combined with --fail, --result-file or --no-block")
+        store = LedgerStore(args.squad_dir)
+        return _collect_any(args, store)
+    if args.role is None:
+        raise ValueError("ROLE is required unless --any is given")
+    if args.timeout is not None:
+        raise ValueError("--timeout can only be used with --any")
+    validate_role(args.role)
+    if sum(bool(x) for x in (args.fail is not None, args.result_file is not None, args.no_block)) > 1:
+        raise ValueError("Give at most one of --fail, --result-file and --no-block")
     store = LedgerStore(args.squad_dir)
+    return _collect_role(args, store, args.role)  # type: ignore[return-value]
+
+
+def _collect_role(
+    args: argparse.Namespace,
+    store: LedgerStore,
+    role: str,
+    *,
+    expected_token: str | None = None,
+    pre_outcome: WaitOutcome | None = None,
+    from_any: bool = False,
+    race_error: list[RuntimeError] | None = None,
+) -> int | object:
+    """Wait for ``role`` and record its result (``WORKER_COMPLETE``) or failure (``WORKER_FAIL``)."""
+    from asw.guard import AnomalyFlag
+    from asw.spawn import discard_launch_capture, strip_unknown_result_keys
     with store.transaction() as tx:
         state = _state_in(tx, args.mission_id)
     if state.status != "ACTIVE":
         raise ValueError(f"Mission already finished: {args.mission_id}")
-    worker = state.workers.get(args.role)
+    worker = state.workers.get(role)
     if worker is None:
-        refuse_secret("The role", args.role)
+        refuse_secret("The role", role)
     if worker is None and args.result_file is None and args.fail is None:
-        raise ValueError(f"No such worker: {args.role}")
+        if from_any:
+            return _COLLECT_RACE
+        raise ValueError(f"No such worker: {role}")
     details = (worker or {}).get("details", {})
     start_token = details.get("spawn_token")
     start_log = details.get("log_path")
-    report: dict[str, Any] = {"mission_id": args.mission_id, "role": args.role}
+    spawned_at = (worker or {}).get("spawned_at")
+    if from_any and (role not in active_workers(state) or start_token != expected_token):
+        return _COLLECT_RACE
+    report: dict[str, Any] = {"mission_id": args.mission_id, "role": role}
     capture_cleanup: dict[str, Any] | None = None
 
     def discard_started_capture() -> bool:
@@ -3089,7 +3565,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         if not start_log:
             return True
         try:
-            done = discard_launch_capture(store.events(args.mission_id), args.role, Path(start_log),
+            done = discard_launch_capture(store.events(args.mission_id), role, Path(start_log),
                                           spawn_token=start_token)
         except (OSError, RuntimeError, ValueError) as exc:
             done, error = False, redact_text(str(exc))
@@ -3108,7 +3584,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 and found.get("log_path") == (None if bound_log is None else str(bound_log)))
 
     def current_details() -> dict[str, Any]:
-        return mission_state(store.events(args.mission_id)).workers.get(args.role, {}).get("details", {})
+        return mission_state(store.events(args.mission_id)).workers.get(role, {}).get("details", {})
 
     def dropped_key_flags(names: list[str]) -> list[Any]:
         return [AnomalyFlag("unknown_key_dropped", "LOW",
@@ -3122,40 +3598,44 @@ def cmd_collect(args: argparse.Namespace) -> int:
         dropped: list[str] = []
         if args.result_file is None:
             _, data, _, _ = collect_worker_result(
-                store, args.mission_id, args.role, squad_dir=args.squad_dir,
+                store, args.mission_id, role, squad_dir=args.squad_dir,
                 spawn_token=token, log_path=bound_log, dropped_keys=dropped)
         else:
             if not same_launch(current_details(), token, bound_log):
-                raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
+                raise RuntimeError(f"Worker {role} changed during collection; collect again")
             raw = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
             data, dropped = strip_unknown_result_keys(raw) if isinstance(raw, dict) else (raw, [])
-            tokens, cost = host_usage(store, args.mission_id, args.role, token, bound_log)
+            tokens, cost = host_usage(store, args.mission_id, role, token, bound_log)
             if not same_launch(current_details(), token, bound_log):
-                raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
+                raise RuntimeError(f"Worker {role} changed during collection; collect again")
             if isinstance(data, dict) and (tokens or cost is not None):
                 data = {**data, "tokens_used": tokens, "cost_usd": cost}
         result, flags = guard_worker_result(data)
         flags.extend(dropped_key_flags(dropped))
-        if result.role != args.role:
-            raise ValueError(f"Result role {result.role!r} does not match role {args.role!r}")
+        if result.role != role:
+            raise ValueError(f"Result role {result.role!r} does not match role {role!r}")
         redacted_result, _ = redact_data(result)
         return redacted_result, flags
 
     def fail_payload(reason: str, token: Any, bound_log: Any) -> dict[str, Any]:
         tokens, cost = 0, None
-        if same_launch(current_details(), token, bound_log):
-            tokens, cost = host_usage(store, args.mission_id, args.role, token, bound_log)
+        ended_at: str | None = None
+        latest = current_details()
+        if same_launch(latest, token, bound_log):
+            tokens, cost = host_usage(store, args.mission_id, role, token, bound_log)
+            ended_at = _worker_ended_at(args.squad_dir, args.mission_id, role, latest, spawned_at)
             if not same_launch(current_details(), token, bound_log):
-                tokens, cost = 0, None
+                tokens, cost, ended_at = 0, None, None
         return {"reason": redact_text(reason),
-                **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost is not None else {})}
+                **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost is not None else {}),
+                **({"ended_at": ended_at} if ended_at else {})}
 
     def emit(ok: bool, outcome: str, reason: str | None, current: MissionState, event: Any = None,
              wait: Any = None, **extra: Any) -> int:
         if capture_cleanup is not None and "capture_cleanup" not in extra:
             extra["capture_cleanup"] = capture_cleanup
         _emit({"ok": ok, **report, "outcome": outcome, "reason": reason,
-               "state": current.workers[args.role]["state"], "wait": wait, "event": event, **extra})
+               "state": current.workers[role]["state"], "wait": wait, "event": event, **extra})
         return EXIT_OK if ok else EXIT_GATE_BLOCKED
 
     def record_explicit(kind: EventType, payload: dict[str, Any]) -> tuple[LedgerEvent | None, MissionState]:
@@ -3174,7 +3654,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             }
 
             def relevant(e: LedgerEvent) -> bool:
-                return e.role == args.role and e.event_type in worker_events
+                return e.role == role and e.event_type in worker_events
 
             changes = [e for e in added if relevant(e)]
             previous = next((e for e in reversed(events) if relevant(e)), None)
@@ -3183,8 +3663,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     and previous.payload == to_dict(payload)):
                 return None, mission_state(events)
             if changes:
-                raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
-            event = tx.append(args.mission_id, kind, payload, args.role)
+                raise RuntimeError(f"Worker {role} changed during collection; collect again")
+            event = tx.append(args.mission_id, kind, payload, role)
             return event, mission_state([*events, event])
 
     def herdr_terminal(state: MissionState, role: str) -> bool:
@@ -3197,18 +3677,21 @@ def cmd_collect(args: argparse.Namespace) -> int:
             return redact_text(str(report["error"]))
         return None
 
-    def complete(wait: Any = None, token: str | None = None, *, cleanup_processes: bool = False) -> int:
+    def complete(wait: Any = None, token: str | None = None, *, cleanup_processes: bool = False) -> int | object:
         """Record the result; with ``token``, only while that launch is still the active one."""
         bound_token = token if token is not None else details.get("spawn_token")
         result, flags = guarded_result(bound_token, details.get("log_path"))
         extra: dict[str, Any] = {"anomaly_flags": flags}
         if flags:
             extra["guard_note"] = GUARD_ENFORCEMENT_NOTE
-        payload = {"result": result, "anomaly_flags": flags}
+        ended_at = _worker_ended_at(args.squad_dir, args.mission_id, role, details, spawned_at)
+        payload = {"result": result, "anomaly_flags": flags, **({"ended_at": ended_at} if ended_at else {})}
         if token is not None:
-            event, current = _record_if_current(store, args, token, EventType.WORKER_COMPLETE, payload)
+            event, current = _record_if_current(store, args, token, EventType.WORKER_COMPLETE, payload, role=role)
             if event is None:
-                latest = current.workers.get(args.role, {})
+                if from_any:
+                    return _COLLECT_RACE
+                latest = current.workers.get(role, {})
                 same_launch = latest.get("details", {}).get("spawn_token") == token
                 if same_launch and latest.get("state") == "COMPLETED":
                     return emit(True, "complete", None, current, None, wait, **extra)
@@ -3218,13 +3701,13 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 return emit(False, "failed", "superseded while collecting", current, None, wait)
         else:
             event, current = record_explicit(EventType.WORKER_COMPLETE, payload)
-        if event is not None or herdr_terminal(current, args.role):
-            extra.update(_discard_worker_terminal(current, args.role))
+        if event is not None or herdr_terminal(current, role):
+            extra.update(_discard_worker_terminal(current, role))
         terminal_error = cleanup_error(extra)
         error = terminal_error if cleanup_processes else None
         if cleanup_processes:
             try:
-                end_processes(store.events(args.mission_id)[:state.event_count], args.role)
+                end_processes(store.events(args.mission_id)[:state.event_count], role)
             except (RuntimeError, OSError, ValueError) as exc:
                 error = error or redact_text(str(exc))
         if terminal_error is None and error is None:
@@ -3241,11 +3724,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
         event, current = record_explicit(EventType.WORKER_FAIL, payload)
         error = None
         try:
-            end_processes(store.events(args.mission_id)[:current.event_count], args.role)
+            end_processes(store.events(args.mission_id)[:current.event_count], role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
-        cleanup = (_discard_worker_terminal(current, args.role)
-                   if event is not None or herdr_terminal(current, args.role) else {})
+        cleanup = (_discard_worker_terminal(current, role)
+                   if event is not None or herdr_terminal(current, role) else {})
         error = error or cleanup_error(cleanup)
         if error is None:
             discard_started_capture()
@@ -3257,14 +3740,16 @@ def cmd_collect(args: argparse.Namespace) -> int:
         # Recorded by hand, so the launch is over even if its process is not; emit once after cleanup.
         return complete(cleanup_processes=True)
 
-    live = args.role in active_workers(state)
+    live = role in active_workers(state)
     if not live:  # already recorded: report it, record nothing more, finish a cleanup that failed earlier
+        if from_any:
+            return _COLLECT_RACE
         done = worker["state"] == "COMPLETED"
-        extra = _discard_worker_terminal(state, args.role)
+        extra = _discard_worker_terminal(state, role)
         terminal_error = cleanup_error(extra)
         error = None
         try:
-            end_processes(store.events(args.mission_id)[:state.event_count], args.role)
+            end_processes(store.events(args.mission_id)[:state.event_count], role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
         if error is None and terminal_error is None:
@@ -3278,35 +3763,46 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if not (details.get("terminal_id") if in_terminal else details.get("pid")):
         # SPAWNING without a pid: the launcher is mid-launch, or it crashed.
         return emit(False, "running", "not launched", state, launched=False)
-    running = _worker_running(args.mission_id, details)
+    running = True if pre_outcome is not None else _worker_running(args.mission_id, details)
     if args.no_block:
         _emit({"ok": True, **report, "outcome": "running", "reason": None, "state": worker["state"],
                "wait": None, "event": None, "launched": True, "alive": running})
         return EXIT_OK
 
-    outcome = None
+    outcome = pre_outcome
     if running:
-        def limit(requested: float | None, budget: float) -> float:
-            return budget if requested is None else min(requested, budget)  # may only tighten
+        if outcome is None:
+            record = _spawn_record(args.mission_id, role, worker)
+            spawned = datetime.fromisoformat(worker["spawned_at"].replace("Z", "+00:00"))
+            age = (datetime.fromisoformat(utc_now().replace("Z", "+00:00")) - spawned).total_seconds()
+            # The deadline the worker was told at launch; older spawns recorded none.
+            wall_budget = (details.get("limits") or {}).get("wall_timeout_s", state.budget.wall_timeout_s)
+            usage_cache = LiveUsageCache()
 
-        record = _spawn_record(args.mission_id, args.role, worker)
-        spawned = datetime.fromisoformat(worker["spawned_at"].replace("Z", "+00:00"))
-        age = (datetime.fromisoformat(utc_now().replace("Z", "+00:00")) - spawned).total_seconds()
-        # The deadline the worker was told at launch; older spawns recorded none.
-        wall_budget = (details.get("limits") or {}).get("wall_timeout_s", state.budget.wall_timeout_s)
-        outcome = wait_worker(
-            record,
-            wall_timeout_s=max(0.0, limit(args.wall_timeout, wall_budget) - age),
-            no_output_stall_s=limit(args.stall, state.budget.no_output_stall_s),
-            poll_interval_s=args.poll_interval,
-        )
-        failure = "wall_timeout" if outcome.timed_out else "no_output_stall" if outcome.stalled else None
+            def budget_check() -> str | None:
+                hit = _live_budget_check(store, args.mission_id, usage_cache)
+                if hit is not None and hit[0] == role and hit[1] == (start_token or ""):
+                    return hit[2]
+                return None
+
+            outcome = wait_worker(
+                record,
+                wall_timeout_s=max(0.0, _collect_limit(args.wall_timeout, wall_budget) - age),
+                no_output_stall_s=_collect_limit(args.stall, state.budget.no_output_stall_s),
+                poll_interval_s=args.poll_interval,
+                budget_check=budget_check,
+                budget_check_interval_s=BUDGET_CHECK_INTERVAL_S,
+            )
+        failure = ("wall_timeout" if outcome.timed_out else "no_output_stall" if outcome.stalled
+                   else outcome.budget_reason)
         if failure:
             payload = fail_payload(failure, details.get("spawn_token"), details.get("log_path"))  # before locking
             event, current = _record_if_current(store, args, details.get("spawn_token"),
-                                                EventType.WORKER_FAIL, payload)
+                                                EventType.WORKER_FAIL, payload, role=role)
             if event is None:
-                latest = current.workers.get(args.role, {})
+                if from_any:
+                    return _COLLECT_RACE
+                latest = current.workers.get(role, {})
                 same_launch = latest.get("details", {}).get("spawn_token") == details.get("spawn_token")
                 if same_launch and latest.get("state") == "COMPLETED":
                     return emit(True, "complete", None, current, None, outcome)
@@ -3315,12 +3811,21 @@ def cmd_collect(args: argparse.Namespace) -> int:
             return emit(False, "failed", failure, current, event, outcome)
     try:
         return complete(outcome, details.get("spawn_token"))
+    except RuntimeError as exc:
+        if from_any:
+            if race_error is not None:
+                race_error.append(exc)
+            return _COLLECT_RACE
+        raise
     except (ValueError, OSError, KeyError, TypeError) as exc:
         reason = f"bad_result: {redact_text(one_line(exc))[:300]}"
         payload = fail_payload(reason, details.get("spawn_token"), details.get("log_path"))
-        event, current = _record_if_current(store, args, details.get("spawn_token"), EventType.WORKER_FAIL, payload)
+        event, current = _record_if_current(store, args, details.get("spawn_token"),
+                                            EventType.WORKER_FAIL, payload, role=role)
         if event is None:
-            latest = current.workers.get(args.role, {})
+            if from_any:
+                return _COLLECT_RACE
+            latest = current.workers.get(role, {})
             same_launch = latest.get("details", {}).get("spawn_token") == details.get("spawn_token")
             if same_launch and latest.get("state") == "COMPLETED":
                 return emit(True, "complete", None, current, None, outcome)
@@ -3744,20 +4249,31 @@ def _read_db_events_from_conn(conn: sqlite3.Connection) -> list[tuple[Any, ...]]
     ))
 
 
-def _check_no_live_workers(source: Path) -> None:
-    """Refuse if any mission has a SPAWNING/RUNNING worker or live recorded process."""
-    store = LedgerStore(source)
-    events = store._read_ledger(lambda conn, ok: (
-        [
+def _check_no_live_workers(source: Path, *, src_conn: sqlite3.Connection | None = None) -> None:
+    """Refuse if any mission has a SPAWNING/RUNNING worker, live process, or running/unknown lead."""
+    from asw import web_lead
+
+    if src_conn is not None:
+        events = [
             LedgerEvent(
                 seq=seq, mission_id=mission, event_type=EventType(et),
                 role=role, timestamp=ts, payload=json.loads(payload),
             )
-            for seq, mission, et, role, ts, payload in conn.execute(
-                "SELECT seq, mission_id, event_type, role, timestamp, payload_json FROM events ORDER BY seq"
-            )
-        ] if ok else []
-    ))
+            for seq, mission, et, role, ts, payload in _read_db_events_from_conn(src_conn)
+        ]
+    else:
+        store = LedgerStore(source)
+        events = store._read_ledger(lambda conn, ok: (
+            [
+                LedgerEvent(
+                    seq=seq, mission_id=mission, event_type=EventType(et),
+                    role=role, timestamp=ts, payload=json.loads(payload),
+                )
+                for seq, mission, et, role, ts, payload in conn.execute(
+                    "SELECT seq, mission_id, event_type, role, timestamp, payload_json FROM events ORDER BY seq"
+                )
+            ] if ok else []
+        ))
     by_mission: dict[str, list[LedgerEvent]] = {}
     for event in events:
         by_mission.setdefault(event.mission_id, []).append(event)
@@ -3773,6 +4289,31 @@ def _check_no_live_workers(source: Path) -> None:
             if g1["herdr_working"]:
                 parts.append(f"herdr working: {', '.join(g1['herdr_working'])}")
             raise ValueError(f"Mission {mission_id} is not idle ({'; '.join(parts)})")
+    mission_ids = set(by_mission)
+    with suppress(OSError):
+        with os.scandir(source) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False) and os.path.lexists(source / entry.name / "lead.json"):
+                    mission_ids.add(entry.name)
+    for mission_id in sorted(mission_ids):
+        record = web_lead._read_lead_json(source, mission_id)
+        if record is None:
+            continue
+        identity = web_lead._lead_identity(record)
+        if identity is None:
+            continue
+        try:
+            ownership = group_ownership(*identity)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValueError(
+                f"Mission {mission_id} has an autonomous lead with unknown ownership ({exc})"
+            ) from exc
+        if ownership is GroupOwnership.OWNED:
+            raise ValueError(f"Mission {mission_id} is not idle (live autonomous lead pid {identity[0]})")
+        if ownership is GroupOwnership.UNKNOWN:
+            raise ValueError(
+                f"Mission {mission_id} has an autonomous lead with unknown ownership (pid {identity[0]})"
+            )
 
 
 def _tree_stats_and_specials(source: Path) -> tuple[int, int, int, list[dict[str, str]]]:
@@ -3994,41 +4535,229 @@ def _verify_ledger_copy(
             raise ValueError(f"Symlink target mismatch after copying {rel}")
 
 
+def _add_moved_trigger(conn: sqlite3.Connection) -> bool:
+    """Install the insert-blocking trigger; return True only when this call created it."""
+    has_events = bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+    ).fetchone())
+    if not has_events:
+        return False
+    existed = bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+        (MOVED_TRIGGER_NAME,),
+    ).fetchone())
+    if existed:
+        return False
+    conn.execute(
+        f"CREATE TRIGGER IF NOT EXISTS {MOVED_TRIGGER_NAME} BEFORE INSERT ON events "
+        f"BEGIN SELECT RAISE(ABORT, '{MOVED_TRIGGER_MSG}'); END"
+    )
+    return True
+
+
+def _compare_tree_with_backup(backup: Path, target: Path, *, allow_changed: bool = False) -> None:
+    """Verify backup files and symlinks exist and match ``target`` (allowing changed files when ``allow_changed``)."""
+    db_files = {DB_NAME, f"{DB_NAME}-wal", f"{DB_NAME}-shm", f"{DB_NAME}-journal"}
+    missing: list[str] = []
+    different: list[str] = []
+
+    def _visit(src_dir: Path, dst_dir: Path, rel_base: Path) -> None:
+        with os.scandir(src_dir) as entries:
+            ordered = sorted(entries, key=lambda e: e.name)
+        for entry in ordered:
+            name = entry.name
+            if rel_base == Path(".") and name in db_files:
+                continue
+            rel = (rel_base / name).as_posix()
+            src_path = src_dir / name
+            dst_path = dst_dir / name
+            st = os.lstat(src_path)
+            if stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if not os.path.lexists(dst_path):
+                    missing.append(rel)
+                    continue
+                if os.path.islink(dst_path) or not dst_path.is_dir():
+                    different.append(rel)
+                    continue
+                _visit(src_path, dst_path, rel_base / name)
+            elif stat.S_ISLNK(st.st_mode):
+                if not os.path.lexists(dst_path):
+                    missing.append(rel)
+                    continue
+                if not os.path.islink(dst_path) or os.readlink(dst_path) != os.readlink(src_path):
+                    different.append(rel)
+            elif stat.S_ISREG(st.st_mode):
+                if not os.path.lexists(dst_path):
+                    missing.append(rel)
+                    continue
+                if os.path.islink(dst_path) or not dst_path.is_file():
+                    different.append(rel)
+                    continue
+                if not allow_changed and _sha256_file(dst_path) != _sha256_file(src_path):
+                    different.append(rel)
+
+    _visit(backup, target, Path("."))
+    parts = []
+    if missing:
+        parts.append("missing: " + ", ".join(missing))
+    if different:
+        parts.append("different: " + ", ".join(different))
+    if parts:
+        raise ValueError("; ".join(parts))
+
+
+def _same_inode(path: Path, expected: tuple[int, int] | None) -> bool:
+    if expected is None:
+        return False
+    try:
+        st = os.lstat(path)
+        return (st.st_dev, st.st_ino) == expected
+    except OSError:
+        return False
+
+
+def _describe_move_state(source: Path, backup: Path, target: Path, target_root: Path) -> str:
+    parts = []
+    if source.is_symlink():
+        with suppress(OSError):
+            parts.append(f"{source} is a symlink to {os.readlink(source)}")
+    elif os.path.lexists(source):
+        parts.append(f"{source} exists")
+    else:
+        parts.append(f"{source} is missing")
+    if os.path.lexists(backup):
+        parts.append(f"{backup} exists")
+    if os.path.lexists(target):
+        parts.append(f"{target} exists")
+    return (
+        f"Move left in place ({'; '.join(parts)}). "
+        f"Run `asw move-ledger --to ROOT` again (ROOT={shlex.quote(str(target_root))})."
+    )
+
+
+def _raise_post_rename_error(
+    exc: BaseException, source: Path, backup: Path, target: Path, target_root: Path,
+) -> Any:
+    state = _describe_move_state(source, backup, target, target_root)
+    detail = str(exc)
+    msg = f"{detail}\n{state}" if detail else state
+    if isinstance(exc, Exception):
+        raise RuntimeError(msg) from exc
+    if isinstance(exc, KeyboardInterrupt):
+        raise KeyboardInterrupt(msg) from exc
+    raise
+
+
+def _symlink_target_or_ok(target: Path, source: Path) -> None:
+    try:
+        os.symlink(target.resolve(), source)
+    except FileExistsError:
+        if not _symlink_points_to(source, target):
+            raise
+
+
+def _finish_move_metadata(
+    repo_top: Path, source: Path, backup: Path, target: Path, target_root: Path, save_root: bool,
+) -> bool:
+    try:
+        _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
+        if save_root:
+            _write_ledger_root(user_config_path(), target_root)
+            return True
+        return False
+    except BaseException as exc:
+        _raise_post_rename_error(exc, source, backup, target, target_root)
+
+
 def _recover_interrupted_move(
     source: Path, backup: Path, target_root: Path, save_root: bool,
 ) -> int:
     """Finish or explain recovery when ``.agent-swarm`` is absent and ``.agent-swarm.before-move`` exists."""
     repo_top = source.parent
     repo_key = str(repo_top.resolve())
-    restore_cmd = f"mv {shlex.quote(str(backup))} {shlex.quote(str(source))}"
+    drop_trigger_cmd = (
+        f"sqlite3 {shlex.quote(str(source / DB_NAME))} "
+        f"{shlex.quote(f'DROP TRIGGER IF EXISTS {MOVED_TRIGGER_NAME};')}"
+    )
+    restore_cmd = f"mv {shlex.quote(str(backup))} {shlex.quote(str(source))} && {drop_trigger_cmd}"
     target = _central_ledger_path(target_root, repo_top, allow_existing_owner=True)
     if target.is_dir() and not target.is_symlink() and _read_repo_owner(target) == repo_key and (target / DB_NAME).is_file():
-        try:
-            target_rows = _read_snapshot_events(target, check_integrity=True)
-        except (ValueError, OSError, sqlite3.Error) as exc:
+        if not _check_files(backup / DB_NAME):
             raise ValueError(
-                f"Recovery refused: central ledger {target} could not be verified ({exc}). "
-                f"Nothing was changed. Restore the original ledger with `{restore_cmd}`."
-            ) from exc
-        try:
-            backup_rows = _read_snapshot_events(backup)
-        except (ValueError, OSError, sqlite3.Error) as exc:
-            raise ValueError(
-                f"Recovery refused: backup ledger {backup} could not be read for comparison ({exc}). "
+                f"Recovery refused: backup ledger {backup} could not be read for comparison "
+                f"(no regular ledger database at {backup / DB_NAME}). "
                 f"Nothing was changed. Inspect both directories before retrying."
-            ) from exc
-        if target_rows != backup_rows:
-            raise ValueError(
-                f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
-                f"and backup {backup} ({len(backup_rows)}). Nothing was changed. "
-                f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
             )
-        os.symlink(target.resolve(), source)
-        _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
-        saved = False
-        if save_root:
-            _write_ledger_root(user_config_path(), target_root)
-            saved = True
+        backup_conn = _open_database(backup / DB_NAME, "rw")
+        try:
+            try:
+                backup_conn.execute("PRAGMA busy_timeout=5000")
+                backup_conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                raise ValueError(
+                    f"Recovery refused: backup ledger {backup} could not be locked for comparison ({exc}). "
+                    f"Nothing was changed. Inspect both directories before retrying."
+                ) from exc
+            try:
+                target_rows = _read_snapshot_events(target, check_integrity=True)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise ValueError(
+                    f"Recovery refused: central ledger {target} could not be verified ({exc}). "
+                    f"Nothing was changed. Inspect both directories before changing anything."
+                ) from exc
+            try:
+                backup_rows = _read_db_events_from_conn(backup_conn)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise ValueError(
+                    f"Recovery refused: backup ledger {backup} could not be read for comparison ({exc}). "
+                    f"Nothing was changed. Inspect both directories before retrying."
+                ) from exc
+            target_has_all = target_rows[:len(backup_rows)] == backup_rows
+            backup_has_all = backup_rows[:len(target_rows)] == target_rows
+            is_prefix = len(backup_rows) < len(target_rows) and target_has_all
+            if target_rows != backup_rows and not is_prefix:
+                if backup_has_all:
+                    raise ValueError(
+                        f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
+                        f"and backup {backup} ({len(backup_rows)}). Nothing was changed. "
+                        f"Restore the original ledger with `{restore_cmd}`."
+                    )
+                raise ValueError(
+                    f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
+                    f"and backup {backup} ({len(backup_rows)}); both folders hold events the other lacks. "
+                    f"Nothing was changed. Inspect both directories."
+                )
+            try:
+                if is_prefix:
+                    _compare_tree_with_backup(backup, target, allow_changed=True)
+                else:
+                    _compare_tree_with_backup(backup, target)
+            except (ValueError, OSError) as exc:
+                advice = (
+                    f"Inspect both directories carefully before changing anything "
+                    f"(central ledger {target} already has newer events than backup {backup})."
+                    if is_prefix
+                    else f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
+                )
+                raise ValueError(
+                    f"Recovery refused: copied files differ between central ledger {target} and backup {backup} "
+                    f"({exc}). Nothing was changed. {advice}"
+                ) from exc
+            _add_moved_trigger(backup_conn)
+            backup_conn.execute("COMMIT")
+            _symlink_target_or_ok(target, source)
+        except BaseException as exc:
+            if backup_conn.in_transaction:
+                with suppress(sqlite3.Error):
+                    backup_conn.execute("ROLLBACK")
+            if isinstance(exc, ValueError) and str(exc).startswith("Recovery refused:"):
+                raise
+            _raise_post_rename_error(exc, source, backup, target, target_root)
+        finally:
+            backup_conn.close()
+        saved = _finish_move_metadata(repo_top, source, backup, target, target_root, save_root)
         _emit({
             "ok": True,
             "moved": False,
@@ -4091,11 +4820,7 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
                     f"Incomplete move detected: {source} already links to {target} and {backup} exists; "
                     "rerun `asw move-ledger` without --dry-run to finish"
                 )
-            _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
-            saved = False
-            if save_root:
-                _write_ledger_root(user_config_path(), target_root)
-                saved = True
+            saved = _finish_move_metadata(repo_top, source, backup, target, target_root, save_root)
             _emit({
                 "ok": True,
                 "moved": False,
@@ -4122,15 +4847,21 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
 
     repo_top = src_resolved.parent
     repo_key = str(repo_top.resolve())
-    # If an interrupted move left target in place while source still exists, explain clearly.
+    # If an interrupted move left target in place while source still exists, reuse only an exact match.
     name = repo_top.name or "ledger"
     primary = target_root / name
+    reuse_target = False
     if primary.is_dir() and not primary.is_symlink() and _read_repo_owner(primary) == repo_key:
-        raise ValueError(
-            f"Target ledger directory already exists and belongs to this repository: {primary}. "
-            f"If a previous move was interrupted, verify it or move {primary} aside before retrying."
-        )
-    target = _central_ledger_path(target_root, repo_top, allow_existing_owner=False)
+        if not args.dry_run and _check_files(primary / DB_NAME):
+            target = primary
+            reuse_target = True
+        else:
+            raise ValueError(
+                f"Target ledger directory already exists and belongs to this repository: {primary}. "
+                f"If a previous move was interrupted, verify it or move {primary} aside before retrying."
+            )
+    else:
+        target = _central_ledger_path(target_root, repo_top, allow_existing_owner=False)
 
     total_bytes, db_bytes, file_count, skipped = _tree_stats_and_specials(source)
     probe = target_root
@@ -4163,55 +4894,66 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
             return EXIT_OK
 
         private_mkdir(target_root)
-        staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
-        renamed_target = renamed_source = created_link = False
+        staging: Path | None = None
+        staging_id: tuple[int, int] | None = None
+        st_src = os.lstat(source)
+        source_id = (st_src.st_dev, st_src.st_ino)
         src_conn = _open_database(source / DB_NAME, "rw")
         try:
             src_conn.execute("PRAGMA busy_timeout=5000")
-            # Hold the write lock from before copying until the link and guard trigger are committed.
+            # Hold the write lock from before checking/copying until the guard trigger is committed.
             src_conn.execute("BEGIN IMMEDIATE")
-            regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
-            _verify_ledger_copy(source, staging, regular_hashes, symlinks, src_conn=src_conn)
-            os.rename(staging, target)
-            renamed_target = True
+            _check_no_live_workers(source, src_conn=src_conn)
+            if reuse_target:
+                try:
+                    target_rows = _read_snapshot_events(target, check_integrity=True)
+                    src_rows = _read_db_events_from_conn(src_conn)
+                    if target_rows != src_rows:
+                        raise ValueError("event rows differ")
+                    _compare_tree_with_backup(source, target)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise ValueError(
+                        f"Target ledger directory already exists and belongs to this repository: {target} ({exc}). "
+                        f"If a previous move was interrupted, verify it or move {target} aside before retrying."
+                    ) from exc
+            else:
+                staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
+                st = os.lstat(staging)
+                staging_id = (st.st_dev, st.st_ino)
+                regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
+                _verify_ledger_copy(source, staging, regular_hashes, symlinks, src_conn=src_conn)
+                os.rename(staging, target)
+            _check_no_live_workers(source, src_conn=src_conn)
             os.rename(source, backup)
-            renamed_source = True
-            os.symlink(target.resolve(), source)
-            created_link = True
-            has_events = bool(src_conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
-            ).fetchone())
-            if has_events:
-                src_conn.execute(
-                    f"CREATE TRIGGER IF NOT EXISTS {MOVED_TRIGGER_NAME} BEFORE INSERT ON events "
-                    f"BEGIN SELECT RAISE(ABORT, '{MOVED_TRIGGER_MSG}'); END"
-                )
+            _add_moved_trigger(src_conn)
             src_conn.execute("COMMIT")
-        except BaseException:
+            _symlink_target_or_ok(target, source)
+        except BaseException as exc:
             if src_conn.in_transaction:
                 with suppress(sqlite3.Error):
                     src_conn.execute("ROLLBACK")
-            if created_link and source.is_symlink():
-                with suppress(OSError):
-                    source.unlink()
-            if renamed_source and os.path.lexists(backup) and not os.path.lexists(source):
-                os.rename(backup, source)
-            if renamed_target and os.path.lexists(target) and not os.path.lexists(staging):
-                os.rename(target, staging)
-            if os.path.lexists(staging):
-                shutil.rmtree(staging, ignore_errors=True)
-            raise
+            # Decide from disk state, not Python flags, because an interrupt can land before flag assignment.
+            before_source_rename = (
+                not os.path.lexists(backup) and not source.is_symlink() and _same_inode(source, source_id)
+            )
+            if before_source_rename:
+                if staging is not None and os.path.lexists(staging):
+                    shutil.rmtree(staging, ignore_errors=True)
+                if (
+                    os.path.lexists(target)
+                    and not _symlink_points_to(source, target)
+                    and _same_inode(target, staging_id)
+                ):
+                    shutil.rmtree(target, ignore_errors=True)
+                raise
+            _raise_post_rename_error(exc, source, backup, target, target_root)
         finally:
             src_conn.close()
     finally:
         for fd in held_locks:
             os.close(fd)
 
-    _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
-    saved = False
-    if save_root:
-        _write_ledger_root(user_config_path(), target_root)
-        saved = True
+    saved = _finish_move_metadata(repo_top, source, backup, target, target_root, save_root)
     _emit({
         "ok": True,
         "moved": True,
@@ -4272,6 +5014,8 @@ def _build_parser() -> argparse.ArgumentParser:
     start.add_argument("--allowed-prefix", action="append", default=[],
                        help="directory prefix or exact file path G3 takes from the head "
                             "(repeatable; default: [verify] or src/)")
+    start.add_argument("--no-dashboard", action="store_true",
+                       help="do not start or open the web dashboard")
 
     spawn = add("spawn", cmd_spawn, "launch a worker")
     spawn.add_argument("role", metavar="ROLE")
@@ -4298,7 +5042,11 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="tighten this worker's wall timeout below the mission's wall_timeout_s")
 
     collect = add("collect", cmd_collect, "wait for a worker and record its result or failure")
-    collect.add_argument("role", metavar="ROLE")
+    collect.add_argument("role", nargs="?", metavar="ROLE")
+    collect.add_argument("--any", action="store_true",
+                         help="wait for the first active worker to finish or hit a limit")
+    collect.add_argument("--timeout", type=float,
+                         help="with --any: return outcome timeout after this many seconds")
     collect.add_argument("--wall-timeout", type=float)
     collect.add_argument("--stall", type=float)
     collect.add_argument("--poll-interval", type=float, default=0.2)
@@ -4393,6 +5141,8 @@ def _build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--interval", type=float, default=1.0)
     watch.add_argument("--once", action="store_true")
     watch.add_argument("--web", action="store_true", help="serve a local dashboard with swarm launch controls")
+    watch.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+    watch.add_argument("--lock-held", action="store_true", help=argparse.SUPPRESS)
     watch.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
                        help="interactive dashboard (default in a terminal). Use Up/Down to select a worker and Enter for logs")
 
@@ -4420,6 +5170,7 @@ def _prepare(args: argparse.Namespace) -> None:
             args.squad_dir = str(found)
             args.project_dir = str(found.parent.resolve())
         elif args.squad_policy == "create":
+            _refuse_if_before_move_exists(local)
             args.project_dir = str(local.parent.resolve())
             ledger_root = read_ledger_root()
             if ledger_root is not None:
@@ -4510,6 +5261,7 @@ def build_launch_plan(
     # The watch command may not inherit this environment, so name the interpreter that has asw installed.
     watch_argv = [
         resources.stable_path(sys.executable),
+        "-P",
         "-m",
         "asw.cli",
         "watch",
@@ -4553,7 +5305,7 @@ def build_launch_plan(
 
 def _execute_plan(plan: dict[str, Any]) -> int:
     watch_argv = plan["watch_argv"]
-    hint = ["asw", *watch_argv[3:]] if shutil.which("asw") else watch_argv
+    hint = ["asw", *watch_argv[4:]] if shutil.which("asw") else watch_argv
     print(shlex.join(hint), file=sys.stderr)
     argv = plan["steps"][-1]["argv"]
     sys.stdout.flush()
