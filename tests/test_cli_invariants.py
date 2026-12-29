@@ -490,7 +490,14 @@ def test_i8_status_caps_worker_text_and_spills_the_rest(mission, tmp_path, capsy
     texts = {"a": "a" * 5000, "b": "b" * 3000, "c": "c" * 3000, "d": "short"}
     for role, text in texts.items():
         complete(capsys, flags, tmp_path, role, summary=text)
-    code, full = asw(capsys, "status", *flags)
+    code, bounded = asw(capsys, "status", *flags)
+    assert code == 0 and bounded["full_hint"] == "asw status --full"
+    assert all(bounded["workers"][r]["summary_chars"] == len(texts[r]) for r in ("a", "b", "c"))
+    assert bounded["workers"]["d"]["summary"] == "" and bounded["workers"]["d"]["summary_truncated"]
+    assert bounded["workers"]["d"]["summary_chars"] == len(texts["d"])
+    assert not (store.squad_dir / "m1" / "spills").exists()
+
+    code, full = asw(capsys, "status", *flags, "--full")
     assert code == 0 and all(full["workers"][r]["summary"] == t for r, t in texts.items())
 
     code, capped = asw(capsys, "status", *flags, "--inline-caps")

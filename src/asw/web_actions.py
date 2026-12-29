@@ -1164,7 +1164,7 @@ def _replay_claim_commands(
         )
     except ValueError as exc:
         message = redact_text(str(exc))
-        if any(marker in message.lower() for marker in ("claim changed", "checkout changed", "worker changed")):
+        if any(marker in message.lower() for marker in ("claim changed", "checkout changed", "worker changed", "dirty checkout")):
             raise ActionError(message, status=409) from exc
         return 422, {
             "error": message,
