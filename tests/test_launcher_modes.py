@@ -5,6 +5,7 @@ import shlex
 
 import pytest
 
+from _isolation import git_ceiling  # noqa: F401
 from asw import cli
 
 

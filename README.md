@@ -240,7 +240,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 
 Created at the repository root, git-ignored, directories `0700` and files `0600`.
 
-To keep every project's ledger in one folder, set `ledger_root = "/abs/path"` in `${XDG_CONFIG_HOME:-~/.config}/agent-swarm/config.toml`. New projects create `<ledger_root>/<repo>/` and link `.agent-swarm` to it (adding `/.agent-swarm` to `.git/info/exclude`). Existing `.agent-swarm` directories stay where they are until you run `asw move-ledger [--to ROOT] [--dry-run]`, which copies, verifies, links, and keeps the old copy at `.agent-swarm.before-move`.
+To keep every project's ledger in one folder, set `ledger_root = "/abs/path"` in `${XDG_CONFIG_HOME:-~/.config}/agent-swarm/config.toml`. New projects create `<ledger_root>/<repo>/` and link `.agent-swarm` to it (adding `/.agent-swarm` to `.git/info/exclude`). Existing `.agent-swarm` directories stay where they are until you run `asw move-ledger [--to ROOT] [--dry-run]`, which copies, verifies, links, and keeps the old copy at `.agent-swarm.before-move` (with an insert-blocking trigger so late writers cannot commit into the backup). To put the old folder back, remove the `.agent-swarm` symlink, rename `.agent-swarm.before-move` back to `.agent-swarm`, and drop the trigger with `sqlite3 .agent-swarm/ledger.db "DROP TRIGGER IF EXISTS events_moved_no_insert;"`.
 
 - `ledger.db`: the append-only event log (refused on network filesystems).
 - `current`: the active mission id.

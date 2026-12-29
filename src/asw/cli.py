@@ -2377,7 +2377,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
         if args.once or args.render_tui is not None:
             raise ValueError("--web cannot be combined with --once or --[no-]render-tui")
-        return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval)
+        web_kwargs: dict[str, Any] = {}
+        if getattr(args, "project_dir", None):
+            web_kwargs["project"] = Path(args.project_dir)
+        if getattr(args, "squad_link", None):
+            web_kwargs["squad_link"] = Path(args.squad_link)
+        return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval, **web_kwargs)
     tui = args.render_tui
     if tui is None:  # pipes and --once keep the plain text that scripts read
         tui = not args.once and sys.stdin.isatty() and sys.stdout.isatty()
@@ -3851,13 +3856,46 @@ def _copy_ledger_tree(
     return regular_hashes, symlinks, skipped
 
 
+MOVED_TRIGGER_NAME = "events_moved_no_insert"
+MOVED_TRIGGER_MSG = "this ledger was moved; run the command again"
+
+
+def _read_snapshot_events(directory: Path, *, check_integrity: bool = False) -> list[tuple[Any, ...]]:
+    """Read event rows from a scratch copy of ``<directory>/ledger.db`` (and WAL) without mutating it."""
+    db_path = directory / DB_NAME
+    if not _check_files(db_path):
+        raise ValueError(f"No regular ledger database at {db_path}")
+    wal_path = Path(f"{db_path}-wal")
+    has_wal = os.path.lexists(wal_path)
+    with tempfile.TemporaryDirectory(prefix="asw-move-check-") as scratch:
+        copy_db = Path(scratch) / DB_NAME
+        shutil.copyfile(db_path, copy_db)
+        if has_wal:
+            shutil.copyfile(wal_path, f"{copy_db}-wal")
+            conn = _open_database(copy_db, "rw")
+        else:
+            conn = _open_database(copy_db, "ro", immutable=True)
+        try:
+            if check_integrity:
+                integrity = conn.execute("PRAGMA integrity_check").fetchall()
+                if integrity != [("ok",)]:
+                    raise ValueError(f"failed integrity_check: {integrity}")
+            return _read_db_events_from_conn(conn)
+        finally:
+            conn.close()
+
+
 def _verify_ledger_copy(
     source: Path, staging: Path, regular_hashes: dict[str, str], symlinks: dict[str, str],
+    *, src_conn: sqlite3.Connection | None = None,
 ) -> None:
     """Verify SQLite integrity, identical event rows, symlink targets, and file SHA-256 digests."""
-    src_rows = LedgerStore(source)._read_ledger(
-        lambda conn, ok: _read_db_events_from_conn(conn) if ok else []
-    )
+    if src_conn is not None:
+        src_rows = _read_db_events_from_conn(src_conn)
+    else:
+        src_rows = LedgerStore(source)._read_ledger(
+            lambda conn, ok: _read_db_events_from_conn(conn) if ok else []
+        )
     dst_db = staging / DB_NAME
     dst_conn = _open_database(dst_db, "ro", immutable=True)
     try:
@@ -3885,10 +3923,31 @@ def _recover_interrupted_move(
     """Finish or explain recovery when ``.agent-swarm`` is absent and ``.agent-swarm.before-move`` exists."""
     repo_top = source.parent
     repo_key = str(repo_top.resolve())
+    restore_cmd = f"mv {shlex.quote(str(backup))} {shlex.quote(str(source))}"
     target = _central_ledger_path(target_root, repo_top, allow_existing_owner=True)
     if target.is_dir() and not target.is_symlink() and _read_repo_owner(target) == repo_key and (target / DB_NAME).is_file():
+        try:
+            target_rows = _read_snapshot_events(target, check_integrity=True)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise ValueError(
+                f"Recovery refused: central ledger {target} could not be verified ({exc}). "
+                f"Nothing was changed. Restore the original ledger with `{restore_cmd}`."
+            ) from exc
+        try:
+            backup_rows = _read_snapshot_events(backup)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise ValueError(
+                f"Recovery refused: backup ledger {backup} could not be read for comparison ({exc}). "
+                f"Nothing was changed. Inspect both directories before retrying."
+            ) from exc
+        if target_rows != backup_rows:
+            raise ValueError(
+                f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
+                f"and backup {backup} ({len(backup_rows)}). Nothing was changed. "
+                f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
+            )
         os.symlink(target.resolve(), source)
-        _ensure_git_exclude(repo_top, (f"/{SQUAD}", f"/{SQUAD}{BEFORE_MOVE_SUFFIX}"))
+        _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
         saved = False
         if save_root:
             _write_ledger_root(user_config_path(), target_root)
@@ -3906,7 +3965,7 @@ def _recover_interrupted_move(
     raise ValueError(
         f"Incomplete move detected: {source} is missing, {backup} exists, "
         f"and no matching central ledger was found at {target}. "
-        f"Restore the original ledger with `mv {shlex.quote(str(backup))} {shlex.quote(str(source))}`."
+        f"Restore the original ledger with `{restore_cmd}`."
     )
 
 
@@ -3936,6 +3995,40 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
             )
         assert_local_filesystem(target_root)
         return _recover_interrupted_move(source, backup, target_root, save_root)
+
+    if source.is_symlink() and os.path.lexists(backup):
+        repo_top = source.parent
+        repo_key = str(repo_top.resolve())
+        target = _central_ledger_path(target_root, repo_top, allow_existing_owner=True)
+        try:
+            points_here = (
+                target.is_dir() and not target.is_symlink()
+                and _read_repo_owner(target) == repo_key
+                and source.resolve(strict=True) == target.resolve(strict=True)
+            )
+        except OSError:
+            points_here = False
+        if points_here:
+            if args.dry_run:
+                raise ValueError(
+                    f"Incomplete move detected: {source} already links to {target} and {backup} exists; "
+                    "rerun `asw move-ledger` without --dry-run to finish"
+                )
+            _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
+            saved = False
+            if save_root:
+                _write_ledger_root(user_config_path(), target_root)
+                saved = True
+            _emit({
+                "ok": True,
+                "moved": False,
+                "recovered": True,
+                "source": source,
+                "target": target.resolve(),
+                "backup": backup,
+                "ledger_root_saved": saved,
+            })
+            return EXIT_OK
 
     if source.is_symlink():
         raise ValueError(f"Refusing to move {source}: it is already a symlink")
@@ -3995,16 +4088,32 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
         private_mkdir(target_root)
         staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
         renamed_target = renamed_source = created_link = False
+        src_conn = _open_database(source / DB_NAME, "rw")
         try:
+            src_conn.execute("PRAGMA busy_timeout=5000")
+            # Hold the write lock from before copying until the link and guard trigger are committed.
+            src_conn.execute("BEGIN IMMEDIATE")
             regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
-            _verify_ledger_copy(source, staging, regular_hashes, symlinks)
+            _verify_ledger_copy(source, staging, regular_hashes, symlinks, src_conn=src_conn)
             os.rename(staging, target)
             renamed_target = True
             os.rename(source, backup)
             renamed_source = True
             os.symlink(target.resolve(), source)
             created_link = True
+            has_events = bool(src_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+            ).fetchone())
+            if has_events:
+                src_conn.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS {MOVED_TRIGGER_NAME} BEFORE INSERT ON events "
+                    f"BEGIN SELECT RAISE(ABORT, '{MOVED_TRIGGER_MSG}'); END"
+                )
+            src_conn.execute("COMMIT")
         except BaseException:
+            if src_conn.in_transaction:
+                with suppress(sqlite3.Error):
+                    src_conn.execute("ROLLBACK")
             if created_link and source.is_symlink():
                 with suppress(OSError):
                     source.unlink()
@@ -4015,6 +4124,8 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
             if os.path.lexists(staging):
                 shutil.rmtree(staging, ignore_errors=True)
             raise
+        finally:
+            src_conn.close()
     finally:
         for fd in held_locks:
             os.close(fd)
@@ -4224,11 +4335,14 @@ def _prepare(args: argparse.Namespace) -> None:
     watching = args.squad_policy == "lenient" or (args.squad_policy == "status" and args.watch)
     args.squad_dir_explicit = args.squad_dir is not None
     args.squad_link = None
+    args.project_dir = None
     if args.squad_dir is None:
         found, local = _search_squad_dir(None)
         if found is not None:
             args.squad_dir = str(found)
+            args.project_dir = str(found.parent.resolve())
         elif args.squad_policy == "create":
+            args.project_dir = str(local.parent.resolve())
             ledger_root = read_ledger_root()
             if ledger_root is not None:
                 args.squad_dir = str(_central_ledger_path(ledger_root, local.parent))
@@ -4236,7 +4350,13 @@ def _prepare(args: argparse.Namespace) -> None:
             else:
                 args.squad_dir = str(local)
         elif watching:  # watch looks where start will create it
-            args.squad_dir = str(default_squad_dir())
+            args.project_dir = str(local.parent.resolve())
+            ledger_root = read_ledger_root()
+            if ledger_root is not None:
+                args.squad_dir = str(_central_ledger_path(ledger_root, local.parent))
+                args.squad_link = str(local)
+            else:
+                args.squad_dir = str(local)
         else:
             raise ValueError("No .agent-swarm directory here or in any parent directory: run asw start")
     if args.mission_policy in ("current", "status") and args.mission_id is None and not watching:

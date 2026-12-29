@@ -637,9 +637,9 @@ class TestMoveLedger:
         assert code != 0 and "interrupted" in out["message"].lower()
         assert not squad.is_symlink()
 
-        # Case 2: crash after step 2 (target has valid ledger + owner, source missing, backup exists).
+        # Case 2: crash after step 2 (target has matching ledger + owner, source missing, backup exists).
         squad.rename(backup)
-        LedgerStore.init(target).append("m1", EventType.MISSION_INIT)
+        cli._backup_sqlite_db(backup, target / DB_NAME)
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
         assert code == 0 and out["recovered"] is True and out["ledger_root_saved"] is True
         assert squad.is_symlink() and squad.resolve() == target.resolve()
@@ -651,3 +651,262 @@ class TestMoveLedger:
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
         assert code != 0 and "mv " in out["message"]
         assert str(backup) in out["message"]
+
+    def test_move_ledger_blocks_concurrent_sqlite_writer_and_adds_trigger(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        real_verify = cli._verify_ledger_copy
+        writer_proc: list[subprocess.Popen[str]] = []
+
+        def verify_with_waiting_writer(source, staging, regular_hashes, symlinks, *, src_conn=None):
+            env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "asw.cli", "decide", "--squad-dir", str(source),
+                 "--mission-id", "m1", "--role", "lead", "--what", "late-race",
+                 "--why", "should-be-blocked", "--evidence", "", "--result", "aborted"],
+                cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            writer_proc.append(proc)
+            # Wait until the writer is blocked on SQLite's write lock held by move-ledger.
+            time.sleep(0.4)
+            assert proc.poll() is None, "second writer should still be waiting on BEGIN IMMEDIATE"
+            return real_verify(source, staging, regular_hashes, symlinks, src_conn=src_conn)
+
+        with patch.object(cli, "_verify_ledger_copy", side_effect=verify_with_waiting_writer):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["moved"] is True
+
+        proc = writer_proc[0]
+        stdout, stderr = proc.communicate(timeout=10)
+        assert proc.returncode != 0
+        assert cli.MOVED_TRIGGER_MSG in (stdout + stderr)
+
+        target = Path(out["target"])
+        tconn = sqlite3.connect(str(target / DB_NAME))
+        try:
+            target_triggers = [r[0] for r in tconn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
+            target_whats = [json.loads(r[0]).get("what") for r in tconn.execute("SELECT payload_json FROM events")]
+        finally:
+            tconn.close()
+        assert cli.MOVED_TRIGGER_NAME not in target_triggers
+        assert "late-race" not in target_whats
+
+        bconn = sqlite3.connect(str(backup / DB_NAME))
+        try:
+            backup_triggers = [r[0] for r in bconn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
+            backup_whats = [json.loads(r[0]).get("what") for r in bconn.execute("SELECT payload_json FROM events")]
+        finally:
+            bconn.close()
+        assert cli.MOVED_TRIGGER_NAME in backup_triggers
+        assert "late-race" not in backup_whats
+
+    def test_move_ledger_rollback_leaves_no_trigger(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        with patch.object(cli.os, "symlink", side_effect=OSError("symlink boom")):
+            code, _ = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        conn = sqlite3.connect(str(squad / DB_NAME))
+        try:
+            triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
+        finally:
+            conn.close()
+        assert cli.MOVED_TRIGGER_NAME not in triggers
+        code, _ = _run_asw(capsys, "decide", "--mission-id", "m1", "--role", "lead",
+                           "--what", "after-rollback", "--why", "ok", "--evidence", "", "--result", "ok")
+        assert code == 0
+
+    def test_move_ledger_recovery_verifies_integrity_and_parity(self, tmp_path, monkeypatch, capsys):
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+        cfg = xdg / "agent-swarm" / "config.toml"
+
+        squad.rename(backup)
+        target.mkdir(parents=True)
+        write_private_text(target / cli.REPO_OWNER_FILE, str(repo) + "\n")
+
+        # Case A: corrupt central DB.
+        (target / DB_NAME).write_bytes(b"not a valid sqlite database")
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        assert "nothing was changed" in out["message"].lower()
+        assert not os.path.lexists(squad)
+        assert not cfg.exists()
+
+        # Case B: valid SQLite DB, but events differ from backup.
+        (target / DB_NAME).unlink()
+        LedgerStore.init(target).append("m1", EventType.MISSION_INIT)
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        assert "differ" in out["message"].lower()
+        assert "nothing was changed" in out["message"].lower()
+        assert not os.path.lexists(squad)
+        assert not cfg.exists()
+
+    def test_move_ledger_recovery_after_symlink_finishes_remaining_steps(self, tmp_path, monkeypatch, capsys):
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+
+        # Simulate crash right after os.symlink (before git exclude and saving ledger_root).
+        target.mkdir(parents=True)
+        write_private_text(target / cli.REPO_OWNER_FILE, str(repo) + "\n")
+        cli._backup_sqlite_db(squad, target / DB_NAME)
+        squad.rename(backup)
+        os.symlink(target.resolve(), squad)
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root), "--dry-run")
+        assert code != 0 and "without --dry-run" in out["message"]
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["recovered"] is True and out["moved"] is False
+        assert out["ledger_root_saved"] is True
+        exclude_lines = _git_exclude_path(repo).read_text(encoding="utf-8").splitlines()
+        assert "/.agent-swarm" in exclude_lines
+        assert "/.agent-swarm.before-move" in exclude_lines
+        assert cli.read_ledger_root() == target_root.resolve()
+
+    def test_dashboard_new_central_project_and_symlink_project(self, tmp_path, monkeypatch):
+        import urllib.request
+        from asw import web, web_actions, web_lead
+
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+        central = tmp_path / "central"
+        central.mkdir()
+        _write_user_config(xdg, f'ledger_root = "{central}"\n')
+
+        repo = _init_repo(tmp_path / "newproj")
+        wt_root = tmp_path / "worktrees"
+        wt_root.mkdir()
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stub_claude = bin_dir / "claude"
+        stub_claude.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub_claude.chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        (repo / "agentswarm.toml").write_text(
+            f'[runtime]\nworktree_root = "{wt_root}"\n'
+            '[verify]\nallowed_diff_prefixes = ["src/", "custom-dir/"]\n'
+            '[harnesses]\nanthropic = "claude"\n'
+            '[roles.scout]\nprovider_family = "anthropic"\nmodel = "test-model"\n'
+            '[domains.codebase_readonly]\nread_only = true\ncapabilities = ["read", "search"]\n'
+            '[domains.codebase_write]\nread_only = false\ncapabilities = ["read", "search", "write_owned_source"]\n',
+            encoding="utf-8",
+        )
+        sub = repo / "src"
+        sub.mkdir()
+        monkeypatch.chdir(sub)
+
+        parser = cli._build_parser()
+        args = parser.parse_args(["watch", "--web"])
+        cli._prepare(args)
+        expected_central = (central / "newproj").resolve()
+        expected_link = repo / ".agent-swarm"
+        assert Path(args.squad_dir).resolve() == expected_central
+        assert Path(args.project_dir).resolve() == repo
+        assert Path(args.squad_link) == expected_link
+
+        def _req(server, path, body=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Authorization": f"Bearer {server.token}"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                headers["Origin"] = server.origin
+            req = urllib.request.Request(server.origin + path, data=data, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                return err.code, json.loads(err.read().decode("utf-8"))
+
+        import threading
+        with web.Dashboard(
+            Path(args.squad_dir).absolute(), args.mission_id, args.interval,
+            project=Path(args.project_dir), squad_link=Path(args.squad_link),
+        ) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                status, setup = _req(server, "/api/setup")
+                assert status == 200
+                assert setup["project"] == "newproj"
+                assert setup["is_git_repo"] is True
+                assert "custom-dir/" in setup["default_allowed_prefixes"]
+
+                # Run real `asw start`, then stop at `spawn` so we assert start created the central layout.
+                real_run = web_actions._run
+                recorded_cmds = []
+
+                def intercept_spawn(argv, timeout=60):
+                    recorded_cmds.append(list(argv))
+                    if len(argv) > 3 and argv[3] == "spawn":
+                        raise ValueError("stop-after-start")
+                    return real_run(argv, timeout=timeout)
+
+                with patch.object(web_actions, "_run", side_effect=intercept_spawn):
+                    status, body = _req(server, "/api/start", {
+                        "objective": "first dashboard mission",
+                        "done": "created central ledger",
+                        "workers": [{"role": "scout", "task": "look", "profile": "scout", "provider": "anthropic", "write": False}],
+                    })
+                # start succeeded, spawn failed (intercepted), abort ran cleanly.
+                assert status == 400 and "stop-after-start" in json.dumps(body)
+                assert expected_central.is_dir() and not expected_central.is_symlink()
+                assert stat.S_IMODE(expected_central.stat().st_mode) == PRIVATE_DIR
+                assert (expected_central / cli.REPO_OWNER_FILE).read_text(encoding="utf-8").strip() == str(repo)
+                assert expected_link.is_symlink() and expected_link.resolve() == expected_central
+                assert "/.agent-swarm" in _git_exclude_path(repo).read_text(encoding="utf-8").splitlines()
+                assert "--squad-dir" not in recorded_cmds[0]
+
+                mission = recorded_cmds[0][recorded_cmds[0].index("--mission-id") + 1]
+                events = LedgerStore(expected_central).events(mission)
+                plan = next(e for e in events if e.event_type is EventType.MISSION_PLAN)
+                assert plan.payload["defaults"]["base_repo"] == str(repo)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+        # Existing symlinked project and direct central folder both resolve to the repo.
+        assert web_actions.project_dir(expected_link) == repo
+        assert web_lead._project_dir(expected_link) == repo
+        assert web_actions.project_dir(expected_central) == repo
+        assert web_lead._project_dir(expected_central) == repo
+
+        # Lead mode first start on a second new project also creates folder, owner file, and link.
+        repo2 = _init_repo(tmp_path / "newlead")
+        (repo2 / "agentswarm.toml").write_text(
+            f'[runtime]\nworktree_root = "{wt_root}"\n[harnesses]\nanthropic = "claude"\n',
+            encoding="utf-8",
+        )
+        central2 = (central / "newlead").resolve()
+        link2 = repo2 / ".agent-swarm"
+        lead_cmds = []
+        real_run_lead = web_actions._run
+
+        def lead_run_wrapper(argv, timeout=60):
+            lead_cmds.append(list(argv))
+            return real_run_lead(argv, timeout=timeout)
+
+        with patch.object(web_actions, "_run", side_effect=lead_run_wrapper), \
+             patch.object(web_actions, "start_filtered", side_effect=RuntimeError("stop-lead")):
+            with pytest.raises(web_actions.ActionError, match="stop-lead"):
+                web_actions.launch(
+                    central2,
+                    {"mode": "lead", "lead": "claude", "playbook": "investigate",
+                     "objective": "lead mission", "done": "done", "checks": ["c1"]},
+                    project=repo2, squad_link=link2,
+                )
+        assert "--squad-dir" not in lead_cmds[0]
+        assert central2.is_dir()
+        assert (central2 / cli.REPO_OWNER_FILE).read_text(encoding="utf-8").strip() == str(repo2)
+        assert link2.is_symlink() and link2.resolve() == central2
