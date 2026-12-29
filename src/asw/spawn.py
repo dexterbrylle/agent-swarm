@@ -484,9 +484,9 @@ def check_budgets_before_spawn(
     budget = state.budget
     workers = state.workers.values()
     if spent_usd is None:
-        spent_usd = sum(w.get("cost_usd", 0.0) for w in workers)
+        spent_usd = sum(float(w.get("cost_usd") or 0.0) for w in workers)
     if spent_tokens is None:
-        spent_tokens = sum(w.get("tokens_used", 0) for w in workers)
+        spent_tokens = sum(int(w.get("tokens_used") or 0) for w in workers)
     if state.spawns_used >= budget.max_spawns:
         raise BudgetExceededError(f"max_spawns reached: {state.spawns_used}/{budget.max_spawns}")
     if state.wave > budget.max_waves:
@@ -814,13 +814,41 @@ def _tokens(*values: Any) -> int:
     return int(sum(_number(v) for v in values))
 
 
-def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
-    """``claude`` and ``agy`` envelopes, single or stream-json: the last result and the last usage win.
+def _cost_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
 
-    agy's stream-json wraps its final envelope as ``{"event": "result", "result": {...}}``.
+
+def _usage_tokens(usage: dict[str, Any]) -> int:
+    return _tokens(
+        usage.get("input_tokens", usage.get("inputTokens")),
+        usage.get("output_tokens", usage.get("outputTokens")),
+        usage.get("cache_creation_input_tokens"),
+        usage.get("cache_read_input_tokens", usage.get("cache_read_tokens")),
+    )
+
+
+def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float | None]:
+    """``claude`` and ``agy`` envelopes, single or stream-json.
+
+    A killed worker never writes its final result envelope, so usage is accumulated from its
+    streamed assistant messages (one entry per message id/step, latest usage wins). Once a final
+    envelope with usage exists, only that envelope's usage counts. agy's stream-json wraps its
+    final envelope as ``{"event": "result", "result": {...}}``.
     """
-    result, tokens, cost = None, 0, 0.0
-    for envelope in envelopes:
+    result, final_tokens, final_cost = None, None, None
+    streamed: dict[Any, tuple[int, float | None]] = {}
+
+    def usage_cost(source: dict[str, Any], usage: dict[str, Any]) -> float | None:
+        cost = _cost_number(source.get("total_cost_usd", source.get("cost_usd")))
+        if cost is None and isinstance(usage.get("cost"), dict):
+            cost = _cost_number(usage["cost"].get("total"))
+        return cost
+
+    for index, envelope in enumerate(envelopes):
         if _result_dict(envelope) is not None:  # a bare WorkerResult: its own numbers are not the host's
             continue
         inner = envelope.get("result")
@@ -831,27 +859,47 @@ def _envelope_result(envelopes: list[dict[str, Any]]) -> tuple[dict[str, Any] | 
             None,
         )
         result = found or result
+        message = envelope.get("message") if isinstance(envelope.get("message"), dict) else None
+        step = envelope.get("step_update") if isinstance(envelope.get("step_update"), dict) else None
+        is_assistant = envelope.get("type") in ("assistant", "message_end") or envelope.get("event") == "assistant"
+        if message is not None and is_assistant and message.get("role", "assistant") == "assistant":
+            usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+            if usage:
+                key = message.get("id")
+                key = key if isinstance(key, str) and key else ("message", index)
+                streamed[key] = (_usage_tokens(usage), usage_cost(envelope, usage))
+            continue
+        if envelope.get("event") == "step_update" and step is not None:
+            usage = step.get("usage") if isinstance(step.get("usage"), dict) else {}
+            if usage:
+                step_index = step.get("step_index")
+                key = ("step", step_index) if isinstance(step_index, int) else ("step", index)
+                streamed[key] = (_usage_tokens(usage), usage_cost(step, usage))
+            continue
         usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-        tokens = _tokens(
-            usage.get("input_tokens", usage.get("inputTokens")),
-            usage.get("output_tokens", usage.get("outputTokens")),
-            usage.get("cache_creation_input_tokens"),
-            usage.get("cache_read_input_tokens", usage.get("cache_read_tokens")),
-        ) or tokens
-        cost = _number(envelope.get("total_cost_usd", envelope.get("cost_usd"))) or cost
-    return result, tokens, cost
+        if usage:
+            final_tokens = _usage_tokens(usage)
+            final_cost = usage_cost(envelope, usage)
+    if final_tokens is not None:
+        return result, final_tokens, final_cost
+    tokens = sum(tokens for tokens, _ in streamed.values())
+    costs = [cost for _, cost in streamed.values() if cost is not None]
+    return result, tokens, (sum(costs) if costs else None)
 
 
 def _codex_result(
     events: list[dict[str, Any]], codex_output_path: Path | None
-) -> tuple[dict[str, Any] | None, int, float]:
-    tokens, cost, message = 0, 0.0, None
+) -> tuple[dict[str, Any] | None, int, float | None]:
+    tokens, cost, saw_cost, message = 0, 0.0, False, None
     for event in events:
         kind = event.get("type")
         if kind == "turn.completed" and isinstance(event.get("usage"), dict):
             usage = event["usage"]
             tokens += _tokens(usage.get("input_tokens"), usage.get("output_tokens"))
-            cost += _number(event.get("cost_usd", usage.get("cost_usd")))
+            reported = _cost_number(event.get("cost_usd", usage.get("cost_usd")))
+            if reported is not None:
+                saw_cost = True
+                cost += reported
         elif kind == "item.completed" and isinstance(event.get("item"), dict):
             item = event["item"]
             if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
@@ -862,10 +910,10 @@ def _codex_result(
             result = _result_dict(Path(codex_output_path).read_text(encoding="utf-8"))
         except OSError:
             result = None
-    return result or _result_dict(message), tokens, cost
+    return result or _result_dict(message), tokens, (cost if saw_cost else None)
 
 
-def _pi_result(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
+def _pi_result(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float | None]:
     """Usage is on the assistant message of ``message_end``; ``turn_end`` repeats it, so use it only as a fallback."""
 
     def assistant(kind: str) -> list[dict[str, Any]]:
@@ -876,25 +924,28 @@ def _pi_result(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int
         ]
 
     messages = assistant("message_end") or assistant("turn_end")
-    tokens, cost, result = 0, 0.0, None
+    tokens, cost, saw_cost, result = 0, 0.0, False, None
     for message in messages:
         usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
         tokens += _tokens(
             usage.get("input"), usage.get("output"), usage.get("cacheRead"), usage.get("cacheWrite")
         )
-        cost += _number(usage["cost"].get("total")) if isinstance(usage.get("cost"), dict) else 0.0
+        reported = _cost_number(usage["cost"].get("total")) if isinstance(usage.get("cost"), dict) else None
+        if reported is not None:
+            saw_cost = True
+            cost += reported
         content = message.get("content")
         text = content if isinstance(content, str) else "".join(
             part.get("text", "") for part in content or []
             if isinstance(part, dict) and part.get("type") == "text"
         )
         result = _result_dict(text) or result
-    return result, tokens, cost
+    return result, tokens, (cost if saw_cost else None)
 
 
 def extract_host_result_and_usage(
     harness: str, raw_stdout: str, *, codex_output_path: Path | None = None
-) -> tuple[dict[str, Any] | None, int, float]:
+) -> tuple[dict[str, Any] | None, int, float | None]:
     """``(result, tokens_used, cost_usd)`` from a worker's own CLI output.
 
     Spend is what the host observed in the CLI envelope, never what the worker wrote:
@@ -904,7 +955,7 @@ def extract_host_result_and_usage(
     if harness not in ("claude", "agy", "codex", "pi"):
         raise ValueError(f"Unknown harness: {harness}")
 
-    def parse(objects: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float]:
+    def parse(objects: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, int, float | None]:
         if harness == "codex":
             result, tokens, cost = _codex_result(objects, codex_output_path)
         elif harness == "pi":
@@ -927,7 +978,7 @@ def extract_host_result_and_usage(
     return _result_with_host_usage(result, tokens, cost), tokens, cost
 
 
-def _result_with_host_usage(result: dict[str, Any], tokens: int, cost: float) -> dict[str, Any]:
+def _result_with_host_usage(result: dict[str, Any], tokens: int, cost: float | None) -> dict[str, Any]:
     dropped = list(getattr(result, "dropped_keys", ()))
     clean = {k: v for k, v in result.items() if k not in ("tokens_used", "cost_usd")}
     return _ResultDict({**clean, "tokens_used": tokens, "cost_usd": cost}, dropped_keys=dropped)
@@ -962,7 +1013,7 @@ def _pi_messages(path: Path) -> list[dict[str, Any]]:
     return messages
 
 
-def _read_host_output(harness: str, path: Path) -> tuple[dict[str, Any] | None, int, float]:
+def _read_host_output(harness: str, path: Path) -> tuple[dict[str, Any] | None, int, float | None]:
     if harness == "pi" and (messages := _pi_messages(path)):
         result, tokens, cost = _pi_result(messages)
         if result is not None:
@@ -980,7 +1031,7 @@ _UNSET = object()
 def collect_worker_result(
     store: LedgerStore, mission_id: str, role: str, *, squad_dir: Path | None = None,
     spawn_token: Any = _UNSET, log_path: Any = _UNSET, dropped_keys: list[str] | None = None,
-) -> tuple[Path, dict[str, Any], int, float]:
+) -> tuple[Path, dict[str, Any], int, float | None]:
     """Read ``role``'s recorded output, and write ``<mission>/results/<role>.json`` from this process.
 
     Bound to the launch current when collection starts: a relaunch yields an error instead of
@@ -1045,18 +1096,18 @@ def collect_worker_result(
 
 def host_usage(
     store: LedgerStore, mission_id: str, role: str, spawn_token: Any = _UNSET, log_path: Any = _UNSET
-) -> tuple[int, float]:
-    """Spend observed in ``role``'s CLI output; ``(0, 0.0)`` when there is none to read."""
+) -> tuple[int, float | None]:
+    """Spend observed in ``role``'s CLI output; ``(0, None)`` when there is none to read."""
     try:
         details = mission_state(store.events(mission_id)).workers[role].get("details", {})
         if spawn_token is not _UNSET and details.get("spawn_token") != spawn_token:
-            return 0, 0.0
+            return 0, None
         if log_path is not _UNSET and str(details.get("log_path") or "") != str(log_path):
-            return 0, 0.0
+            return 0, None
         log_path = Path(details["log_path"])
         _, tokens, cost = _read_host_output(details["harness"], log_path)
     except (KeyError, OSError, ValueError):
-        return 0, 0.0
+        return 0, None
     return tokens, cost
 
 
@@ -1747,6 +1798,17 @@ def reap_worker(
         # Discard what is confirmed gone before reporting the group whose ownership is unknown.
         discard_captures(events, role)
         raise
+    reap_payload: dict[str, Any] = {"reason": redact_text(reason)}
+    prior_latest = next((e.event_type for e in reversed(events) if e.role == role and e.event_type in (
+        EventType.WORKER_SPAWNING, EventType.WORKER_REAP)), None)
+    if prior_latest is not EventType.WORKER_REAP:
+        tokens, cost = host_usage(
+            store, mission_id, role,
+            spawn_token=state.workers[role].get("details", {}).get("spawn_token", _UNSET),
+        )
+        if tokens or cost is not None:
+            reap_payload["tokens_used"] = tokens
+            reap_payload["cost_usd"] = cost
     cleanup_events = None
     with store.transaction() as tx:
         recorded = tx.events(mission_id)
@@ -1763,7 +1825,7 @@ def reap_worker(
         if not started:
             if latest is not EventType.WORKER_REAP:
                 cleanup_events = [*recorded, tx.append(
-                    mission_id, EventType.WORKER_REAP, {"reason": redact_text(reason)}, role)]
+                    mission_id, EventType.WORKER_REAP, reap_payload, role)]
             else:
                 cleanup_events = recorded
     if cleanup_events is not None:

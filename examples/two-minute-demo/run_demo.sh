@@ -177,7 +177,7 @@ start, end, mode, verify, code = float(sys.argv[3]), float(sys.argv[4]), sys.arg
 gates = finish.get("gate_results", {})
 workers = status.get("workers", {})
 tokens = sum(int(w.get("tokens_used", 0)) for w in workers.values())
-cost = sum(float(w.get("cost_usd", 0.0)) for w in workers.values())
+cost = sum(float(w.get("cost_usd") or 0.0) for w in workers.values())
 print()
 for name in ("G1", "G2", "G3", "G4"):
     gate = gates.get(name, {})

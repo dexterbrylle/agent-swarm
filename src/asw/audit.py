@@ -31,7 +31,9 @@ from asw.evidence import parse_ledger_time as _parse_time
 from asw.redact import contains_secret
 from asw.schema import EventType, LedgerEvent, valid_claim_id, worker_result_from_dict
 from asw.spawn import mission_state
-from asw.store import FINISHED_STATUS, ROLE_RE, effective_spend, malformed_spend_count, raw_spend
+from asw.store import (
+    FINISHED_STATUS, ROLE_RE, effective_spend_detail, malformed_spend_count, raw_spend_detail,
+)
 
 DEFAULT_STALE_HOURS = 24.0
 DEFAULT_ABANDONED_HOURS = 168.0
@@ -185,8 +187,8 @@ def audit_mission(
 ) -> dict[str, Any]:
     valid = [event for event in events if _well_formed(event)]
     kinds = [e.event_type for e in valid]
-    raw = raw_spend(valid)
-    effective = effective_spend(valid)
+    raw = raw_spend_detail(valid)
+    effective = effective_spend_detail(valid)
     bad_spend = malformed_spend_count(valid)
     parsed_times = [dt for e in valid if (dt := _event_time(e)) is not None]
     first_ts = _format_utc(min(parsed_times)) if parsed_times else None
@@ -217,10 +219,15 @@ def audit_mission(
         "coverage": coverage,
         "checklist": _resolutions(valid),
         "spend": {
-            "raw_usd": round(raw[0], 6),
+            "raw_usd": None if raw[0] is None else round(raw[0], 6),
             "raw_tokens": raw[1],
-            "effective_usd": round(effective[0], 6),
+            "effective_usd": None if effective[0] is None else round(effective[0], 6),
             "effective_tokens": effective[1],
+            **(
+                {"cost_incomplete": True}
+                if raw[2] or effective[2]
+                else {}
+            ),
         },
     }
 
@@ -412,7 +419,13 @@ def _totals(missions: list[dict[str, Any]]) -> dict[str, Any]:
     claims = total(("coverage", "claims_total"))
     independent = total(("coverage", "independently_verified"))
     life = [m["lifecycle"]["status"] for m in missions]
-    return {
+
+    def usd(key: str) -> float | None:
+        values = [m["spend"][key] for m in missions if m["spend"][key] is not None]
+        return round(sum(values), 6) if values else None
+
+    cost_incomplete = any(m["spend"].get("cost_incomplete") for m in missions)
+    totals = {
         "missions": len(missions),
         "events": total(("events",)),
         "unreadable_events": total(("unreadable_events",)),
@@ -438,11 +451,14 @@ def _totals(missions: list[dict[str, Any]]) -> dict[str, Any]:
         "resolutions_without_evidence": total(("checklist", "without_evidence")),
         "lifecycle": {name: life.count(name) for name in ("ACTIVE", "STALE", "ABANDONED", "FINISHED", "UNKNOWN")},
         "missions_without_finish_event": sum(not m["lifecycle"]["has_finish_event"] for m in missions),
-        "raw_usd": round(sum(m["spend"]["raw_usd"] for m in missions), 6),
+        "raw_usd": usd("raw_usd"),
         "raw_tokens": total(("spend", "raw_tokens")),
-        "effective_usd": round(sum(m["spend"]["effective_usd"] for m in missions), 6),
+        "effective_usd": usd("effective_usd"),
         "effective_tokens": total(("spend", "effective_tokens")),
     }
+    if cost_incomplete:
+        totals["cost_incomplete"] = True
+    return totals
 
 
 def _findings(missions: list[dict[str, Any]], totals: dict[str, Any]) -> list[dict[str, Any]]:
@@ -505,18 +521,16 @@ def _findings(missions: list[dict[str, Any]], totals: dict[str, Any]) -> list[di
         totals["resolutions_without_rationale"],
         where(lambda m: m["checklist"]["without_rationale"]),
     )
+    def double_counts(m: dict[str, Any]) -> bool:
+        raw_usd = m["spend"]["raw_usd"] if m["spend"]["raw_usd"] is not None else 0.0
+        eff_usd = m["spend"]["effective_usd"] if m["spend"]["effective_usd"] is not None else 0.0
+        return raw_usd > eff_usd or m["spend"]["raw_tokens"] > m["spend"]["effective_tokens"]
+
     add(
         "RAW_SPEND_DOUBLE_COUNTS",
         "low",
-        sum(
-            m["spend"]["raw_usd"] > m["spend"]["effective_usd"]
-            or m["spend"]["raw_tokens"] > m["spend"]["effective_tokens"]
-            for m in missions
-        ),
-        where(
-            lambda m: m["spend"]["raw_usd"] > m["spend"]["effective_usd"]
-            or m["spend"]["raw_tokens"] > m["spend"]["effective_tokens"]
-        ),
+        sum(double_counts(m) for m in missions),
+        where(double_counts),
     )
     return findings
 
