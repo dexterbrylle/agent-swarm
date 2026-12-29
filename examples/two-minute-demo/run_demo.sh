@@ -111,6 +111,7 @@ F=(--squad-dir "$WORK/.agent-swarm")
 # The work directory is not part of any repository around it (a --dir inside your checkout included):
 # asw records no base worktree for it, and git looks no higher.
 export GIT_CEILING_DIRECTORIES="${WORK%/*}"
+export ASW_NO_DASHBOARD=1
 cd "$WORK"
 
 step "1/7 asw start: mission, cross-vendor pair $AUTHOR:$REVIEWER, checklist, locked and pinned held-out tests"

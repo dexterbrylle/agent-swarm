@@ -758,6 +758,7 @@ def _launch_lead(
         stdin_file = open(stdin_path, "rb")
         env = worker_env(lead, env_policy=env_policy)
         env["ASW_SPAWN_TOKEN"] = token
+        env["ASW_NO_DASHBOARD"] = "1"
         env["PATH"] = str(wrapper_dir) + os.pathsep + env.get("PATH", os.defpath)
 
         def record_lead(started: subprocess.Popen[Any]) -> None:
