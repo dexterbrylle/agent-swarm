@@ -1486,9 +1486,7 @@ def _project_is_active(root: Path, idle_seconds: float, *, now: float | None = N
         return True
 
 
-def ensure_dashboard(
-    root: Path, *, timeout: float = _START_TIMEOUT, project: Path | None = None,
-) -> dict[str, Any]:
+def ensure_dashboard(root: Path, *, timeout: float = _START_TIMEOUT) -> dict[str, Any]:
     """Ensure one detached dashboard is running for ``root`` and return ``{"url", "started"}``."""
     root = Path(root).resolve()
     private_mkdir(root)
@@ -1509,7 +1507,7 @@ def ensure_dashboard(
             "--squad-dir", str(root),
             "--interval", "1.0",
         ]
-        cwd = project_dir(root, project)
+        cwd = project_dir(root)
         if not cwd.is_dir():
             cwd = root.parent if root.parent.is_dir() else root
         proc = subprocess.Popen(

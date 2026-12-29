@@ -747,11 +747,11 @@ def _ensure_squad(squad_dir: str | Path) -> LedgerStore:
     return store
 
 
-def _open_dashboard(squad: Path, *, project: Path | None = None) -> dict[str, Any]:
+def _open_dashboard(squad: Path) -> dict[str, Any]:
     try:
         from asw.web import ensure_dashboard
 
-        info = ensure_dashboard(squad, project=project)
+        info = ensure_dashboard(squad)
         if not (os.environ.get("CI") or os.environ.get("SSH_CONNECTION")):
             webbrowser.open(info["url"])
         return {"url": info["url"], "started": bool(info["started"])}
@@ -891,10 +891,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     open_dashboard = runtime.get("open_dashboard", True) if isinstance(runtime, dict) else True
     dashboard: dict[str, Any] | None = None
     if open_dashboard is not False and not args.no_dashboard and os.environ.get("ASW_NO_DASHBOARD") != "1":
-        project = Path(args.project_dir) if getattr(args, "project_dir", None) else (
-            squad_link.parent if squad_link is not None else None
-        )
-        dashboard = _open_dashboard(squad, project=project)
+        dashboard = _open_dashboard(squad)
     payload = {"ok": True, "mission_id": mission_id, "squad_dir": squad.resolve(), "ledger": store.db_path.resolve(),
                "defaults": defaults, **({BUNDLE_PIN: pin} if pin else {})}
     safe = redact_data(to_dict(payload))[0]
@@ -3079,6 +3076,7 @@ def _worker_running(mission_id: str, details: dict[str, Any]) -> bool:
 
 BUDGET_CHECK_INTERVAL_S = 15.0
 _COLLECT_RACE = object()
+_COLLECT_RACE_MAX_ATTEMPTS = 3
 
 
 def _parse_utc(ts: str | None) -> datetime | None:
@@ -3185,6 +3183,35 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
     usage_cache = LiveUsageCache()
     last_budget_check: float | None = None
     watches: dict[tuple[str, str], dict[str, Any]] = {}
+    race_counts: dict[tuple[str, str], int] = {}
+
+    def record_race(role: str, token: str, err: list[RuntimeError]) -> bool:
+        """Track a ``_COLLECT_RACE``; raise once the same launch stays active too long."""
+        latest = mission_state(store.events(args.mission_id))
+        if latest.status != "ACTIVE" or role not in active_workers(latest):
+            return False
+        if latest.workers.get(role, {}).get("details", {}).get("spawn_token") != token:
+            return False
+        key = (role, token)
+        attempts = race_counts.get(key, 0) + 1
+        race_counts[key] = attempts
+        if attempts >= _COLLECT_RACE_MAX_ATTEMPTS:
+            if err:
+                raise err[-1]
+            if deadline_mono is None:
+                raise RuntimeError(f"Worker {role} could not be collected after {attempts} attempts while still active")
+        return True
+
+    def sleep_or_timeout(now_s: float) -> bool:
+        """Sleep up to ``poll_interval`` (capped to ``--timeout``); True if timed out."""
+        if deadline_mono is not None:
+            remaining = deadline_mono - now_s
+            if remaining <= 0:
+                return True
+            time.sleep(max(0.0, min(args.poll_interval, remaining)))
+            return time.monotonic() >= deadline_mono
+        time.sleep(max(0.0, args.poll_interval))
+        return False
 
     def sync_watch(role: str, worker: dict[str, Any], state: MissionState, now_mono: float) -> dict[str, Any]:
         details = worker.get("details", {})
@@ -3242,7 +3269,8 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
         return {(t["terminal_id"], t["token"]) for t in herdr.list_mission_terminals(args.mission_id) if t["live"]}
 
     def stop_and_record(watch: dict[str, Any], *, timed_out: bool = False, stalled: bool = False,
-                        budget_reason: str | None = None) -> int | object:
+                        budget_reason: str | None = None,
+                        race_error: list[RuntimeError] | None = None) -> int | object:
         # Re-check the ledger right before signalling so we never stop a replaced or exited launch.
         latest = mission_state(store.events(args.mission_id))
         if latest.status != "ACTIVE" or watch["role"] not in active_workers(latest):
@@ -3267,7 +3295,7 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
         )
         return _collect_role(
             args, store, watch["role"], expected_token=watch["token"],
-            pre_outcome=outcome, from_any=True,
+            pre_outcome=outcome, from_any=True, race_error=race_error,
         )
 
     def finish_sort_key(watch: dict[str, Any]) -> tuple[float, str]:
@@ -3302,17 +3330,25 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
         for key in list(watches):
             if key not in active_keys:
                 del watches[key]
+        for key in list(race_counts):
+            if key not in active_keys:
+                del race_counts[key]
 
         # 1. Exited workers come first, earliest finish time first.
         exited = [w for w in launched if is_exited(w["details"], w["token"], live_terminals)]
         if exited:
             exited.sort(key=finish_sort_key)
             for chosen in exited:
+                err: list[RuntimeError] = []
                 res = _collect_role(
-                    args, store, chosen["role"], expected_token=chosen["token"], from_any=True,
+                    args, store, chosen["role"], expected_token=chosen["token"],
+                    from_any=True, race_error=err,
                 )
                 if res is not _COLLECT_RACE:
                     return res  # type: ignore[return-value]
+                record_race(chosen["role"], chosen["token"], err)
+            if sleep_or_timeout(time.monotonic()):
+                return emit_idle("timeout", None)
             continue
 
         # 2. --timeout expires before killing any still-running worker.
@@ -3321,6 +3357,7 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
 
         # 3. Per-worker wall and stall limits.
         hit_limit: tuple[dict[str, Any], bool, bool] | None = None
+        not_found_raced = False
         for watch in launched:
             record = watch["record"]
             if record.dispatch_mode == "herdr-core" and record.terminal_id:
@@ -3332,11 +3369,15 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
                         )
                     except herdr.HerdrError as exc:
                         if exc.kind == "not_found":
+                            err = []
                             res = _collect_role(
-                                args, store, watch["role"], expected_token=watch["token"], from_any=True,
+                                args, store, watch["role"], expected_token=watch["token"],
+                                from_any=True, race_error=err,
                             )
                             if res is not _COLLECT_RACE:
                                 return res  # type: ignore[return-value]
+                            record_race(watch["role"], watch["token"], err)
+                            not_found_raced = True
                             hit_limit = None
                             break
                         watch["last_output"] = now_mono
@@ -3357,11 +3398,19 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
             if now_mono - watch["last_output"] >= watch["stall_limit_s"]:
                 hit_limit = (watch, False, True)
                 break
+        if not_found_raced:
+            if sleep_or_timeout(time.monotonic()):
+                return emit_idle("timeout", None)
+            continue
         if hit_limit is not None:
             watch, timed_out, stalled = hit_limit
-            res = stop_and_record(watch, timed_out=timed_out, stalled=stalled)
+            err = []
+            res = stop_and_record(watch, timed_out=timed_out, stalled=stalled, race_error=err)
             if res is not _COLLECT_RACE:
                 return res  # type: ignore[return-value]
+            record_race(watch["role"], watch["token"], err)
+            if sleep_or_timeout(time.monotonic()):
+                return emit_idle("timeout", None)
             continue
 
         # 4. Live budget check across all active workers.
@@ -3372,9 +3421,13 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
                 culprit_role, culprit_token, reason, _, _ = hit
                 watch = watches.get((culprit_role, culprit_token))
                 if watch is not None:
-                    res = stop_and_record(watch, budget_reason=reason)
+                    err = []
+                    res = stop_and_record(watch, budget_reason=reason, race_error=err)
                     if res is not _COLLECT_RACE:
                         return res  # type: ignore[return-value]
+                    record_race(watch["role"], watch["token"], err)
+                    if sleep_or_timeout(time.monotonic()):
+                        return emit_idle("timeout", None)
                     continue
 
         sleep_s = args.poll_interval
@@ -3424,6 +3477,7 @@ def _collect_role(
     expected_token: str | None = None,
     pre_outcome: WaitOutcome | None = None,
     from_any: bool = False,
+    race_error: list[RuntimeError] | None = None,
 ) -> int | object:
     """Wait for ``role`` and record its result (``WORKER_COMPLETE``) or failure (``WORKER_FAIL``)."""
     from asw.guard import AnomalyFlag
@@ -3697,8 +3751,10 @@ def _collect_role(
             return emit(False, "failed", failure, current, event, outcome)
     try:
         return complete(outcome, details.get("spawn_token"))
-    except RuntimeError:
+    except RuntimeError as exc:
         if from_any:
+            if race_error is not None:
+                race_error.append(exc)
             return _COLLECT_RACE
         raise
     except (ValueError, OSError, KeyError, TypeError) as exc:
@@ -4907,6 +4963,7 @@ def build_launch_plan(
     # The watch command may not inherit this environment, so name the interpreter that has asw installed.
     watch_argv = [
         resources.stable_path(sys.executable),
+        "-P",
         "-m",
         "asw.cli",
         "watch",
@@ -4950,7 +5007,7 @@ def build_launch_plan(
 
 def _execute_plan(plan: dict[str, Any]) -> int:
     watch_argv = plan["watch_argv"]
-    hint = ["asw", *watch_argv[3:]] if shutil.which("asw") else watch_argv
+    hint = ["asw", *watch_argv[4:]] if shutil.which("asw") else watch_argv
     print(shlex.join(hint), file=sys.stderr)
     argv = plan["steps"][-1]["argv"]
     sys.stdout.flush()

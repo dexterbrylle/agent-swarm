@@ -849,7 +849,7 @@ class TestMoveLedger:
 
                 def intercept_spawn(argv, timeout=60):
                     recorded_cmds.append(list(argv))
-                    if len(argv) > 3 and argv[3] == "spawn":
+                    if web_actions._cmd_label(argv) == "spawn":
                         raise ValueError("stop-after-start")
                     return real_run(argv, timeout=timeout)
 

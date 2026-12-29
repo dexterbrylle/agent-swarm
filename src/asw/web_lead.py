@@ -205,7 +205,7 @@ def _config_for(root: Path) -> dict[str, Any]:
 
 
 def _default_command(root: Path, mission: str, command: str, *args: str) -> list[str]:
-    return [stable_path(sys.executable), "-m", "asw.cli", command, "--squad-dir", str(root), "--mission-id", mission, *args]
+    return [stable_path(sys.executable), "-P", "-m", "asw.cli", command, "--squad-dir", str(root), "--mission-id", mission, *args]
 
 
 def start_args(

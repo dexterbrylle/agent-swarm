@@ -499,7 +499,7 @@ def test_approve_verify_failure_timeout_and_retry_without_remerge(tmp_path, monk
     resolve_calls = {"count": 0}
 
     def fail_first_resolve(argv, timeout=60):
-        if len(argv) > 3 and argv[3] == "resolve":
+        if web_actions._cmd_label(argv) == "resolve":
             resolve_calls["count"] += 1
             if resolve_calls["count"] == 1:
                 raise ValueError("simulated resolve failure")
@@ -1171,7 +1171,7 @@ def test_approve_retry_after_revision_resolve_failure_and_keeps_merge_evidence(t
     calls = {"resolve": 0}
 
     def fail_resolve(argv, timeout=60):
-        if len(argv) > 3 and argv[3] == "resolve":
+        if web_actions._cmd_label(argv) == "resolve":
             calls["resolve"] += 1
             if calls["resolve"] == 1:
                 raise ValueError("boom resolve")
@@ -1261,7 +1261,7 @@ def test_start_timeout_rollback_and_aborted_decision(tmp_path, monkeypatch):
     real_run = web_actions._run
 
     def fail_spawn(argv, timeout=60):
-        if len(argv) > 3 and argv[3] == "spawn":
+        if web_actions._cmd_label(argv) == "spawn":
             raise ValueError("spawn failed")
         return real_run(argv, timeout=timeout)
 
@@ -1363,7 +1363,7 @@ def test_wave_spawn_error_after_active_still_starts_collector(tmp_path, monkeypa
     monkeypatch.setattr(web_actions, "_start_collector", lambda r, m, role: collected.append((m, role)))
 
     def fail_after_spawning(argv, timeout=60):
-        if argv[3] == "spawn":
+        if web_actions._cmd_label(argv) == "spawn":
             mid = argv[argv.index("--mission-id") + 1]
             LedgerStore(root).append(mid, EventType.WORKER_SPAWNING, {"spawn_token": "a" * 32}, "first")
             raise ValueError("asw spawn timed out after 240s; the process group was stopped.")

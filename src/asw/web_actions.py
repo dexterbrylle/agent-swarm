@@ -483,11 +483,17 @@ def launch_options(root: Path | str) -> list[dict]:
 
 
 def _command(root: Path, mission: str, command: str, *args: str) -> list[str]:
-    return [sys.executable, "-m", "asw.cli", command, "--squad-dir", str(root), "--mission-id", mission, *args]
+    return [sys.executable, "-P", "-m", "asw.cli", command, "--squad-dir", str(root), "--mission-id", mission, *args]
+
+
+def _cmd_label(argv: list[str]) -> str:
+    if len(argv) > 4 and argv[1] == "-P" and argv[2] == "-m":
+        return argv[4]
+    return argv[3] if len(argv) > 3 else (argv[0] if argv else "command")
 
 
 def _run_process(argv: list[str], timeout: float = 60) -> tuple[int, str, str]:
-    label = argv[3] if len(argv) > 3 else (argv[0] if argv else "command")
+    label = _cmd_label(argv)
     cwd = _PROJECT_CONTEXT.get()
     if cwd is not None:
         cwd = cli.git_toplevel(cwd) or cwd.resolve()
@@ -523,7 +529,7 @@ def _run_process(argv: list[str], timeout: float = 60) -> tuple[int, str, str]:
 
 
 def _run(argv: list[str], timeout: float = 60) -> None:
-    label = argv[3] if len(argv) > 3 else (argv[0] if argv else "command")
+    label = _cmd_label(argv)
     code, out, _err = _run_process(argv, timeout=timeout)
     if code:
         try:
@@ -534,7 +540,7 @@ def _run(argv: list[str], timeout: float = 60) -> None:
 
 
 def _run_json(argv: list[str], timeout: float = 60) -> tuple[int, dict[str, Any]]:
-    label = argv[3] if len(argv) > 3 else (argv[0] if argv else "command")
+    label = _cmd_label(argv)
     code, out, _err = _run_process(argv, timeout=timeout)
     try:
         payload = json.loads(out) if out.strip() else {}
@@ -669,7 +675,7 @@ def _worker_is_active(root: Path, mission: str, role: str) -> bool:
 def _start_command(root: Path, mission: str, start_args: list[str], squad_link: Path | None) -> list[str]:
     link = squad_link if squad_link is not None else _SQUAD_LINK_CONTEXT.get()
     if link is not None and not (root / DB_NAME).is_file():
-        return [sys.executable, "-m", "asw.cli", "start", "--mission-id", mission, *start_args]
+        return [sys.executable, "-P", "-m", "asw.cli", "start", "--mission-id", mission, *start_args]
     return _command(root, mission, "start", *start_args)
 
 
