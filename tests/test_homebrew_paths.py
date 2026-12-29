@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from _isolation import git_ceiling  # noqa: F401
 from asw import cli, logfilter, policy, resources
 
 ROOT = Path(__file__).resolve().parents[1]

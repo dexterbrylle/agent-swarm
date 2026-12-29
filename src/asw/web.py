@@ -44,6 +44,7 @@ from asw.web_actions import (
     launch_options,
     lead_options,
     project_dir,
+    project_scope,
 )
 
 ASSETS = {
@@ -1068,7 +1069,7 @@ def _clean_post_body(root: Path, mission: str | None, value: Any) -> Any:
 
 def _setup(root: Path, mission: str | None, interval: float) -> dict:
     project = project_dir(root)
-    top = cli.git_toplevel(root.parent)
+    top = cli.git_toplevel(project)
     is_repo = top is not None
     branch = None
     dirty = False
@@ -1103,11 +1104,16 @@ def _setup(root: Path, mission: str | None, interval: float) -> dict:
 
 
 class Dashboard(ThreadingHTTPServer):
-    def __init__(self, root: Path, mission: str | None, interval: float):
+    def __init__(
+        self, root: Path, mission: str | None, interval: float,
+        *, project: Path | None = None, squad_link: Path | None = None,
+    ):
         super().__init__(("127.0.0.1", 0), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
         self.token = secrets.token_urlsafe(32)
         self.root, self.mission, self.interval = root, mission, interval
+        self.project = Path(project).resolve() if project is not None else None
+        self.squad_link = Path(squad_link) if squad_link is not None else None
         self.launch_lock = threading.Lock()
         self._mission_locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -1188,69 +1194,73 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.send_body(403, {"error": "Open the private URL printed by asw watch --web."})
         post_mission: str | None = None
-        try:
-            if not post and url.path == "/api/setup":
-                return self.send_body(200, cli.redact_data(_setup(server.root, server.mission, server.interval))[0])
-            if not post and url.path == "/api/options":
-                return self.send_body(200, cli.redact_data(launch_options(server.root))[0])
-            if not post and url.path == "/api/watch":
-                params = parse_qs(url.query, keep_blank_values=True)
-                requested = params["mission"][0] if "mission" in params else server.mission
-                safe = snapshot(server.root, requested, params.get("role", [None])[0])
-                return self.send_body(200, safe)
-            if not post and url.path == "/api/worker":
-                params = parse_qs(url.query, keep_blank_values=True)
-                mission = params.get("mission", [None])[0]
-                role = params.get("role", [None])[0]
-                if not mission or not role:
-                    raise ValueError("Give a mission and role.")
-                return self.send_body(200, worker_detail(server.root, mission, role))
-            if not post and url.path == "/api/diff":
-                params = parse_qs(url.query, keep_blank_values=True)
-                mission = params.get("mission", [None])[0]
-                role = params.get("role", [None])[0]
-                if not mission or not role:
-                    raise ValueError("Give a mission and role.")
-                return self.send_body(200, diff(server.root, mission, role))
-            if post:
-                action = web_actions.ACTIONS.get(url.path)
-                if action is None:
-                    return self.send_body(404, {"error": "Unknown route."})
-                data = self._json_body()
-                if url.path == "/api/start":
-                    if not server.launch_lock.acquire(blocking=False):
-                        return self.send_body(409, {"error": "A launch is already in progress."})
-                    try:
-                        code, body = action(server.root, data)
-                    finally:
-                        server.launch_lock.release()
-                    post_mission = body.get("mission") if isinstance(body, dict) and isinstance(body.get("mission"), str) else None
-                else:
-                    raw_mission = data.get("mission")
-                    lock = None
-                    if isinstance(raw_mission, str) and raw_mission.strip():
-                        post_mission = validate_mission_id(raw_mission.strip())
-                        lock = server.mission_lock(post_mission)
-                    if lock is not None and not lock.acquire(blocking=False):
-                        return self.send_body(409, {"error": "Another change is in progress for this mission."})
-                    try:
-                        code, body = action(server.root, data)
-                    finally:
-                        if lock is not None:
-                            lock.release()
-                return self.send_body(code, _clean_post_body(server.root, post_mission, body))
-            self.send_body(404, {"error": "Unknown route."})
-        except ActionError as exc:
-            body = _clean_post_body(server.root, post_mission, exc.body) if post else exc.body
-            self.send_body(exc.status, body)
-        except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, TypeError, AttributeError) as exc:
-            message = redact_text(str(exc)) if url.path != "/api/watch" else "Cannot read this mission. Check asw status."
-            body = _clean_post_body(server.root, post_mission, {"error": message}) if post else {"error": message}
-            self.send_body(400, body)
+        with project_scope(server.project, server.squad_link):
+            try:
+                if not post and url.path == "/api/setup":
+                    return self.send_body(200, cli.redact_data(_setup(server.root, server.mission, server.interval))[0])
+                if not post and url.path == "/api/options":
+                    return self.send_body(200, cli.redact_data(launch_options(server.root))[0])
+                if not post and url.path == "/api/watch":
+                    params = parse_qs(url.query, keep_blank_values=True)
+                    requested = params["mission"][0] if "mission" in params else server.mission
+                    safe = snapshot(server.root, requested, params.get("role", [None])[0])
+                    return self.send_body(200, safe)
+                if not post and url.path == "/api/worker":
+                    params = parse_qs(url.query, keep_blank_values=True)
+                    mission = params.get("mission", [None])[0]
+                    role = params.get("role", [None])[0]
+                    if not mission or not role:
+                        raise ValueError("Give a mission and role.")
+                    return self.send_body(200, worker_detail(server.root, mission, role))
+                if not post and url.path == "/api/diff":
+                    params = parse_qs(url.query, keep_blank_values=True)
+                    mission = params.get("mission", [None])[0]
+                    role = params.get("role", [None])[0]
+                    if not mission or not role:
+                        raise ValueError("Give a mission and role.")
+                    return self.send_body(200, diff(server.root, mission, role))
+                if post:
+                    action = web_actions.ACTIONS.get(url.path)
+                    if action is None:
+                        return self.send_body(404, {"error": "Unknown route."})
+                    data = self._json_body()
+                    if url.path == "/api/start":
+                        if not server.launch_lock.acquire(blocking=False):
+                            return self.send_body(409, {"error": "A launch is already in progress."})
+                        try:
+                            code, body = action(server.root, data)
+                        finally:
+                            server.launch_lock.release()
+                        post_mission = body.get("mission") if isinstance(body, dict) and isinstance(body.get("mission"), str) else None
+                    else:
+                        raw_mission = data.get("mission")
+                        lock = None
+                        if isinstance(raw_mission, str) and raw_mission.strip():
+                            post_mission = validate_mission_id(raw_mission.strip())
+                            lock = server.mission_lock(post_mission)
+                        if lock is not None and not lock.acquire(blocking=False):
+                            return self.send_body(409, {"error": "Another change is in progress for this mission."})
+                        try:
+                            code, body = action(server.root, data)
+                        finally:
+                            if lock is not None:
+                                lock.release()
+                    return self.send_body(code, _clean_post_body(server.root, post_mission, body))
+                self.send_body(404, {"error": "Unknown route."})
+            except ActionError as exc:
+                body = _clean_post_body(server.root, post_mission, exc.body) if post else exc.body
+                self.send_body(exc.status, body)
+            except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+                message = redact_text(str(exc)) if url.path != "/api/watch" else "Cannot read this mission. Check asw status."
+                body = _clean_post_body(server.root, post_mission, {"error": message}) if post else {"error": message}
+                self.send_body(400, body)
 
 
-def serve(root: Path, mission: str | None, interval: float) -> int:
-    with Dashboard(root, mission, interval) as server:
+def serve(
+    root: Path, mission: str | None, interval: float,
+    *, project: Path | None = None, squad_link: Path | None = None,
+) -> int:
+    with Dashboard(root, mission, interval, project=project, squad_link=squad_link) as server:
         print(f"Open {server.origin}/#{server.token}\nKeep this URL private. Press Ctrl+C to stop serving.", flush=True)
         try:
             server.serve_forever()

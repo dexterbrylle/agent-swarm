@@ -12,7 +12,8 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -167,9 +168,34 @@ _COLLECTOR_RETRY_COOLDOWN_S = 5.0
 _START_SPAWN_TIMEOUT = 240.0
 
 
-def _project_dir(root: Path) -> Path:
+_PROJECT_CONTEXT: ContextVar[Path | None] = ContextVar("asw_web_project", default=None)
+_SQUAD_LINK_CONTEXT: ContextVar[Path | None] = ContextVar("asw_web_squad_link", default=None)
+
+
+@contextmanager
+def project_scope(project: Path | None, squad_link: Path | None = None):
+    proj_token = _PROJECT_CONTEXT.set(Path(project).resolve()) if project is not None else None
+    link_token = _SQUAD_LINK_CONTEXT.set(Path(squad_link)) if squad_link is not None else None
+    try:
+        yield
+    finally:
+        if link_token is not None:
+            _SQUAD_LINK_CONTEXT.reset(link_token)
+        if proj_token is not None:
+            _PROJECT_CONTEXT.reset(proj_token)
+
+
+def _project_dir(root: Path, project: Path | None = None) -> Path:
+    if project is not None:
+        base = Path(project)
+        return cli.git_toplevel(base) or base.resolve()
+    scoped = _PROJECT_CONTEXT.get()
+    if scoped is not None:
+        return cli.git_toplevel(scoped) or scoped.resolve()
     root = Path(root)
-    return cli.git_toplevel(root.parent) or root.parent.resolve()
+    owner = None if root.is_symlink() else cli._read_repo_owner(root)
+    base = Path(owner) if owner else root.parent
+    return cli.git_toplevel(base) or base.resolve()
 
 
 def _config_for(root: Path) -> dict[str, Any]:
