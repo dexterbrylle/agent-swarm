@@ -1332,13 +1332,16 @@ def host_usage(
         _, tokens, cost = _read_host_output(harness, bound_log)
     except (OSError, ValueError):
         pass
-    if not tokens and cost is None and details.get("dispatch_mode") == "herdr-core":
+    if details.get("dispatch_mode") == "herdr-core":
         terminal_log = terminal_log_path_for(bound_log)
         if terminal_log.is_file():
             try:
-                _, tokens, cost = _read_terminal_log(harness, terminal_log, codex_output_path_for(bound_log))
+                _, term_tokens, term_cost = _read_terminal_log(harness, terminal_log, codex_output_path_for(bound_log))
             except (OSError, ValueError):
                 pass
+            else:
+                if term_tokens > tokens or (term_tokens == tokens and cost is None and term_cost is not None):
+                    tokens, cost = term_tokens, term_cost
     return tokens, cost
 
 

@@ -707,7 +707,7 @@ def test_host_usage_falls_back_to_terminal_log_for_herdr_reap(tmp_path, monkeypa
     record.log_path.write_text("partial screen output without usage\n", encoding="utf-8")
     assert spawn.host_usage(store, "m1", "coder") == (123, 0.42)
 
-    # Screen log present with usage -> screen log wins.
+    # Screen log present with fewer tokens -> terminal log wins.
     other = json.dumps({
         "type": "result",
         "result": _result_json(summary="from screen"),
@@ -715,7 +715,17 @@ def test_host_usage_falls_back_to_terminal_log_for_herdr_reap(tmp_path, monkeypa
         "total_cost_usd": 0.05,
     })
     record.log_path.write_text(other, encoding="utf-8")
-    assert spawn.host_usage(store, "m1", "coder") == (10, 0.05)
+    assert spawn.host_usage(store, "m1", "coder") == (123, 0.42)
+
+    # Screen log present with more tokens -> screen log wins.
+    larger = json.dumps({
+        "type": "result",
+        "result": _result_json(summary="from screen"),
+        "usage": {"input_tokens": 150, "output_tokens": 50},
+        "total_cost_usd": 0.80,
+    })
+    record.log_path.write_text(larger, encoding="utf-8")
+    assert spawn.host_usage(store, "m1", "coder") == (200, 0.80)
 
     # Reap with missing screen log records tokens_used and cost_usd from terminal log.
     record.log_path.unlink()
@@ -723,3 +733,93 @@ def test_host_usage_falls_back_to_terminal_log_for_herdr_reap(tmp_path, monkeypa
     reap_event = [e for e in store.events("m1") if e.event_type is EventType.WORKER_REAP][-1]
     assert reap_event.payload["tokens_used"] == 123
     assert reap_event.payload["cost_usd"] == 0.42
+
+
+def test_terminal_sanitizer_exact_across_breaks_escapes_and_chunks():
+    import random
+
+    from asw.redact import _strip_sequences
+
+    def feed_chunks(san, raw: bytes, sizes: list[int]) -> bytes:
+        out = bytearray()
+        pos = 0
+        i = 0
+        while pos < len(raw):
+            step = sizes[i % len(sizes)]
+            out.extend(san.feed(raw[pos:pos + step]))
+            pos += step
+            i += 1
+        out.extend(san.finish())
+        return bytes(out)
+
+    secret = "sk-ant-AbCdEf123456"
+    breaks = ("\n", "\r\n", "\r\r\n", "\x1b[0m\r\n", "\x1b[31m\r\r\n", "\x1b]0;t\x07\r\n", "\r\x1b[0m\n")
+    before = "pre \x1b[32mhéllo\x1b[0m: "
+    after = " :post 日本語\n"
+    rng = random.Random(20261229)
+
+    t0 = time.monotonic()
+    cases = 0
+    # Deterministic splits inside every break and escape boundary.
+    explicit_chunks = (
+        [f"{before}{secret[:8]}\r".encode(), f"\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\r".encode(), f"\r\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\r\r".encode(), f"\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\x1b[".encode(), f"0m\r\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\x1b".encode(), f"[0m\r\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\x1b[0m\r".encode(), f"\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\r\x1b[".encode(), f"0m\n{secret[8:]}{after}".encode()],
+    )
+    for parts in explicit_chunks:
+        san = logfilter._TerminalSanitizer((secret,))
+        out = b"".join(san.feed(p) for p in parts) + san.finish()
+        text = out.decode("utf-8")
+        assert secret not in _strip_sequences(text).replace("\r", "").replace("\n", "")
+        assert text == before + REDACTED_SECRET + after
+        cases += 1
+
+    # Seeded random matrix: every break, every split position, random read sizes 1..30.
+    normal = (
+        '{"role":"coder","status":"PASS","summary":"ok 🌍"}\n'
+        "\x1b[31mred\x1b[0m \x1b[1;32mgreen\x1b[0m\r\n"
+        "café 日本語 🚀\r\r\n"
+    ).encode("utf-8")
+    for brk in breaks:
+        for pos in range(1, len(secret)):
+            for _ in range(16):
+                raw = f"{before}{secret[:pos]}{brk}{secret[pos:]}{after}".encode("utf-8")
+                sizes = [rng.randint(1, 30) for _ in range(12)]
+                out = feed_chunks(logfilter._TerminalSanitizer((secret,)), raw, sizes)
+                text = out.decode("utf-8")
+                assert secret not in _strip_sequences(text).replace("\r", "").replace("\n", "")
+                assert text == before + REDACTED_SECRET + after
+                cases += 1
+
+    # Normal output (JSON lines, colours, non-ASCII) passes through byte for byte.
+    for _ in range(200):
+        sizes = [rng.randint(1, 30) for _ in range(16)]
+        assert feed_chunks(logfilter._TerminalSanitizer((secret,)), normal, sizes) == normal
+        cases += 1
+
+    assert cases >= 2000
+    assert time.monotonic() - t0 < 5.0
+
+
+def test_terminal_sanitizer_leaves_unbroken_secrets_to_stream_sanitizer():
+    secret = "1234567890"
+    raw = b'APP_PASSWORD=1234567890\n{"role":"x","n":1234567890}\n'
+    for size in (1, 5, 13, 64, len(raw)):
+        t_san = logfilter._TerminalSanitizer((secret,))
+        s_san = logfilter.StreamSanitizer((secret,))
+        t_out = bytearray()
+        s_out = bytearray()
+        for i in range(0, len(raw), size):
+            chunk = raw[i:i + size]
+            t_out.extend(t_san.feed(chunk))
+            s_out.extend(s_san.feed(chunk))
+        t_out.extend(t_san.finish())
+        s_out.extend(s_san.finish())
+        assert bytes(t_out) == bytes(s_out)
+        parsed = json.loads(bytes(t_out).decode("utf-8").splitlines()[1])
+        assert parsed["role"] == "x"
+

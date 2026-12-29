@@ -483,6 +483,28 @@ class _TerminalSanitizer:
         self._tail = data[cut:]
         return data[:cut].decode("utf-8", "surrogateescape")
 
+    @staticmethod
+    def _unfinished_tail_start(text: str, end: int) -> int | None:
+        """Start of an unfinished ESC/CSI/OSC ending at ``end``, or None."""
+        # Check OSC first so a trailing \x1b inside an unclosed OSC holds the whole OSC.
+        if "\x1b]" in text[:end] or "\x9d" in text[:end]:
+            osc = max(text.rfind("\x1b]", 0, end), text.rfind("\x9d", 0, end))
+            body = osc + (2 if text[osc] == "\x1b" else 1)
+            if "\x07" not in text[body:end] and "\x9c" not in text[body:end] and "\x1b\\" not in text[body:end]:
+                return osc
+        pos = end
+        while pos and "\x20" <= text[pos - 1] <= "\x2f":
+            pos -= 1
+        while pos and "\x30" <= text[pos - 1] <= "\x3f":
+            pos -= 1
+        if pos >= 2 and text[pos - 2:pos] == "\x1b[":
+            return pos - 2
+        if pos and text[pos - 1] == "\x9b":
+            return pos - 1
+        if end and text[end - 1] == "\x1b":
+            return end - 1
+        return None
+
     def _process(self, text: str, *, final: bool = False) -> bytes:
         text = self._pending + text
         self._pending = ""
@@ -491,11 +513,43 @@ class _TerminalSanitizer:
         if not self._secrets:
             out = self._inner.feed(text.encode("utf-8", "surrogateescape"))
             return out + self._inner.finish() if final else out
-        drop = _sequence_ranges(text) if ("\x1b" in text or "\x9b" in text or "\x9d" in text) else []
+        has_esc = "\x1b" in text or "\x9b" in text or "\x9d" in text
+        drop = _sequence_ranges(text) if has_esc else []
+        seq_ends = {end: start for start, end in drop}
         idx = 0
         while (idx := text.find("\n", idx)) != -1:
-            drop.append((idx - 1, idx + 1) if idx and text[idx - 1] == "\r" else (idx, idx + 1))
+            start = idx
+            while start:
+                if text[start - 1] == "\r":
+                    start -= 1
+                elif start in seq_ends:
+                    start = seq_ends[start]
+                else:
+                    break
+            drop.append((start, idx + 1))
             idx += 1
+        unfinished_cut = len(text)
+        if not final:
+            tail = len(text)
+            while tail:
+                if text[tail - 1] == "\r":
+                    r_end = tail
+                    while tail and text[tail - 1] == "\r":
+                        tail -= 1
+                    drop.append((tail, r_end))
+                    if unfinished_cut == r_end:
+                        unfinished_cut = tail
+                    continue
+                if has_esc and (esc_start := self._unfinished_tail_start(text, tail)) is not None:
+                    drop.append((esc_start, tail))
+                    if unfinished_cut == tail:
+                        unfinished_cut = esc_start
+                    tail = esc_start
+                    continue
+                if tail in seq_ends:
+                    tail = seq_ends[tail]
+                    continue
+                break
         if drop:
             merged: list[tuple[int, int]] = []
             for start, end in sorted(drop):
@@ -514,14 +568,18 @@ class _TerminalSanitizer:
                 end = start + len(secret)
                 raw_start = original(start) if original is not None else start
                 raw_end = original(end - 1) + 1 if original is not None else end
-                spans.append((raw_start, raw_end))
+                # Leave single-line matches to StreamSanitizer so JSON values stay valid.
+                if "\n" in text[raw_start:raw_end]:
+                    spans.append((raw_start, raw_end))
                 start = joined.find(secret, start + 1)
             longest = min(len(secret) - 1, len(joined))
             if final:
                 for n in range(longest, 5, -1):
                     if joined.endswith(secret[:n]):
                         edge_start = len(joined) - n
-                        spans.append((original(edge_start) if original is not None else edge_start, len(text)))
+                        raw_edge = original(edge_start) if original is not None else edge_start
+                        if "\n" in text[raw_edge:]:
+                            spans.append((raw_edge, len(text)))
                         break
             else:
                 for n in range(longest, 0, -1):
@@ -530,10 +588,8 @@ class _TerminalSanitizer:
                         break
         if not final:
             cut = original(hold_from) if (original is not None and hold_from < len(joined)) else (
-                len(text) if hold_from == len(joined) else hold_from
+                unfinished_cut if hold_from == len(joined) else hold_from
             )
-            if cut == len(text) and text.endswith("\r"):
-                cut -= 1
             for s_start, s_end in spans:
                 if s_start < cut < s_end:
                     cut = s_start
