@@ -1447,6 +1447,7 @@ def spawn_worker(
                 "command_override": command_override is not None,
                 "dispatch_mode": dispatch_mode,
                 "streams_output": streams,
+                "null_unreported_cost": True,
                 **({"limits": limits} if limits is not None else {}),
                 **safe_details,
             },
