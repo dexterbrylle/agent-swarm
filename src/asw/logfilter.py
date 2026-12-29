@@ -478,32 +478,38 @@ class _TerminalLog:
     def write(self, data: bytes) -> None:
         if self._fd is None or not data:
             return
-        if self._size + len(data) <= self._max_bytes:
-            _write_all(self._fd, data)
-            self._size += len(data)
-            return
-        if len(data) >= self._max_bytes:
-            kept = data[-self._max_bytes:]
-        else:
-            keep = max(0, self._max_bytes // 2 - len(data))
-            if keep:
-                offset = max(0, self._size - keep)
-                old = os.pread(self._fd, self._size - offset, offset)
-                nl = old.find(b"\n")
-                if nl != -1 and nl + 1 < len(old):
-                    old = old[nl + 1:]
-                kept = old + data
-            else:
+        try:
+            if self._size + len(data) <= self._max_bytes:
+                _write_all(self._fd, data)
+                self._size += len(data)
+                return
+            if len(data) >= self._max_bytes:
                 kept = data[-self._max_bytes:]
-        os.ftruncate(self._fd, 0)
-        os.lseek(self._fd, 0, os.SEEK_SET)
-        _write_all(self._fd, kept)
-        self._size = len(kept)
+            else:
+                keep = max(0, self._max_bytes // 2 - len(data))
+                if keep:
+                    offset = max(0, self._size - keep)
+                    old = os.pread(self._fd, self._size - offset, offset)
+                    nl = old.find(b"\n")
+                    if nl != -1 and nl + 1 < len(old):
+                        old = old[nl + 1:]
+                    kept = old + data
+                else:
+                    kept = data[-self._max_bytes:]
+            os.ftruncate(self._fd, 0)
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            _write_all(self._fd, kept)
+            self._size = len(kept)
+        except OSError:
+            self.close()
 
     def close(self) -> None:
         if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+            fd, self._fd = self._fd, None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _copy_winsize(source_fd: int, target_fd: int) -> None:
@@ -524,6 +530,47 @@ def _exit_like_child(code: int) -> int:
     return code
 
 
+def _watch_child(read_fd: int, child_pid: int, close_fds: tuple[int | None, ...]) -> None:
+    """In its own session, end ``child_pid``'s process group if the wrapper dies without finishing (e.g. SIGKILL)."""
+    os.setsid()
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT, signal.SIGTSTP):
+        signal.signal(sig, signal.SIG_IGN)
+    for fd in close_fds:
+        if fd is not None and fd != read_fd:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    while True:
+        try:
+            data = os.read(read_fd, 1)
+        except InterruptedError:
+            continue
+        except OSError:
+            data = b""
+        if data:
+            os._exit(0)
+        break
+    try:
+        os.killpg(child_pid, signal.SIGTERM)
+    except OSError:
+        os._exit(0)
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(child_pid, 0)
+        except ProcessLookupError:
+            os._exit(0)
+        except PermissionError:  # macOS reports this when only zombies remain
+            break
+        time.sleep(0.01)
+    try:
+        os.killpg(child_pid, signal.SIGKILL)
+    except OSError:
+        pass
+    os._exit(0)
+
+
 def _pump_pty(
     proc: subprocess.Popen[bytes],
     master_fd: int,
@@ -531,6 +578,9 @@ def _pump_pty(
     stdout_fd: int,
     log: _TerminalLog | None,
     secrets: tuple[str, ...],
+    *,
+    wake_fd: int | None = None,
+    forward_pending: Callable[[], None] = lambda: None,
 ) -> None:
     sanitizer = StreamSanitizer(secrets)
     os.set_blocking(master_fd, False)
@@ -539,75 +589,64 @@ def _pump_pty(
     if stdin_fd is not None:
         open_fds.add(stdin_fd)
     with selectors.SelectSelector() as selector:
-        selector.register(master_fd, selectors.EVENT_READ)
-        if stdin_fd is not None:
-            selector.register(stdin_fd, selectors.EVENT_READ)
+        for fd in open_fds:
+            selector.register(fd, selectors.EVENT_READ)
+        if wake_fd is not None:
+            selector.register(wake_fd, selectors.EVENT_READ)
         deadline: float | None = None
         while master_fd in open_fds or proc.poll() is None:
+            forward_pending()
             exited = proc.poll() is not None
             if exited and deadline is None:
                 deadline = time.monotonic() + DRAIN_S
             ready = selector.select(0.05 if exited else 0.5)
-            for key, _ in ready:
-                if key.fd == master_fd:
+            fds = [key.fd for key, _ in ready]
+            if exited and not ready and master_fd in open_fds:
+                fds.append(master_fd)
+            for fd in fds:
+                if fd == wake_fd:
+                    try:
+                        os.read(wake_fd, 64)
+                    except OSError:
+                        pass
+                    forward_pending()
+                elif fd == master_fd:
                     try:
                         chunk = os.read(master_fd, READ_SIZE)
                     except BlockingIOError:
-                        continue
+                        chunk = None
                     except OSError as exc:
                         if exc.errno != errno.EIO:
                             raise
                         chunk = b""
-                    if not chunk:
+                    if chunk:
+                        if stdout_open:
+                            try:
+                                _write_all(stdout_fd, chunk)
+                            except OSError:
+                                stdout_open = False
+                        if log is not None:
+                            log.write(sanitizer.feed(chunk))
+                    elif chunk == b"" or (exited and deadline is not None and time.monotonic() > deadline):
                         selector.unregister(master_fd)
                         open_fds.discard(master_fd)
-                        continue
-                    if stdout_open:
-                        try:
-                            _write_all(stdout_fd, chunk)
-                        except OSError:
-                            stdout_open = False
-                    if log is not None:
-                        log.write(sanitizer.feed(chunk))
                 else:
                     try:
-                        data = os.read(key.fd, READ_SIZE)
+                        data = os.read(fd, READ_SIZE)
                     except BlockingIOError:
                         continue
                     except OSError:
                         data = b""
                     if not data:
-                        selector.unregister(key.fd)
-                        open_fds.discard(key.fd)
+                        selector.unregister(fd)
+                        open_fds.discard(fd)
                         continue
                     try:
                         _write_all(master_fd, data)
                     except OSError:
-                        selector.unregister(key.fd)
-                        open_fds.discard(key.fd)
-            if exited and not ready and master_fd in open_fds:
-                try:
-                    chunk = os.read(master_fd, READ_SIZE)
-                except BlockingIOError:
-                    chunk = None
-                except OSError as exc:
-                    if exc.errno != errno.EIO:
-                        raise
-                    chunk = b""
-                if chunk:
-                    if stdout_open:
-                        try:
-                            _write_all(stdout_fd, chunk)
-                        except OSError:
-                            stdout_open = False
-                    if log is not None:
-                        log.write(sanitizer.feed(chunk))
-                    continue
-                if chunk == b"" or (deadline is not None and time.monotonic() > deadline):
-                    selector.unregister(master_fd)
-                    open_fds.discard(master_fd)
-                    break
-            elif exited and deadline is not None and time.monotonic() > deadline:
+                        selector.unregister(fd)
+                        open_fds.discard(fd)
+            if exited and deadline is not None and time.monotonic() > deadline:
                 break
     if log is not None:
         log.write(sanitizer.finish())
@@ -625,22 +664,42 @@ def pty_main(argv: list[str]) -> int:
     master_fd: int | None = None
     slave_fd: int | None = None
     log: _TerminalLog | None = None
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    watch_w: int | None = None
+    watch_pid: int | None = None
+    pending_signals: list[int] = []
+    winch_pending = False
 
-    def forward_signal(number: int, frame: Any) -> None:
-        if proc is not None and proc.poll() is None:
-            try:
-                os.kill(proc.pid, number)
-            except ProcessLookupError:
-                pass
+    def handle_signal(number: int, frame: Any) -> None:
+        nonlocal winch_pending
+        if number == signal.SIGWINCH:
+            winch_pending = True
+        else:
+            pending_signals.append(number)
 
-    def handle_winch(number: int, frame: Any) -> None:
-        if win_source is not None and master_fd is not None:
-            _copy_winsize(win_source, master_fd)
+    def forward_pending() -> None:
+        nonlocal winch_pending
+        if winch_pending:
+            winch_pending = False
+            if win_source is not None and master_fd is not None:
+                _copy_winsize(win_source, master_fd)
+        while pending_signals:
+            number = pending_signals.pop(0)
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, number)
+                except OSError:
+                    pass
 
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(number, forward_signal)
+        signal.signal(number, handle_signal)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
 
     secrets = _read_secrets(None)
+    early_signal: int | None = None
+    exit_code = 0
     try:
         try:
             log = _TerminalLog(Path(options["log_path"]), MAX_TERMINAL_LOG)
@@ -658,42 +717,94 @@ def pty_main(argv: list[str]) -> int:
                 saved_termios = None
                 forward_stdin = False
         if win_source is not None:
-            signal.signal(signal.SIGWINCH, handle_winch)
-        try:
-            proc = subprocess.Popen(
-                command,
-                stdin=slave_fd if forward_stdin else None,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                close_fds=True,
-            )
-        except OSError as exc:
-            message = f"asw pty: {exc}\n"
-            if log is not None:
-                sanitizer = StreamSanitizer(secrets)
-                log.write(sanitizer.feed(message.encode("utf-8", "replace")))
-                log.write(sanitizer.finish())
+            signal.signal(signal.SIGWINCH, handle_signal)
+        if pending_signals:
+            early_signal = pending_signals[0]
+        else:
+            def setup_child() -> None:
+                os.setsid()
+                fcntl.ioctl(1, termios.TIOCSCTTY, 0)
             try:
-                _write_all(stdout_fd, message.encode("utf-8", "replace"))
+                proc = subprocess.Popen(
+                    command,
+                    stdin=slave_fd if forward_stdin else None,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    preexec_fn=setup_child,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                message = f"asw pty: {exc}\n"
+                if log is not None:
+                    sanitizer = StreamSanitizer(secrets)
+                    log.write(sanitizer.feed(message.encode("utf-8", "replace")))
+                    log.write(sanitizer.finish())
+                try:
+                    _write_all(stdout_fd, message.encode("utf-8", "replace"))
+                except OSError:
+                    pass
+                return START_FAILED
+            os.close(slave_fd)
+            slave_fd = None
+            try:
+                watch_r, watch_w = os.pipe()
+                pid = os.fork()
+            except OSError:
+                if watch_w is not None:
+                    os.close(watch_w)
+                    watch_w = None
+                    os.close(watch_r)
+            else:
+                if pid == 0:
+                    try:
+                        stderr_fd = sys.stderr.fileno()
+                    except (OSError, ValueError):
+                        stderr_fd = None
+                    _watch_child(
+                        watch_r, proc.pid,
+                        (watch_w, master_fd, stdin_fd, stdout_fd, stderr_fd, wake_r, wake_w,
+                         log._fd if log is not None else None),
+                    )
+                os.close(watch_r)
+                watch_pid = pid
+            _pump_pty(
+                proc, master_fd, stdin_fd if forward_stdin else None, stdout_fd, log, secrets,
+                wake_fd=wake_r, forward_pending=forward_pending,
+            )
+            exit_code = proc.wait()
+    finally:
+        signal.set_wakeup_fd(-1)
+        if watch_w is not None:
+            if proc is None or proc.poll() is not None:
+                try:
+                    os.write(watch_w, b"1")
+                except OSError:
+                    pass
+            try:
+                os.close(watch_w)
             except OSError:
                 pass
-            return START_FAILED
-        os.close(slave_fd)
-        slave_fd = None
-        _pump_pty(proc, master_fd, stdin_fd if forward_stdin else None, stdout_fd, log, secrets)
-    finally:
+        if watch_pid is not None:
+            try:
+                os.waitpid(watch_pid, 0)
+            except OSError:
+                pass
+        for fd in (wake_r, wake_w, slave_fd, master_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if saved_termios is not None:
             try:
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved_termios)
             except (OSError, termios.error):
                 pass
-        if slave_fd is not None:
-            os.close(slave_fd)
-        if master_fd is not None:
-            os.close(master_fd)
         if log is not None:
             log.close()
-    return _exit_like_child(proc.wait())
+    if early_signal is not None:
+        return _exit_like_child(-early_signal)
+    return _exit_like_child(exit_code)
 
 
 class _Sidecar:
