@@ -813,14 +813,14 @@ class TestMoveLedger:
         code, _ = _run_asw(capsys, "start", "Parent mission", "--done", "done")
         assert code == 0
         parent_events_before = LedgerStore(parent / ".agent-swarm").events(
-            (parent / ".agent-swarm" / "CURRENT").read_text(encoding="utf-8").strip()
+            (parent / ".agent-swarm" / "current").read_text(encoding="utf-8").strip()
         )
         (child / ".agent-swarm.before-move").mkdir()
         monkeypatch.chdir(child)
         assert cli._search_squad_dir(None) == (None, (child / ".agent-swarm").resolve())
         code, out = _run_asw(capsys, "start", "Child mission", "--done", "done")
         assert code != 0 and "Incomplete move detected:" in out["message"]
-        mission_id = (parent / ".agent-swarm" / "CURRENT").read_text(encoding="utf-8").strip()
+        mission_id = (parent / ".agent-swarm" / "current").read_text(encoding="utf-8").strip()
         assert len(LedgerStore(parent / ".agent-swarm").events(mission_id)) == len(parent_events_before)
         target_root = tmp_path / "central"
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
