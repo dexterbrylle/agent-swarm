@@ -28,7 +28,7 @@ from typing import Any, Callable, Iterable
 
 from asw import herdr
 from asw.fsutil import ledger_path, open_private_exclusive, private_mkdir, remove_tree, write_private_text
-from asw.logfilter import filter_command, start_filtered
+from asw.logfilter import filter_command, sanitized_tail, start_filtered, terminal_log_command
 from asw.policy import (
     EnvPolicy,
     HarnessGuardArtifact,
@@ -70,6 +70,7 @@ from asw.store import (
     active_workers,
     effective_spend,
     fold_events,
+    one_line,
     validate_mission_id,
     validate_role,
 )
@@ -520,6 +521,11 @@ SCHEMA_FILE = "result_schema.json"
 def codex_output_path_for(log_path: Path) -> Path:
     """Where ``codex exec -o`` leaves the final message for the worker that logs to ``log_path``."""
     return log_path.with_name(f"{log_path.stem}.last-message.json")
+
+
+def terminal_log_path_for(log_path: Path) -> Path:
+    """Where a herdr-core terminal command records sanitized PTY output while the worker runs."""
+    return log_path.with_name(f"{log_path.stem}.terminal.log")
 
 
 def codex_capture_path_for(log_path: Path) -> Path:
@@ -1044,6 +1050,41 @@ def _read_host_output(harness: str, path: Path) -> tuple[dict[str, Any] | None, 
     )
 
 
+def _open_regular_nofollow(path: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"Not a regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_terminal_log(
+    harness: str, path: Path, codex_file: Path
+) -> tuple[dict[str, Any] | None, int, float | None]:
+    with os.fdopen(_open_regular_nofollow(path), "r", encoding="utf-8", errors="replace") as stream:
+        text = redact_screen(stream.read())
+    return extract_host_result_and_usage(harness, text, codex_output_path=codex_file)
+
+
+def _output_tail_reason(paths: list[Path], limit: int = 160) -> str:
+    for path in paths:
+        try:
+            fd = _open_regular_nofollow(path)
+            with os.fdopen(fd, "rb") as stream:
+                tail = sanitized_tail(stream, limit)
+        except OSError:
+            continue
+        tail = one_line(redact_screen(tail)).strip()
+        if tail:
+            return tail[-limit:]
+    return ""
+
+
 _UNSET = object()
 
 
@@ -1076,6 +1117,7 @@ def collect_worker_result(
         raise ValueError(f"{role} has no recorded output; pass --result-file")
     bound_log, harness = Path(current_log), details.get("harness", "")
     codex_file = codex_output_path_for(bound_log)
+    terminal_log = terminal_log_path_for(bound_log) if details.get("dispatch_mode") == "herdr-core" else None
 
     def still_current() -> bool:
         latest = mission_state(store.events(mission_id)).workers.get(role, {}).get("details", {})
@@ -1084,15 +1126,29 @@ def collect_worker_result(
     if not still_current():
         raise RuntimeError(f"Worker {role} changed during collection; collect again")
     try:
+        result: dict[str, Any] | None = None
+        tokens, cost = 0, None
+        read_error: OSError | None = None
         try:
             result, tokens, cost = _read_host_output(harness, bound_log)
         except OSError as exc:
+            read_error = exc
+        if result is None and terminal_log is not None and terminal_log.is_file():
+            try:
+                result, tokens, cost = _read_terminal_log(harness, terminal_log, codex_file)
+                read_error = None
+            except OSError as exc:
+                read_error = read_error or exc
+        if result is None and harness == "codex" and codex_file.is_file():
             # codex leaves its final message in the -o file even when the log is missing or empty.
-            if harness != "codex" or not codex_file.is_file():
-                raise ValueError(f"Cannot read output of {role}: {exc}; pass --result-file") from exc
             result, tokens, cost = extract_host_result_and_usage(harness, "", codex_output_path=codex_file)
+            read_error = None
+        if result is None and read_error is not None:
+            raise ValueError(f"Cannot read output of {role}: {read_error}; pass --result-file") from read_error
         if result is None:
-            raise ValueError(f"No WorkerResult JSON found in the output of {role}; pass --result-file")
+            tail = _output_tail_reason([p for p in (terminal_log, bound_log) if p is not None])
+            suffix = f" (end: {tail})" if tail else ""
+            raise ValueError(f"No WorkerResult JSON found in the output of {role}; pass --result-file{suffix}")
         dropped = list(getattr(result, "dropped_keys", ()))
         result, more_dropped = strip_unknown_result_keys(result)
         dropped.extend(more_dropped)
@@ -1639,6 +1695,9 @@ def _launch_in_terminal(
             command = filter_command(command, sidecar=sidecar, capture_output=False)
         if stdin_path is not None:  # a terminal has no stdin to give: redirect the brief in
             command = ["/bin/sh", "-c", 'exec "$@" < "$0"', str(stdin_path), *command]
+        if os.name == "posix":
+            private_mkdir(log_path.parent)
+            command = terminal_log_command(command, terminal_log_path_for(log_path))
         # The terminal starts with herdr's environment, not ours: filter it to this harness's allowlist and add
         # the isolation values. Only names travel on the command line, never a credential value.
         argv = terminal_command(

@@ -16,6 +16,8 @@ this process, and only the sanitized copy is published.
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import os
 import re
@@ -24,7 +26,9 @@ import signal
 import stat
 import subprocess
 import sys
+import termios
 import time
+import tty
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
@@ -49,6 +53,7 @@ OVERLAP = 64 * 1024  # longer than any credential, so one that starts before a c
 MAX_WAITING = 1024 * 1024
 TAIL_WINDOW = 16 * 1024 * 1024
 MAX_SIDECAR = 64 * 1024 * 1024
+MAX_TERMINAL_LOG = MAX_SIDECAR
 DRAIN_S = 1.0  # how long a background child may keep the pipes busy after the worker itself has exited
 START_FAILED = 127
 _CRASHES = {signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE, signal.SIGTRAP, signal.SIGQUIT}
@@ -56,6 +61,8 @@ _CRASHES = {signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal
 # Isolated from the worker's directory and PYTHON* variables; asw's own parent goes last on the path.
 _BOOT = ("import sys; sys.path.append(sys.argv[1]); from asw.logfilter import main; "
          "raise SystemExit(main(sys.argv[2:]))")
+_PTY_BOOT = ("import sys; sys.path.append(sys.argv[1]); from asw.logfilter import pty_main; "
+             "raise SystemExit(pty_main(sys.argv[2:]))")
 # Events that repeat a message as it grows. A secret in one is first seen cut off, where nothing can recognize it,
 # and the finished message follows in an event of its own. Only the type is kept.
 _PARTIAL_TYPES = ("message_update", "tool_execution_update")
@@ -106,6 +113,13 @@ def filter_command(
     }
     package_parent = stable_path(Path(__file__).resolve().parents[1])
     return [stable_path(sys.executable), "-I", "-S", "-c", _BOOT, package_parent, json.dumps(options), *argv]
+
+
+def terminal_log_command(argv: list[str], log_path: Path) -> list[str]:
+    """``argv`` run on a PTY that mirrors output live and keeps a sanitized, bounded private copy."""
+    package_parent = stable_path(Path(__file__).resolve().parents[1])
+    return [stable_path(sys.executable), "-I", "-S", "-c", _PTY_BOOT,
+            package_parent, json.dumps({"log_path": str(log_path)}), *argv]
 
 
 class StreamSanitizer:
@@ -427,6 +441,261 @@ class _Log:
             view = view[os.write(self._fd, view):]
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            time.sleep(0.005)
+            continue
+        view = view[written:]
+
+
+class _TerminalLog:
+    """Owner-only, size-bounded file keeping the tail of sanitized PTY output."""
+
+    def __init__(self, path: Path, max_bytes: int) -> None:
+        self._max_bytes = max(1, max_bytes)
+        self._size = 0
+        self._fd: int | None = None
+        from asw.fsutil import private_mkdir
+        private_mkdir(path.parent)
+        flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                raise ValueError(f"Unsafe terminal log file: {path}")
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+
+    def write(self, data: bytes) -> None:
+        if self._fd is None or not data:
+            return
+        if self._size + len(data) <= self._max_bytes:
+            _write_all(self._fd, data)
+            self._size += len(data)
+            return
+        if len(data) >= self._max_bytes:
+            kept = data[-self._max_bytes:]
+        else:
+            keep = max(0, self._max_bytes // 2 - len(data))
+            if keep:
+                offset = max(0, self._size - keep)
+                old = os.pread(self._fd, self._size - offset, offset)
+                nl = old.find(b"\n")
+                if nl != -1 and nl + 1 < len(old):
+                    old = old[nl + 1:]
+                kept = old + data
+            else:
+                kept = data[-self._max_bytes:]
+        os.ftruncate(self._fd, 0)
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        _write_all(self._fd, kept)
+        self._size = len(kept)
+
+    def close(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+
+def _copy_winsize(source_fd: int, target_fd: int) -> None:
+    try:
+        size = fcntl.ioctl(source_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        fcntl.ioctl(target_fd, termios.TIOCSWINSZ, size)
+    except OSError:
+        pass
+
+
+def _exit_like_child(code: int) -> int:
+    if -code in _CRASHES:  # as a shell reports it; a second crash here would only produce a misleading report
+        return 128 - code
+    if code < 0:  # end the way the worker did, so that the caller sees the same status
+        signal.signal(-code, signal.SIG_DFL) if -code not in (signal.SIGKILL, signal.SIGSTOP) else None
+        os.kill(os.getpid(), -code)
+        time.sleep(1)
+    return code
+
+
+def _pump_pty(
+    proc: subprocess.Popen[bytes],
+    master_fd: int,
+    stdin_fd: int | None,
+    stdout_fd: int,
+    log: _TerminalLog | None,
+    secrets: tuple[str, ...],
+) -> None:
+    sanitizer = StreamSanitizer(secrets)
+    os.set_blocking(master_fd, False)
+    stdout_open = True
+    open_fds = {master_fd}
+    if stdin_fd is not None:
+        open_fds.add(stdin_fd)
+    with selectors.SelectSelector() as selector:
+        selector.register(master_fd, selectors.EVENT_READ)
+        if stdin_fd is not None:
+            selector.register(stdin_fd, selectors.EVENT_READ)
+        deadline: float | None = None
+        while master_fd in open_fds or proc.poll() is None:
+            exited = proc.poll() is not None
+            if exited and deadline is None:
+                deadline = time.monotonic() + DRAIN_S
+            ready = selector.select(0.05 if exited else 0.5)
+            for key, _ in ready:
+                if key.fd == master_fd:
+                    try:
+                        chunk = os.read(master_fd, READ_SIZE)
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                        chunk = b""
+                    if not chunk:
+                        selector.unregister(master_fd)
+                        open_fds.discard(master_fd)
+                        continue
+                    if stdout_open:
+                        try:
+                            _write_all(stdout_fd, chunk)
+                        except OSError:
+                            stdout_open = False
+                    if log is not None:
+                        log.write(sanitizer.feed(chunk))
+                else:
+                    try:
+                        data = os.read(key.fd, READ_SIZE)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        data = b""
+                    if not data:
+                        selector.unregister(key.fd)
+                        open_fds.discard(key.fd)
+                        continue
+                    try:
+                        _write_all(master_fd, data)
+                    except OSError:
+                        selector.unregister(key.fd)
+                        open_fds.discard(key.fd)
+            if exited and not ready and master_fd in open_fds:
+                try:
+                    chunk = os.read(master_fd, READ_SIZE)
+                except BlockingIOError:
+                    chunk = None
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if chunk:
+                    if stdout_open:
+                        try:
+                            _write_all(stdout_fd, chunk)
+                        except OSError:
+                            stdout_open = False
+                    if log is not None:
+                        log.write(sanitizer.feed(chunk))
+                    continue
+                if chunk == b"" or (deadline is not None and time.monotonic() > deadline):
+                    selector.unregister(master_fd)
+                    open_fds.discard(master_fd)
+                    break
+            elif exited and deadline is not None and time.monotonic() > deadline:
+                break
+    if log is not None:
+        log.write(sanitizer.finish())
+
+
+def pty_main(argv: list[str]) -> int:
+    """Run ``command`` on a PTY, copying raw output live and sanitized output to a bounded private log."""
+    options, command = json.loads(argv[0]), argv[1:]
+    proc: subprocess.Popen[bytes] | None = None
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    forward_stdin = os.isatty(stdin_fd)
+    win_source = stdout_fd if os.isatty(stdout_fd) else (stdin_fd if forward_stdin else None)
+    saved_termios: Any = None
+    master_fd: int | None = None
+    slave_fd: int | None = None
+    log: _TerminalLog | None = None
+
+    def forward_signal(number: int, frame: Any) -> None:
+        if proc is not None and proc.poll() is None:
+            try:
+                os.kill(proc.pid, number)
+            except ProcessLookupError:
+                pass
+
+    def handle_winch(number: int, frame: Any) -> None:
+        if win_source is not None and master_fd is not None:
+            _copy_winsize(win_source, master_fd)
+
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, forward_signal)
+
+    secrets = _read_secrets(None)
+    try:
+        try:
+            log = _TerminalLog(Path(options["log_path"]), MAX_TERMINAL_LOG)
+        except (OSError, ValueError):
+            log = None
+        master_fd, slave_fd = os.openpty()
+        if win_source is not None:
+            _copy_winsize(win_source, slave_fd)
+        if forward_stdin:
+            try:
+                saved_termios = termios.tcgetattr(stdin_fd)
+                termios.tcsetattr(slave_fd, termios.TCSANOW, saved_termios)
+                tty.setraw(stdin_fd)
+            except (OSError, termios.error):
+                saved_termios = None
+                forward_stdin = False
+        if win_source is not None:
+            signal.signal(signal.SIGWINCH, handle_winch)
+        try:
+            proc = subprocess.Popen(
+                command,
+                stdin=slave_fd if forward_stdin else None,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                close_fds=True,
+            )
+        except OSError as exc:
+            message = f"asw pty: {exc}\n"
+            if log is not None:
+                sanitizer = StreamSanitizer(secrets)
+                log.write(sanitizer.feed(message.encode("utf-8", "replace")))
+                log.write(sanitizer.finish())
+            try:
+                _write_all(stdout_fd, message.encode("utf-8", "replace"))
+            except OSError:
+                pass
+            return START_FAILED
+        os.close(slave_fd)
+        slave_fd = None
+        _pump_pty(proc, master_fd, stdin_fd if forward_stdin else None, stdout_fd, log, secrets)
+    finally:
+        if saved_termios is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved_termios)
+            except (OSError, termios.error):
+                pass
+        if slave_fd is not None:
+            os.close(slave_fd)
+        if master_fd is not None:
+            os.close(master_fd)
+        if log is not None:
+            log.close()
+    return _exit_like_child(proc.wait())
+
+
 class _Sidecar:
     """Receive the file a worker writes without letting its raw text rest on disk."""
 
@@ -588,14 +857,7 @@ def main(argv: list[str]) -> int:
     finally:
         if sidecar is not None:
             sidecar.publish(secrets)
-    code = proc.wait()
-    if -code in _CRASHES:  # as a shell reports it; a second crash here would only produce a misleading report
-        return 128 - code
-    if code < 0:  # end the way the worker did, so that the caller sees the same status
-        signal.signal(-code, signal.SIG_DFL) if -code not in (signal.SIGKILL, signal.SIGSTOP) else None
-        os.kill(os.getpid(), -code)
-        time.sleep(1)
-    return code
+    return _exit_like_child(proc.wait())
 
 
 def start_filtered(
