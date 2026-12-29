@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import webbrowser
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from functools import cache
@@ -738,6 +739,18 @@ def _ensure_squad(squad_dir: str | Path) -> LedgerStore:
     return store
 
 
+def _open_dashboard(squad: Path, *, project: Path | None = None) -> dict[str, Any]:
+    try:
+        from asw.web import ensure_dashboard
+
+        info = ensure_dashboard(squad, project=project)
+        if not (os.environ.get("CI") or os.environ.get("SSH_CONNECTION")):
+            webbrowser.open(info["url"])
+        return {"url": info["url"], "started": bool(info["started"])}
+    except Exception as exc:
+        return {"error": redact_text(str(exc))}
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     """Record a mission (objective, plan, pinned bundle, defaults) and make it current."""
     if args.amend:
@@ -866,8 +879,20 @@ def cmd_start(args: argparse.Namespace) -> int:
         _roll_back(store, mission_id, bundle, base, base_repo)
         raise
     _write_current(squad, mission_id)
-    _emit({"ok": True, "mission_id": mission_id, "squad_dir": squad.resolve(), "ledger": store.db_path.resolve(),
-           "defaults": defaults, **({BUNDLE_PIN: pin} if pin else {})})
+    runtime = config.get("runtime", {})
+    open_dashboard = runtime.get("open_dashboard", True) if isinstance(runtime, dict) else True
+    dashboard: dict[str, Any] | None = None
+    if open_dashboard is not False and not args.no_dashboard and os.environ.get("ASW_NO_DASHBOARD") != "1":
+        project = Path(args.project_dir) if getattr(args, "project_dir", None) else (
+            squad_link.parent if squad_link is not None else None
+        )
+        dashboard = _open_dashboard(squad, project=project)
+    payload = {"ok": True, "mission_id": mission_id, "squad_dir": squad.resolve(), "ledger": store.db_path.resolve(),
+               "defaults": defaults, **({BUNDLE_PIN: pin} if pin else {})}
+    safe = redact_data(to_dict(payload))[0]
+    if dashboard is not None:
+        safe["dashboard"] = dashboard
+    print(to_canonical_json(safe), flush=True)
     return EXIT_OK
 
 
@@ -2450,6 +2475,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
             web_kwargs["project"] = Path(args.project_dir)
         if getattr(args, "squad_link", None):
             web_kwargs["squad_link"] = Path(args.squad_link)
+        if getattr(args, "auto", False) or getattr(args, "lock_held", False):
+            web_kwargs["auto"] = bool(args.auto)
+            web_kwargs["lock_held"] = bool(args.lock_held)
         return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval, **web_kwargs)
     tui = args.render_tui
     if tui is None:  # pipes and --once keep the plain text that scripts read
@@ -4272,6 +4300,8 @@ def _build_parser() -> argparse.ArgumentParser:
     start.add_argument("--allowed-prefix", action="append", default=[],
                        help="directory prefix or exact file path G3 takes from the head "
                             "(repeatable; default: [verify] or src/)")
+    start.add_argument("--no-dashboard", action="store_true",
+                       help="do not start or open the web dashboard")
 
     spawn = add("spawn", cmd_spawn, "launch a worker")
     spawn.add_argument("role", metavar="ROLE")
@@ -4393,6 +4423,8 @@ def _build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--interval", type=float, default=1.0)
     watch.add_argument("--once", action="store_true")
     watch.add_argument("--web", action="store_true", help="serve a local dashboard with swarm launch controls")
+    watch.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+    watch.add_argument("--lock-held", action="store_true", help=argparse.SUPPRESS)
     watch.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
                        help="interactive dashboard (default in a terminal). Use Up/Down to select a worker and Enter for logs")
 

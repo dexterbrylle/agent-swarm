@@ -9,9 +9,16 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
+import subprocess
+import sys
 import threading
+import time
 import unicodedata
+from contextlib import ExitStack
 from dataclasses import asdict
+from datetime import datetime
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -19,9 +26,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from asw import cli, evidence, spawn, tui, web_actions, worker_progress
+from asw.fsutil import private_mkdir, write_private_text
+from asw.ownership import exclusive
 from asw.redact import PEM_BEGIN_RE, PEM_END_RE, REDACTED_SECRET, redact_text
+from asw.resources import stable_path
 from asw.schema import BudgetConfig, EventType
-from asw.store import DB_NAME, LedgerStore, utc_now, validate_mission_id, validate_role
+from asw.store import DB_NAME, LedgerStore, _select_events, utc_now, validate_mission_id, validate_role
 from asw.watch_log import _log_file, preview_line, worker_log_mtime, worker_tail
 from asw.web_actions import (
     ActionError,
@@ -1150,10 +1160,26 @@ def _setup(root: Path, mission: str | None, interval: float) -> dict:
     }
 
 
+DASHBOARD_FILE = ".dashboard.json"
+DASHBOARD_LOCK = ".dashboard.lock"
+_IDLE_TIMEOUT = 1800.0
+_IDLE_CHECK_INTERVAL = 30.0
+_HEALTH_TIMEOUT = 1.5
+_START_TIMEOUT = 10.0
+_DASHBOARD_URL_RE = re.compile(r"^http://127\.0\.0\.1:(\d+)/#([A-Za-z0-9_-]+)$")
+
+
 class Dashboard(ThreadingHTTPServer):
     def __init__(
-        self, root: Path, mission: str | None, interval: float,
-        *, project: Path | None = None, squad_link: Path | None = None,
+        self,
+        root: Path,
+        mission: str | None,
+        interval: float,
+        *,
+        project: Path | None = None,
+        squad_link: Path | None = None,
+        auto: bool = False,
+        idle_timeout: float = _IDLE_TIMEOUT,
     ):
         super().__init__(("127.0.0.1", 0), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
@@ -1161,6 +1187,10 @@ class Dashboard(ThreadingHTTPServer):
         self.root, self.mission, self.interval = root, mission, interval
         self.project = Path(project).resolve() if project is not None else None
         self.squad_link = Path(squad_link) if squad_link is not None else None
+        self.auto = bool(auto)
+        self.idle_timeout = idle_timeout
+        self.last_request = time.monotonic()
+        self._stop_event = threading.Event()
         self.launch_lock = threading.Lock()
         self._mission_locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -1240,6 +1270,9 @@ class Handler(BaseHTTPRequestHandler):
             post and self.headers.get("Origin") != server.origin
         ):
             return self.send_body(403, {"error": "Open the private URL printed by asw watch --web."})
+        if not post and url.path == "/api/health":
+            return self.send_body(200, {"ok": True, "auto": server.auto})
+        server.last_request = time.monotonic()
         post_mission: str | None = None
         with project_scope(server.project, server.squad_link):
             try:
@@ -1303,14 +1336,266 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_body(400, body)
 
 
-def serve(
-    root: Path, mission: str | None, interval: float,
-    *, project: Path | None = None, squad_link: Path | None = None,
-) -> int:
-    with Dashboard(root, mission, interval, project=project, squad_link=squad_link) as server:
-        print(f"Open {server.origin}/#{server.token}\nKeep this URL private. Press Ctrl+C to stop serving.", flush=True)
+def _parse_dashboard_url(url: Any) -> tuple[int, str] | None:
+    if not isinstance(url, str):
+        return None
+    match = _DASHBOARD_URL_RE.fullmatch(url)
+    if match is None:
+        return None
+    port = int(match.group(1))
+    if not 1 <= port <= 65535:
+        return None
+    return port, match.group(2)
+
+
+def _read_dashboard_record(root: Path) -> dict[str, Any] | None:
+    try:
+        with ExitStack() as stack:
+            dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            stack.callback(os.close, dir_fd)
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(DASHBOARD_FILE, flags, dir_fd=dir_fd)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+                return None
+            if (info.st_mode & 0o077) != 0:
+                return None
+            if hasattr(os, "getuid") and info.st_uid != os.getuid():
+                return None
+            data = os.read(fd, 65536)
+    except (OSError, ValueError):
+        return None
+    try:
+        record = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    pid = record.get("pid")
+    pid_start = record.get("pid_start")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if not isinstance(pid_start, str) or not pid_start:
+        return None
+    if _parse_dashboard_url(record.get("url")) is None:
+        return None
+    return record
+
+
+def _write_dashboard_record(root: Path, record: dict[str, Any]) -> Path:
+    return write_private_text(root / DASHBOARD_FILE, json.dumps(record), mode=0o600)
+
+
+def _remove_dashboard_record(root: Path, *, pid: int, pid_start: str, url: str) -> None:
+    current = _read_dashboard_record(root)
+    if current is None:
+        return
+    if current.get("pid") == pid and current.get("pid_start") == pid_start and current.get("url") == url:
         try:
-            server.serve_forever()
-        except KeyboardInterrupt:
+            (root / DASHBOARD_FILE).unlink(missing_ok=True)
+        except OSError:
             pass
+
+
+def _probe_dashboard(record: dict[str, Any], *, timeout: float = _HEALTH_TIMEOUT) -> bool:
+    parsed = _parse_dashboard_url(record.get("url"))
+    if parsed is None:
+        return False
+    port, token = parsed
+    pid = record.get("pid")
+    pid_start = record.get("pid_start")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not isinstance(pid_start, str):
+        return False
+    info = spawn._process_info(pid)
+    if info is None or info[0].startswith("Z") or info[1] != pid_start:
+        return False
+    conn: HTTPConnection | None = None
+    try:
+        conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
+        conn.request("GET", "/api/health", headers={
+            "Host": f"127.0.0.1:{port}",
+            "Authorization": f"Bearer {token}",
+        })
+        resp = conn.getresponse()
+        body = resp.read(1024)
+        if resp.status != 200:
+            return False
+        data = json.loads(body.decode("utf-8"))
+        return isinstance(data, dict) and data.get("ok") is True
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _parse_iso_ts(value: Any) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _project_is_active(root: Path, idle_seconds: float, *, now: float | None = None) -> bool:
+    if not (root / DB_NAME).is_file():
+        return False
+    current = time.time() if now is None else now
+    try:
+        def _read(conn: sqlite3.Connection, initialized: bool) -> bool:
+            if not initialized:
+                return False
+            rows = conn.execute(
+                "SELECT DISTINCT mission_id FROM events WHERE event_type = 'mission_init'"
+            ).fetchall()
+            for (mission_id,) in rows:
+                events = _select_events(conn, mission_id)
+                if not any(ev.event_type is EventType.MISSION_INIT for ev in events):
+                    continue
+                state = spawn.mission_state(events)
+                if state.status != "ACTIVE" or _is_aborted(events)[0]:
+                    continue
+                if spawn.active_workers(state):
+                    return True
+                lead_rec = _read_lead_json(root, mission_id)
+                if lead_rec is not None and _lead_running(lead_rec):
+                    return True
+                last_ev_ts = _parse_iso_ts(events[-1].timestamp)
+                if last_ev_ts is not None and (current - last_ev_ts) < idle_seconds:
+                    return True
+                for role, worker in state.workers.items():
+                    mtime = worker_log_mtime(root, mission_id, role, worker.get("details", {}))
+                    mtime_ts = _parse_iso_ts(mtime)
+                    if mtime_ts is not None and (current - mtime_ts) < idle_seconds:
+                        return True
+            return False
+
+        return LedgerStore(root)._read_ledger(_read)
+    except (sqlite3.Error, OSError, ValueError):
+        return True
+
+
+def ensure_dashboard(
+    root: Path, *, timeout: float = _START_TIMEOUT, project: Path | None = None,
+) -> dict[str, Any]:
+    """Ensure one detached dashboard is running for ``root`` and return ``{"url", "started"}``."""
+    root = Path(root).resolve()
+    private_mkdir(root)
+    with exclusive(root / DASHBOARD_LOCK, "Dashboard start in progress.", wait=True):
+        existing = _read_dashboard_record(root)
+        if existing is not None and _probe_dashboard(existing):
+            return {"url": existing["url"], "started": False}
+        if existing is not None:
+            try:
+                (root / DASHBOARD_FILE).unlink(missing_ok=True)
+            except OSError:
+                pass
+        cmd = [
+            stable_path(sys.executable),
+            "-P",
+            "-m", "asw.cli",
+            "watch", "--web", "--auto", "--lock-held",
+            "--squad-dir", str(root),
+            "--interval", "1.0",
+        ]
+        cwd = project_dir(root, project)
+        if not cwd.is_dir():
+            cwd = root.parent if root.parent.is_dir() else root
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=dict(os.environ),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Dashboard process exited with status {proc.returncode}.")
+            rec = _read_dashboard_record(root)
+            if rec is not None and rec.get("pid") == proc.pid and _probe_dashboard(rec):
+                return {"url": rec["url"], "started": True}
+            time.sleep(0.05)
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        raise RuntimeError("Dashboard did not become ready in time.")
+
+
+def serve(
+    root: Path,
+    mission: str | None,
+    interval: float,
+    *,
+    project: Path | None = None,
+    squad_link: Path | None = None,
+    auto: bool = False,
+    lock_held: bool = False,
+    idle_timeout: float = _IDLE_TIMEOUT,
+) -> int:
+    root = Path(root).resolve()
+    if squad_link is not None:
+        cli._prepare_central_squad(root, squad_link)
+    else:
+        private_mkdir(root)
+    with ExitStack() as lock_stack:
+        if not lock_held:
+            lock_stack.enter_context(exclusive(root / DASHBOARD_LOCK, "Dashboard start in progress.", wait=True))
+            existing = _read_dashboard_record(root)
+            if existing is not None and _probe_dashboard(existing):
+                print(
+                    f"Open {existing['url']}\nKeep this URL private. Dashboard is already running for this project.",
+                    flush=True,
+                )
+                return 0
+        pid = os.getpid()
+        info = spawn._process_info(pid)
+        if info is None:
+            raise RuntimeError("Cannot determine dashboard process start time.")
+        pid_start = info[1]
+        with Dashboard(
+            root, mission, interval,
+            project=project, squad_link=squad_link, auto=auto, idle_timeout=idle_timeout,
+        ) as server:
+            url = f"{server.origin}/#{server.token}"
+            _write_dashboard_record(root, {
+                "pid": pid,
+                "pid_start": pid_start,
+                "url": url,
+                "origin": server.origin,
+                "auto": bool(auto),
+            })
+            lock_stack.close()
+            if auto:
+                def _watch_idle() -> None:
+                    check_every = min(_IDLE_CHECK_INTERVAL, max(0.05, idle_timeout / 4))
+                    while not server._stop_event.wait(check_every):
+                        if (
+                            (time.monotonic() - server.last_request) >= idle_timeout
+                            and not _project_is_active(root, idle_timeout)
+                        ):
+                            server.shutdown()
+                            return
+
+                threading.Thread(target=_watch_idle, daemon=True).start()
+            else:
+                print(f"Open {url}\nKeep this URL private. Press Ctrl+C to stop serving.", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server._stop_event.set()
+                _remove_dashboard_record(root, pid=pid, pid_start=pid_start, url=url)
     return 0

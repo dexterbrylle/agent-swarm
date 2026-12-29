@@ -497,7 +497,8 @@ def _run_process(argv: list[str], timeout: float = 60) -> tuple[int, str, str]:
         except (IndexError, OSError, ValueError):
             cwd = None
     proc = subprocess.Popen(
-        argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        argv, cwd=cwd, env={**os.environ, "ASW_NO_DASHBOARD": "1"},
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, start_new_session=True,
     )
     try:

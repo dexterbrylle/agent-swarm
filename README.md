@@ -8,10 +8,10 @@ Run parallel coding, investigation, arena, and review missions across Claude Cod
 
 [![CI](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dexterbrylle/agent-swarm/actions/workflows/ci.yml)
 
-`agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs: Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, and it runs no background daemons.
+`agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs: Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, with no daemons except the optional loopback web dashboard started on `asw start` (which stops when idle).
 
 - **Two commands.** `asw` drives a mission one step at a time and prints JSON. `agent-swarm` starts a lead agent in your terminal and prints the `asw watch` command for a live dashboard. In a terminal the dashboard is an animated TUI; `asw watch --no-render-tui` gives plain text.
-- **Zero runtime dependencies.** Python standard library and an append-only SQLite WAL ledger at `.agent-swarm/ledger.db`. No daemons.
+- **Zero runtime dependencies.** Python standard library and an append-only SQLite WAL ledger at `.agent-swarm/ledger.db`. No daemons besides the idle-stopping web dashboard.
 - **Herdr is optional.** Headless runs need Python and at least one agent CLI.
 
 Website: [agent-swarm.dexterbrylle.com](https://agent-swarm.dexterbrylle.com/). Release notes: [GitHub releases](https://github.com/dexterbrylle/agent-swarm/releases).
@@ -77,6 +77,8 @@ asw finish
 ## Start and watch swarms in your browser
 
 Run `asw watch --web` in the project you want to work on. From this checkout, use `uv run asw watch --web`. Open the private URL printed in the terminal (the token is read from the URL hash, kept in `sessionStorage`, and stripped from the address bar). Anyone with the URL and access to this loopback server can read mission output, launch workers, and run replay commands using your accounts. Keep it private and only run the server in trusted projects.
+
+A successful `asw start` (not `--amend`) automatically ensures a detached dashboard is running for the project, opens its URL in your browser, and includes `"dashboard": {"url": ..., "started": true|false}` in its JSON output (or `{"error": ...}` if starting or opening fails). Only one dashboard runs per project: its PID, start time, and URL are kept in a `0600` file in the ledger folder, and a hand-run `asw watch --web` prints the existing URL instead of starting a second server. The automatic dashboard stops by itself after 30 minutes with no active mission activity/running workers and no HTTP requests; a dashboard started by hand never stops itself. Disable automatic start with `--no-dashboard`, `ASW_NO_DASHBOARD=1`, or `[runtime] open_dashboard = false` in `agentswarm.toml`. When `CI` or `SSH_CONNECTION` is set, the dashboard still starts but no browser is opened.
 
 ![Worker timeline and activity during an offline test run](site/web-dashboard.png)
 

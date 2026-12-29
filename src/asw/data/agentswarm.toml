@@ -21,6 +21,7 @@
 #     worktree_root    where --write worktrees go
 #     default_lead     CLI that `agent-swarm` starts as lead: claude, codex, agy or pi
 #     dispatch_mode    "headless" (default) or "herdr-core" (a visible terminal per worker)
+#     open_dashboard   open the web dashboard on `asw start` (default: true)
 #   [harnesses]
 #     <provider>       CLI for a provider: claude, codex, agy or pi
 #   [roles.<role>]     add your own roles too, such as [roles.docs]
