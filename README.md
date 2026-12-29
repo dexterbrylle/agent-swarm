@@ -208,7 +208,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 | I6 | Reproducible evidence | Rejects tautologies and rolling time windows |
 | I7 | Cross-vendor independence | Reviewer and author must use different providers; labels scrubbed before judging |
 | I8 | Prompt-cache prefix | Byte-identical shared prefix; inline output capped at 2,000 chars/worker, 6,000/wave |
-| I9 | Bounded cost | Spawn, wave, token, and dollar budgets; `PREMISE_STOP` after two failures on a gate; watchdogs |
+| I9 | Bounded cost | Spawn, wave, token, and dollar budgets (live enforcement requires a running `asw collect`); `PREMISE_STOP` after two failures on a gate; watchdogs |
 | I10 | Untrusted output isolation | Worker text escaped in `<untrusted_worker_output>` and scanned |
 | I11 | Deterministic control plane | Pure event folds, canonical JSON, SHAs recorded on G3 verdicts |
 
@@ -236,6 +236,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 - `asw verify` refuses a dirty base or head checkout (commit or remove changes) and replays committed state only.
 - `asw status` needs write access to the ledger; use `asw audit` for read-only ledgers.
 - A nonzero worker exit code is ignored if its result parses.
+- Live `max_tokens` / `max_usd` enforcement only runs while `asw collect` (single-role or `--any`) is waiting, checking logs about every 15 s. `pi` streams token and cost usage per assistant message and `claude` streams token usage per assistant message (USD cost normally arrives only in the final `result` envelope). `agy` streams token usage per `step_update` without USD cost (so `max_tokens` can stop it mid-run, not `max_usd`). `codex` emits usage only on `turn.completed` (normally without USD cost), so a single long turn is not stopped mid-turn.
 
 ## What `.agent-swarm/` stores
 

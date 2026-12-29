@@ -54,6 +54,7 @@ from asw.redact import (
     command_has_secret,
     redact_data,
     redact_output,
+    redact_screen,
     redact_text,
     refuse_secret,
     refuse_secret_command,
@@ -72,9 +73,14 @@ from asw.schema import (
 )
 from asw.spawn import (
     BudgetExceededError,
+    LiveUsageCache,
     PremiseStopError,
+    SCREEN_LINES,
+    SCREEN_POLL_S,
     SpawnRecord,
+    WaitOutcome,
     _check_spawnable,
+    _log_signature,
     _spend,
     check_g1_liveness,
     codex_capture_path_for,
@@ -89,8 +95,10 @@ from asw.spawn import (
     model_effort_flags,
     owns_group,
     reap_worker,
+    record_labels,
     recorded_processes,
     spawn_worker,
+    stop_worker,
     terminate_losers,
     uses_herdr,
     validate_budget,
@@ -3016,47 +3024,375 @@ def _worker_running(mission_id: str, details: dict[str, Any]) -> bool:
     return owns_group(details["pid"], details["pgid"], details.get("pid_start"), details.get("spawn_token"))
 
 
+BUDGET_CHECK_INTERVAL_S = 15.0
+_COLLECT_RACE = object()
+
+
+def _parse_utc(ts: str | None) -> datetime | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _worker_ended_at(
+    squad_dir: Path, mission_id: str, role: str, worker_details: Mapping[str, Any],
+    spawned_at: str | None,
+) -> str | None:
+    """Last write time of the worker's log, clamped between launch and now."""
+    from asw.watch_log import worker_log_mtime
+    end_dt = _parse_utc(worker_log_mtime(squad_dir, mission_id, role, worker_details))
+    now_dt = _parse_utc(utc_now())
+    if end_dt is None or now_dt is None:
+        return None
+    start_dt = _parse_utc(spawned_at)
+    if start_dt is not None and end_dt < start_dt:
+        end_dt = start_dt
+    if end_dt > now_dt:
+        end_dt = now_dt
+    return end_dt.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _live_budget_check(
+    store: LedgerStore, mission_id: str, usage_cache: LiveUsageCache,
+) -> tuple[str, str, str, int, float | None] | None:
+    """Return ``(role, token, reason, tokens, cost)`` when recorded + live usage hits budget."""
+    events = store.events(mission_id)
+    state = mission_state(events)
+    if state.status != "ACTIVE":
+        return None
+    active = active_workers(state)
+    if not active:
+        return None
+    recorded_usd, recorded_tokens = _spend(events)
+    live_usd = 0.0
+    live_tokens = 0
+    per_worker: list[tuple[str, str, int, float | None]] = []
+    for role in active:
+        worker = state.workers.get(role, {})
+        details = worker.get("details", {})
+        log_path = details.get("log_path")
+        harness = details.get("harness", "")
+        token = details.get("spawn_token") or ""
+        tokens, cost = 0, None
+        if log_path and harness:
+            tokens, cost = usage_cache.read((token, str(log_path)), harness, Path(log_path))
+        live_tokens += tokens
+        if cost is not None:
+            live_usd += cost
+        in_terminal = details.get("dispatch_mode") == "herdr-core"
+        if details.get("terminal_id") if in_terminal else details.get("pid"):
+            per_worker.append((role, token, tokens, cost))
+    if not per_worker:
+        return None
+    total_usd = recorded_usd + live_usd
+    total_tokens = recorded_tokens + live_tokens
+    budget = state.budget
+    if total_usd >= budget.max_usd:
+        reason = f"budget_exceeded: max_usd {total_usd:.4f}/{budget.max_usd}"
+        culprit = max(per_worker, key=lambda item: (item[3] or 0.0, item[2], item[0]))
+    elif total_tokens >= budget.max_tokens:
+        reason = f"budget_exceeded: max_tokens {total_tokens}/{budget.max_tokens}"
+        culprit = max(per_worker, key=lambda item: (item[2], item[3] or 0.0, item[0]))
+    else:
+        return None
+    role, token, tokens, cost = culprit
+    return role, token, reason, tokens, cost
+
+
 def _record_if_current(
-    store: LedgerStore, args: argparse.Namespace, token: str | None, event_type: EventType, payload: dict[str, Any],
+    store: LedgerStore, args: argparse.Namespace, token: str | None, event_type: EventType,
+    payload: dict[str, Any], *, role: str | None = None,
 ) -> tuple[LedgerEvent | None, MissionState]:
     """Append only while that launch of the worker is still the active one."""
+    target = args.role if role is None else role
     with store.transaction() as tx:
         current = _state_in(tx, args.mission_id)
-        latest = current.workers[args.role]
-        if (current.status == "ACTIVE" and args.role in active_workers(current)
+        latest = current.workers.get(target, {})
+        if (current.status == "ACTIVE" and target in active_workers(current)
                 and latest.get("details", {}).get("spawn_token") == token):
-            event = tx.append(args.mission_id, event_type, payload, args.role)
+            event = tx.append(args.mission_id, event_type, payload, target)
             return event, _state_in(tx, args.mission_id)
     return None, current
 
 
+def _collect_limit(requested: float | None, budget: float) -> float:
+    return budget if requested is None else min(requested, budget)  # may only tighten
+
+
+def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
+    """Wait for the first active worker to exit or hit a limit, then record that launch."""
+    from asw.watch_log import worker_log_mtime
+
+    start_mono = time.monotonic()
+    deadline_mono = (start_mono + args.timeout) if args.timeout is not None else None
+    usage_cache = LiveUsageCache()
+    last_budget_check: float | None = None
+    watches: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def sync_watch(role: str, worker: dict[str, Any], state: MissionState, now_mono: float) -> dict[str, Any]:
+        details = worker.get("details", {})
+        token = details.get("spawn_token") or ""
+        key = (role, token)
+        watch = watches.get(key)
+        if watch is None:
+            record = _spawn_record(args.mission_id, role, worker)
+            spawned = _parse_utc(worker.get("spawned_at")) or _parse_utc(utc_now())
+            age = (datetime.now(timezone.utc) - spawned).total_seconds() if spawned else 0.0
+            wall_budget = (details.get("limits") or {}).get("wall_timeout_s", state.budget.wall_timeout_s)
+            wall_limit_s = max(0.0, _collect_limit(args.wall_timeout, wall_budget) - age)
+            stall_limit_s = (
+                math.inf if not record.streams_output
+                else _collect_limit(args.stall, state.budget.no_output_stall_s)
+            )
+            sig = _log_signature(record.log_path)
+            last_output = now_mono - (max(0.0, time.time() - sig[1] / 1e9) if sig else 0.0)
+            watch = {
+                "role": role,
+                "token": token,
+                "worker": worker,
+                "details": details,
+                "record": record,
+                "started_mono": now_mono,
+                "wall_deadline": now_mono + wall_limit_s,
+                "stall_limit_s": stall_limit_s,
+                "last_sig": sig,
+                "last_output": last_output,
+                "last_screen_text": None,
+                "last_screen_poll": now_mono - SCREEN_POLL_S,
+            }
+            watches[key] = watch
+        else:
+            watch["worker"] = worker
+            watch["details"] = details
+        return watch
+
+    def is_launched(details: dict[str, Any]) -> bool:
+        return bool(details.get("terminal_id") if details.get("dispatch_mode") == "herdr-core" else details.get("pid"))
+
+    def is_exited(details: dict[str, Any], token: str, live_terminals: set[tuple[str, str]] | None) -> bool:
+        if details.get("dispatch_mode") == "herdr-core":
+            if live_terminals is not None and (details.get("terminal_id"), token) not in live_terminals:
+                return True
+            return worker_exited(details)
+        return worker_exited(details)
+
+    def current_live_terminals(state: MissionState, active: list[str]) -> set[tuple[str, str]] | None:
+        if not any(
+            (d := state.workers[r].get("details", {})).get("dispatch_mode") == "herdr-core" and d.get("terminal_id")
+            for r in active
+        ):
+            return None
+        return {(t["terminal_id"], t["token"]) for t in herdr.list_mission_terminals(args.mission_id) if t["live"]}
+
+    def stop_and_record(watch: dict[str, Any], *, timed_out: bool = False, stalled: bool = False,
+                        budget_reason: str | None = None) -> int | object:
+        # Re-check the ledger right before signalling so we never stop a replaced or exited launch.
+        latest = mission_state(store.events(args.mission_id))
+        if latest.status != "ACTIVE" or watch["role"] not in active_workers(latest):
+            return _COLLECT_RACE
+        latest_worker = latest.workers[watch["role"]]
+        latest_details = latest_worker.get("details", {})
+        if latest_details.get("spawn_token") != watch["token"]:
+            return _COLLECT_RACE
+        live_terms = current_live_terminals(latest, [watch["role"]])
+        if is_exited(latest_details, watch["token"], live_terms):
+            return _COLLECT_RACE
+        ownership_unknown = stop_worker(watch["record"])
+        outcome = WaitOutcome(
+            role=watch["role"],
+            exit_code=None,
+            timed_out=timed_out,
+            stalled=stalled,
+            elapsed_s=time.monotonic() - watch["started_mono"],
+            log_path=watch["record"].log_path,
+            ownership_unknown=ownership_unknown,
+            budget_reason=budget_reason,
+        )
+        return _collect_role(
+            args, store, watch["role"], expected_token=watch["token"],
+            pre_outcome=outcome, from_any=True,
+        )
+
+    def finish_sort_key(watch: dict[str, Any]) -> tuple[float, str]:
+        ts = worker_log_mtime(args.squad_dir, args.mission_id, watch["role"], watch["details"])
+        dt = _parse_utc(ts) or _parse_utc(watch["worker"].get("spawned_at"))
+        return (dt.timestamp() if dt else 0.0, watch["role"])
+
+    def emit_idle(outcome: str, reason: str | None) -> int:
+        _emit({"ok": True, "mission_id": args.mission_id, "role": None, "outcome": outcome,
+               "reason": reason, "state": None, "wait": None, "event": None})
+        return EXIT_OK
+
+    while True:
+        now_mono = time.monotonic()
+        state = mission_state(store.events(args.mission_id))
+        if state.status != "ACTIVE":
+            raise ValueError(f"Mission already finished: {args.mission_id}")
+        active = list(active_workers(state))
+        if not active:
+            return emit_idle("no_active_workers", "no active workers")
+        live_terminals = current_live_terminals(state, active)
+        active_keys: set[tuple[str, str]] = set()
+        launched: list[dict[str, Any]] = []
+        for role in active:
+            worker = state.workers[role]
+            details = worker.get("details", {})
+            if not is_launched(details):
+                continue
+            watch = sync_watch(role, worker, state, now_mono)
+            active_keys.add((role, watch["token"]))
+            launched.append(watch)
+        for key in list(watches):
+            if key not in active_keys:
+                del watches[key]
+
+        # 1. Exited workers come first, earliest finish time first.
+        exited = [w for w in launched if is_exited(w["details"], w["token"], live_terminals)]
+        if exited:
+            exited.sort(key=finish_sort_key)
+            for chosen in exited:
+                res = _collect_role(
+                    args, store, chosen["role"], expected_token=chosen["token"], from_any=True,
+                )
+                if res is not _COLLECT_RACE:
+                    return res  # type: ignore[return-value]
+            continue
+
+        # 2. --timeout expires before killing any still-running worker.
+        if deadline_mono is not None and now_mono >= deadline_mono:
+            return emit_idle("timeout", None)
+
+        # 3. Per-worker wall and stall limits.
+        hit_limit: tuple[dict[str, Any], bool, bool] | None = None
+        for watch in launched:
+            record = watch["record"]
+            if record.dispatch_mode == "herdr-core" and record.terminal_id:
+                if now_mono - watch["last_screen_poll"] >= SCREEN_POLL_S:
+                    watch["last_screen_poll"] = now_mono
+                    try:
+                        text = herdr.read_terminal(
+                            record.terminal_id, lines=SCREEN_LINES, labels=record_labels(record),
+                        )
+                    except herdr.HerdrError as exc:
+                        if exc.kind == "not_found":
+                            res = _collect_role(
+                                args, store, watch["role"], expected_token=watch["token"], from_any=True,
+                            )
+                            if res is not _COLLECT_RACE:
+                                return res  # type: ignore[return-value]
+                            hit_limit = None
+                            break
+                        watch["last_output"] = now_mono
+                    else:
+                        if text != watch["last_screen_text"]:
+                            watch["last_screen_text"] = text
+                            watch["last_output"] = now_mono
+                            if text.count("\n") >= SCREEN_LINES:
+                                text = text.partition("\n")[2]
+                            write_private_text(record.log_path, redact_screen(text), mode=0o600)
+            else:
+                sig = _log_signature(record.log_path)
+                if sig != watch["last_sig"]:
+                    watch["last_sig"], watch["last_output"] = sig, now_mono
+            if now_mono >= watch["wall_deadline"]:
+                hit_limit = (watch, True, False)
+                break
+            if now_mono - watch["last_output"] >= watch["stall_limit_s"]:
+                hit_limit = (watch, False, True)
+                break
+        if hit_limit is not None:
+            watch, timed_out, stalled = hit_limit
+            res = stop_and_record(watch, timed_out=timed_out, stalled=stalled)
+            if res is not _COLLECT_RACE:
+                return res  # type: ignore[return-value]
+            continue
+
+        # 4. Live budget check across all active workers.
+        if launched and (last_budget_check is None or now_mono - last_budget_check >= BUDGET_CHECK_INTERVAL_S):
+            last_budget_check = now_mono
+            hit = _live_budget_check(store, args.mission_id, usage_cache)
+            if hit is not None:
+                culprit_role, culprit_token, reason, _, _ = hit
+                watch = watches.get((culprit_role, culprit_token))
+                if watch is not None:
+                    res = stop_and_record(watch, budget_reason=reason)
+                    if res is not _COLLECT_RACE:
+                        return res  # type: ignore[return-value]
+                    continue
+
+        sleep_s = args.poll_interval
+        if deadline_mono is not None:
+            sleep_s = min(sleep_s, deadline_mono - now_mono)
+        for watch in launched:
+            sleep_s = min(sleep_s, watch["wall_deadline"] - now_mono)
+            if math.isfinite(watch["stall_limit_s"]):
+                sleep_s = min(sleep_s, watch["stall_limit_s"] - (now_mono - watch["last_output"]))
+        if launched and last_budget_check is not None:
+            sleep_s = min(sleep_s, BUDGET_CHECK_INTERVAL_S - (now_mono - last_budget_check))
+        time.sleep(max(0.0, sleep_s))
+
+
 def cmd_collect(args: argparse.Namespace) -> int:
     """Wait for a worker, then record its result (``WORKER_COMPLETE``) or its failure (``WORKER_FAIL``)."""
-    from asw.guard import AnomalyFlag
-    from asw.spawn import discard_launch_capture, strip_unknown_result_keys
-    validate_role(args.role)
-    if sum(bool(x) for x in (args.fail is not None, args.result_file is not None, args.no_block)) > 1:
-        raise ValueError("Give at most one of --fail, --result-file and --no-block")
     # Zero is a valid tightening ("do not wait"); NaN would silently disable a timeout.
     for flag, value, least in (("--wall-timeout", args.wall_timeout, 0), ("--stall", args.stall, 0),
-                               ("--poll-interval", args.poll_interval, None)):
+                               ("--poll-interval", args.poll_interval, None),
+                               ("--timeout", args.timeout, 0)):
         if value is not None and not (math.isfinite(value) and (value >= least if least is not None else value > 0)):
             kind = "non-negative" if least is not None else "positive"
             raise ValueError(f"{flag} must be a finite {kind} number of seconds, got {value}")
+    if args.any:
+        if args.role is not None:
+            raise ValueError("--any cannot be combined with ROLE")
+        if args.fail is not None or args.result_file is not None or args.no_block:
+            raise ValueError("--any cannot be combined with --fail, --result-file or --no-block")
+        store = LedgerStore(args.squad_dir)
+        return _collect_any(args, store)
+    if args.role is None:
+        raise ValueError("ROLE is required unless --any is given")
+    if args.timeout is not None:
+        raise ValueError("--timeout can only be used with --any")
+    validate_role(args.role)
+    if sum(bool(x) for x in (args.fail is not None, args.result_file is not None, args.no_block)) > 1:
+        raise ValueError("Give at most one of --fail, --result-file and --no-block")
     store = LedgerStore(args.squad_dir)
+    return _collect_role(args, store, args.role)  # type: ignore[return-value]
+
+
+def _collect_role(
+    args: argparse.Namespace,
+    store: LedgerStore,
+    role: str,
+    *,
+    expected_token: str | None = None,
+    pre_outcome: WaitOutcome | None = None,
+    from_any: bool = False,
+) -> int | object:
+    """Wait for ``role`` and record its result (``WORKER_COMPLETE``) or failure (``WORKER_FAIL``)."""
+    from asw.guard import AnomalyFlag
+    from asw.spawn import discard_launch_capture, strip_unknown_result_keys
     with store.transaction() as tx:
         state = _state_in(tx, args.mission_id)
     if state.status != "ACTIVE":
         raise ValueError(f"Mission already finished: {args.mission_id}")
-    worker = state.workers.get(args.role)
+    worker = state.workers.get(role)
     if worker is None:
-        refuse_secret("The role", args.role)
+        refuse_secret("The role", role)
     if worker is None and args.result_file is None and args.fail is None:
-        raise ValueError(f"No such worker: {args.role}")
+        if from_any:
+            return _COLLECT_RACE
+        raise ValueError(f"No such worker: {role}")
     details = (worker or {}).get("details", {})
     start_token = details.get("spawn_token")
     start_log = details.get("log_path")
-    report: dict[str, Any] = {"mission_id": args.mission_id, "role": args.role}
+    spawned_at = (worker or {}).get("spawned_at")
+    if from_any and (role not in active_workers(state) or start_token != expected_token):
+        return _COLLECT_RACE
+    report: dict[str, Any] = {"mission_id": args.mission_id, "role": role}
     capture_cleanup: dict[str, Any] | None = None
 
     def discard_started_capture() -> bool:
@@ -3064,7 +3400,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         if not start_log:
             return True
         try:
-            done = discard_launch_capture(store.events(args.mission_id), args.role, Path(start_log),
+            done = discard_launch_capture(store.events(args.mission_id), role, Path(start_log),
                                           spawn_token=start_token)
         except (OSError, RuntimeError, ValueError) as exc:
             done, error = False, redact_text(str(exc))
@@ -3083,7 +3419,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 and found.get("log_path") == (None if bound_log is None else str(bound_log)))
 
     def current_details() -> dict[str, Any]:
-        return mission_state(store.events(args.mission_id)).workers.get(args.role, {}).get("details", {})
+        return mission_state(store.events(args.mission_id)).workers.get(role, {}).get("details", {})
 
     def dropped_key_flags(names: list[str]) -> list[Any]:
         return [AnomalyFlag("unknown_key_dropped", "LOW",
@@ -3097,40 +3433,44 @@ def cmd_collect(args: argparse.Namespace) -> int:
         dropped: list[str] = []
         if args.result_file is None:
             _, data, _, _ = collect_worker_result(
-                store, args.mission_id, args.role, squad_dir=args.squad_dir,
+                store, args.mission_id, role, squad_dir=args.squad_dir,
                 spawn_token=token, log_path=bound_log, dropped_keys=dropped)
         else:
             if not same_launch(current_details(), token, bound_log):
-                raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
+                raise RuntimeError(f"Worker {role} changed during collection; collect again")
             raw = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
             data, dropped = strip_unknown_result_keys(raw) if isinstance(raw, dict) else (raw, [])
-            tokens, cost = host_usage(store, args.mission_id, args.role, token, bound_log)
+            tokens, cost = host_usage(store, args.mission_id, role, token, bound_log)
             if not same_launch(current_details(), token, bound_log):
-                raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
+                raise RuntimeError(f"Worker {role} changed during collection; collect again")
             if isinstance(data, dict) and (tokens or cost is not None):
                 data = {**data, "tokens_used": tokens, "cost_usd": cost}
         result, flags = guard_worker_result(data)
         flags.extend(dropped_key_flags(dropped))
-        if result.role != args.role:
-            raise ValueError(f"Result role {result.role!r} does not match role {args.role!r}")
+        if result.role != role:
+            raise ValueError(f"Result role {result.role!r} does not match role {role!r}")
         redacted_result, _ = redact_data(result)
         return redacted_result, flags
 
     def fail_payload(reason: str, token: Any, bound_log: Any) -> dict[str, Any]:
         tokens, cost = 0, None
-        if same_launch(current_details(), token, bound_log):
-            tokens, cost = host_usage(store, args.mission_id, args.role, token, bound_log)
+        ended_at: str | None = None
+        latest = current_details()
+        if same_launch(latest, token, bound_log):
+            tokens, cost = host_usage(store, args.mission_id, role, token, bound_log)
+            ended_at = _worker_ended_at(args.squad_dir, args.mission_id, role, latest, spawned_at)
             if not same_launch(current_details(), token, bound_log):
-                tokens, cost = 0, None
+                tokens, cost, ended_at = 0, None, None
         return {"reason": redact_text(reason),
-                **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost is not None else {})}
+                **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost is not None else {}),
+                **({"ended_at": ended_at} if ended_at else {})}
 
     def emit(ok: bool, outcome: str, reason: str | None, current: MissionState, event: Any = None,
              wait: Any = None, **extra: Any) -> int:
         if capture_cleanup is not None and "capture_cleanup" not in extra:
             extra["capture_cleanup"] = capture_cleanup
         _emit({"ok": ok, **report, "outcome": outcome, "reason": reason,
-               "state": current.workers[args.role]["state"], "wait": wait, "event": event, **extra})
+               "state": current.workers[role]["state"], "wait": wait, "event": event, **extra})
         return EXIT_OK if ok else EXIT_GATE_BLOCKED
 
     def record_explicit(kind: EventType, payload: dict[str, Any]) -> tuple[LedgerEvent | None, MissionState]:
@@ -3149,7 +3489,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             }
 
             def relevant(e: LedgerEvent) -> bool:
-                return e.role == args.role and e.event_type in worker_events
+                return e.role == role and e.event_type in worker_events
 
             changes = [e for e in added if relevant(e)]
             previous = next((e for e in reversed(events) if relevant(e)), None)
@@ -3158,8 +3498,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     and previous.payload == to_dict(payload)):
                 return None, mission_state(events)
             if changes:
-                raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
-            event = tx.append(args.mission_id, kind, payload, args.role)
+                raise RuntimeError(f"Worker {role} changed during collection; collect again")
+            event = tx.append(args.mission_id, kind, payload, role)
             return event, mission_state([*events, event])
 
     def herdr_terminal(state: MissionState, role: str) -> bool:
@@ -3172,18 +3512,21 @@ def cmd_collect(args: argparse.Namespace) -> int:
             return redact_text(str(report["error"]))
         return None
 
-    def complete(wait: Any = None, token: str | None = None, *, cleanup_processes: bool = False) -> int:
+    def complete(wait: Any = None, token: str | None = None, *, cleanup_processes: bool = False) -> int | object:
         """Record the result; with ``token``, only while that launch is still the active one."""
         bound_token = token if token is not None else details.get("spawn_token")
         result, flags = guarded_result(bound_token, details.get("log_path"))
         extra: dict[str, Any] = {"anomaly_flags": flags}
         if flags:
             extra["guard_note"] = GUARD_ENFORCEMENT_NOTE
-        payload = {"result": result, "anomaly_flags": flags}
+        ended_at = _worker_ended_at(args.squad_dir, args.mission_id, role, details, spawned_at)
+        payload = {"result": result, "anomaly_flags": flags, **({"ended_at": ended_at} if ended_at else {})}
         if token is not None:
-            event, current = _record_if_current(store, args, token, EventType.WORKER_COMPLETE, payload)
+            event, current = _record_if_current(store, args, token, EventType.WORKER_COMPLETE, payload, role=role)
             if event is None:
-                latest = current.workers.get(args.role, {})
+                if from_any:
+                    return _COLLECT_RACE
+                latest = current.workers.get(role, {})
                 same_launch = latest.get("details", {}).get("spawn_token") == token
                 if same_launch and latest.get("state") == "COMPLETED":
                     return emit(True, "complete", None, current, None, wait, **extra)
@@ -3193,13 +3536,13 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 return emit(False, "failed", "superseded while collecting", current, None, wait)
         else:
             event, current = record_explicit(EventType.WORKER_COMPLETE, payload)
-        if event is not None or herdr_terminal(current, args.role):
-            extra.update(_discard_worker_terminal(current, args.role))
+        if event is not None or herdr_terminal(current, role):
+            extra.update(_discard_worker_terminal(current, role))
         terminal_error = cleanup_error(extra)
         error = terminal_error if cleanup_processes else None
         if cleanup_processes:
             try:
-                end_processes(store.events(args.mission_id)[:state.event_count], args.role)
+                end_processes(store.events(args.mission_id)[:state.event_count], role)
             except (RuntimeError, OSError, ValueError) as exc:
                 error = error or redact_text(str(exc))
         if terminal_error is None and error is None:
@@ -3216,11 +3559,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
         event, current = record_explicit(EventType.WORKER_FAIL, payload)
         error = None
         try:
-            end_processes(store.events(args.mission_id)[:current.event_count], args.role)
+            end_processes(store.events(args.mission_id)[:current.event_count], role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
-        cleanup = (_discard_worker_terminal(current, args.role)
-                   if event is not None or herdr_terminal(current, args.role) else {})
+        cleanup = (_discard_worker_terminal(current, role)
+                   if event is not None or herdr_terminal(current, role) else {})
         error = error or cleanup_error(cleanup)
         if error is None:
             discard_started_capture()
@@ -3232,14 +3575,16 @@ def cmd_collect(args: argparse.Namespace) -> int:
         # Recorded by hand, so the launch is over even if its process is not; emit once after cleanup.
         return complete(cleanup_processes=True)
 
-    live = args.role in active_workers(state)
+    live = role in active_workers(state)
     if not live:  # already recorded: report it, record nothing more, finish a cleanup that failed earlier
+        if from_any:
+            return _COLLECT_RACE
         done = worker["state"] == "COMPLETED"
-        extra = _discard_worker_terminal(state, args.role)
+        extra = _discard_worker_terminal(state, role)
         terminal_error = cleanup_error(extra)
         error = None
         try:
-            end_processes(store.events(args.mission_id)[:state.event_count], args.role)
+            end_processes(store.events(args.mission_id)[:state.event_count], role)
         except (RuntimeError, OSError, ValueError) as exc:
             error = redact_text(str(exc))
         if error is None and terminal_error is None:
@@ -3253,35 +3598,44 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if not (details.get("terminal_id") if in_terminal else details.get("pid")):
         # SPAWNING without a pid: the launcher is mid-launch, or it crashed.
         return emit(False, "running", "not launched", state, launched=False)
-    running = _worker_running(args.mission_id, details)
+    running = True if pre_outcome is not None else _worker_running(args.mission_id, details)
     if args.no_block:
         _emit({"ok": True, **report, "outcome": "running", "reason": None, "state": worker["state"],
                "wait": None, "event": None, "launched": True, "alive": running})
         return EXIT_OK
 
-    outcome = None
+    outcome = pre_outcome
     if running:
-        def limit(requested: float | None, budget: float) -> float:
-            return budget if requested is None else min(requested, budget)  # may only tighten
+        if outcome is None:
+            record = _spawn_record(args.mission_id, role, worker)
+            spawned = datetime.fromisoformat(worker["spawned_at"].replace("Z", "+00:00"))
+            age = (datetime.fromisoformat(utc_now().replace("Z", "+00:00")) - spawned).total_seconds()
+            # The deadline the worker was told at launch; older spawns recorded none.
+            wall_budget = (details.get("limits") or {}).get("wall_timeout_s", state.budget.wall_timeout_s)
+            usage_cache = LiveUsageCache()
 
-        record = _spawn_record(args.mission_id, args.role, worker)
-        spawned = datetime.fromisoformat(worker["spawned_at"].replace("Z", "+00:00"))
-        age = (datetime.fromisoformat(utc_now().replace("Z", "+00:00")) - spawned).total_seconds()
-        # The deadline the worker was told at launch; older spawns recorded none.
-        wall_budget = (details.get("limits") or {}).get("wall_timeout_s", state.budget.wall_timeout_s)
-        outcome = wait_worker(
-            record,
-            wall_timeout_s=max(0.0, limit(args.wall_timeout, wall_budget) - age),
-            no_output_stall_s=limit(args.stall, state.budget.no_output_stall_s),
-            poll_interval_s=args.poll_interval,
-        )
-        failure = "wall_timeout" if outcome.timed_out else "no_output_stall" if outcome.stalled else None
+            def budget_check() -> str | None:
+                hit = _live_budget_check(store, args.mission_id, usage_cache)
+                return hit[2] if hit is not None else None
+
+            outcome = wait_worker(
+                record,
+                wall_timeout_s=max(0.0, _collect_limit(args.wall_timeout, wall_budget) - age),
+                no_output_stall_s=_collect_limit(args.stall, state.budget.no_output_stall_s),
+                poll_interval_s=args.poll_interval,
+                budget_check=budget_check,
+                budget_check_interval_s=BUDGET_CHECK_INTERVAL_S,
+            )
+        failure = ("wall_timeout" if outcome.timed_out else "no_output_stall" if outcome.stalled
+                   else outcome.budget_reason)
         if failure:
             payload = fail_payload(failure, details.get("spawn_token"), details.get("log_path"))  # before locking
             event, current = _record_if_current(store, args, details.get("spawn_token"),
-                                                EventType.WORKER_FAIL, payload)
+                                                EventType.WORKER_FAIL, payload, role=role)
             if event is None:
-                latest = current.workers.get(args.role, {})
+                if from_any:
+                    return _COLLECT_RACE
+                latest = current.workers.get(role, {})
                 same_launch = latest.get("details", {}).get("spawn_token") == details.get("spawn_token")
                 if same_launch and latest.get("state") == "COMPLETED":
                     return emit(True, "complete", None, current, None, outcome)
@@ -3290,12 +3644,19 @@ def cmd_collect(args: argparse.Namespace) -> int:
             return emit(False, "failed", failure, current, event, outcome)
     try:
         return complete(outcome, details.get("spawn_token"))
+    except RuntimeError:
+        if from_any:
+            return _COLLECT_RACE
+        raise
     except (ValueError, OSError, KeyError, TypeError) as exc:
         reason = f"bad_result: {redact_text(one_line(exc))[:300]}"
         payload = fail_payload(reason, details.get("spawn_token"), details.get("log_path"))
-        event, current = _record_if_current(store, args, details.get("spawn_token"), EventType.WORKER_FAIL, payload)
+        event, current = _record_if_current(store, args, details.get("spawn_token"),
+                                            EventType.WORKER_FAIL, payload, role=role)
         if event is None:
-            latest = current.workers.get(args.role, {})
+            if from_any:
+                return _COLLECT_RACE
+            latest = current.workers.get(role, {})
             same_launch = latest.get("details", {}).get("spawn_token") == details.get("spawn_token")
             if same_launch and latest.get("state") == "COMPLETED":
                 return emit(True, "complete", None, current, None, outcome)
@@ -4167,7 +4528,11 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="tighten this worker's wall timeout below the mission's wall_timeout_s")
 
     collect = add("collect", cmd_collect, "wait for a worker and record its result or failure")
-    collect.add_argument("role", metavar="ROLE")
+    collect.add_argument("role", nargs="?", metavar="ROLE")
+    collect.add_argument("--any", action="store_true",
+                         help="wait for the first active worker to finish or hit a limit")
+    collect.add_argument("--timeout", type=float,
+                         help="with --any: return outcome timeout after this many seconds")
     collect.add_argument("--wall-timeout", type=float)
     collect.add_argument("--stall", type=float)
     collect.add_argument("--poll-interval", type=float, default=0.2)

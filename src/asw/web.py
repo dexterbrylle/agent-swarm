@@ -351,9 +351,9 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
         running = raw_state in ("SPAWNING", "RUNNING") and not needs_collect
         ended_at = None
         if raw_state == "COMPLETED" and ctx["complete_ev"] is not None:
-            ended_at = _iso_or_none(ctx["complete_ev"].timestamp, clean)
+            ended_at = _iso_or_none(_event_end_ts(ctx["complete_ev"]), clean)
         elif raw_state == "FAILED" and ctx["fail_ev"] is not None:
-            ended_at = _iso_or_none(ctx["fail_ev"].timestamp, clean)
+            ended_at = _iso_or_none(_event_end_ts(ctx["fail_ev"]), clean)
         elif raw_state == "REAPED" and ctx["reap_ev"] is not None:
             ended_at = _iso_or_none(ctx["reap_ev"].timestamp, clean)
         task_raw = details.get("task")
@@ -431,6 +431,14 @@ def worker_detail(root: Path, mission: str, role: str) -> dict:
         }
     raise ValueError(f"Unknown role: {role}")
 
+def _event_end_ts(event: Any) -> str:
+    payload = event.payload if isinstance(event.payload, dict) else {}
+    ended = payload.get("ended_at")
+    if isinstance(ended, str) and ended and cli._age_seconds(ended, ended) is not None:
+        return ended
+    return event.timestamp
+
+
 def _role_end_ts(events: list[Any], role: str, clock_end: str) -> str:
     end = clock_end
     for event in events:
@@ -439,7 +447,7 @@ def _role_end_ts(events: list[Any], role: str, clock_end: str) -> str:
         if event.event_type is EventType.WORKER_SPAWNING:
             end = clock_end
         elif event.event_type in (EventType.WORKER_COMPLETE, EventType.WORKER_FAIL, EventType.WORKER_REAP):
-            end = event.timestamp
+            end = _event_end_ts(event) if event.event_type is not EventType.WORKER_REAP else event.timestamp
     return end
 
 
@@ -562,7 +570,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
                 work_end_ts = clock_end
         elif raw_state == "COMPLETED":
             state_label = "done"
-            work_end_ts = complete_ev.timestamp if complete_ev else spawned_at
+            work_end_ts = _event_end_ts(complete_ev) if complete_ev else spawned_at
             wait_begin_ts = work_end_ts
             settled, approved, settle_ts = _completed_settlement(
                 role, ctx, item_rows[role], replayed, branch_status, state=state,
@@ -571,7 +579,7 @@ def _task_projection(root: Path, mission: str, state: Any, events: list[Any], cl
             wait_end_ts = settle_ts if settled else clock_end
         elif raw_state == "FAILED":
             lane, state_label = "review", "failed"
-            work_end_ts = fail_ev.timestamp if fail_ev else spawned_at
+            work_end_ts = _event_end_ts(fail_ev) if fail_ev else spawned_at
             wait_begin_ts, wait_end_ts = work_end_ts, clock_end
         elif raw_state == "REAPED":
             lane, state_label = "done", "reaped"
