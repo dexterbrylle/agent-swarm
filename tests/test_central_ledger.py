@@ -638,8 +638,8 @@ class TestMoveLedger:
         assert not squad.is_symlink()
 
         # Case 2: crash after step 2 (target has matching ledger + owner, source missing, backup exists).
+        cli._copy_ledger_tree(squad, target, str(repo))
         squad.rename(backup)
-        cli._backup_sqlite_db(backup, target / DB_NAME)
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
         assert code == 0 and out["recovered"] is True and out["ledger_root_saved"] is True
         assert squad.is_symlink() and squad.resolve() == target.resolve()
@@ -910,3 +910,142 @@ class TestMoveLedger:
         assert central2.is_dir()
         assert (central2 / cli.REPO_OWNER_FILE).read_text(encoding="utf-8").strip() == str(repo2)
         assert link2.is_symlink() and link2.resolve() == central2
+
+    def test_move_ledger_commits_trigger_before_symlink(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        trigger_seen_before_symlink: list[bool] = []
+
+        def check_and_fail(src, dst):
+            conn = sqlite3.connect(f"file:{backup / DB_NAME}?mode=ro", uri=True)
+            try:
+                triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
+            finally:
+                conn.close()
+            trigger_seen_before_symlink.append(cli.MOVED_TRIGGER_NAME in triggers)
+            raise OSError("symlink boom")
+
+        with patch.object(cli.os, "symlink", side_effect=check_and_fail):
+            code, _ = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        assert trigger_seen_before_symlink == [True]
+        # Rollback restored source and removed the committed trigger.
+        conn = sqlite3.connect(f"file:{squad / DB_NAME}?mode=ro", uri=True)
+        try:
+            triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
+        finally:
+            conn.close()
+        assert cli.MOVED_TRIGGER_NAME not in triggers
+
+    def test_move_ledger_recovery_locks_backup_adds_trigger_before_symlink_and_rolls_back(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+        target.mkdir(parents=True)
+        cli._copy_ledger_tree(squad, target, str(repo))
+        squad.rename(backup)
+
+        # Verify write lock is held while comparing files.
+        real_compare = cli._compare_tree_with_backup
+        lock_blocked: list[bool] = []
+
+        def check_lock(bak, tgt):
+            probe = sqlite3.connect(str(bak / DB_NAME), timeout=0, isolation_level=None)
+            try:
+                try:
+                    probe.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError:
+                    lock_blocked.append(True)
+                else:
+                    probe.execute("ROLLBACK")
+                    lock_blocked.append(False)
+            finally:
+                probe.close()
+            return real_compare(bak, tgt)
+
+        trigger_seen: list[bool] = []
+
+        def check_trigger_and_fail(src, dst):
+            conn = sqlite3.connect(f"file:{backup / DB_NAME}?mode=ro", uri=True)
+            try:
+                triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
+            finally:
+                conn.close()
+            trigger_seen.append(cli.MOVED_TRIGGER_NAME in triggers)
+            raise OSError("symlink boom")
+
+        with patch.object(cli, "_compare_tree_with_backup", side_effect=check_lock), \
+             patch.object(cli.os, "symlink", side_effect=check_trigger_and_fail):
+            code, _ = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        assert lock_blocked == [True]
+        assert trigger_seen == [True]
+        conn = sqlite3.connect(f"file:{backup / DB_NAME}?mode=ro", uri=True)
+        try:
+            triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
+        finally:
+            conn.close()
+        assert cli.MOVED_TRIGGER_NAME not in triggers
+
+    def test_move_ledger_recovery_checks_file_hashes_and_symlinks(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+
+        briefs = squad / "m1" / "briefs"
+        briefs.mkdir(parents=True, exist_ok=True)
+        (briefs / "missing.md").write_text("missing")
+        (briefs / "changed.md").write_text("original")
+        os.symlink("target-a", briefs / "link")
+
+        target.mkdir(parents=True)
+        cli._copy_ledger_tree(squad, target, str(repo))
+        (target / "m1" / "briefs" / "missing.md").unlink()
+        (target / "m1" / "briefs" / "changed.md").write_text("tampered")
+        (target / "m1" / "briefs" / "link").unlink()
+        os.symlink("target-b", target / "m1" / "briefs" / "link")
+        squad.rename(backup)
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0
+        msg = out["message"]
+        assert "nothing was changed" in msg.lower()
+        assert "m1/briefs/missing.md" in msg
+        assert "m1/briefs/changed.md" in msg
+        assert "m1/briefs/link" in msg
+        assert not os.path.lexists(squad)
+
+    def test_spawn_guard_blocks_custom_named_before_move_backup(self, tmp_path, monkeypatch):
+        from asw import spawn
+        from asw.policy import WorkerPolicy
+        from asw.store import BEFORE_MOVE_SUFFIX
+
+        custom = tmp_path / "custom-ledger"
+        store = LedgerStore.init(custom)
+        store.append("m1", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+        work = tmp_path / "work"
+        work.mkdir()
+        captured: list[list[Path]] = []
+        real_compile = spawn.compile_harness_guard
+
+        def spy_compile(policy, guard_dir, *, blocked_roots, **kw):
+            captured.append([Path(p) for p in blocked_roots])
+            return real_compile(policy, guard_dir, blocked_roots=blocked_roots, **kw)
+
+        monkeypatch.setattr(spawn, "compile_harness_guard", spy_compile)
+        policy = WorkerPolicy(role="coder", domain="codebase_readonly", provider_family="anthropic",
+                              harness="claude", model="m", read_only=True, allowed_tools=())
+        record = spawn.spawn_worker(store, "m1", policy, "brief", work,
+                                    command_override=[sys.executable, "-c", "pass"])
+        spawn._CHILDREN[record.pid].wait(timeout=10)
+        assert captured
+        assert tmp_path / f"custom-ledger{BEFORE_MOVE_SUFFIX}" in captured[0]
+

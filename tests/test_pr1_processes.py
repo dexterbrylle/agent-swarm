@@ -699,10 +699,10 @@ def test_p2r_timeout_and_stall_collect_discard_capture(tmp_path, monkeypatch, ca
     real_record = cli._record_if_current
     seen_before_record: list[bool] = []
 
-    def observe(store_, args_, token, event_type, payload):
+    def observe(store_, args_, token, event_type, payload, role=None):
         if event_type is EventType.WORKER_FAIL:
             seen_before_record.append(capture.parent.is_dir())
-        return real_record(store_, args_, token, event_type, payload)
+        return real_record(store_, args_, token, event_type, payload, role=role)
 
     monkeypatch.setattr(cli, "_record_if_current", observe)
     code = cli.main(["collect", "--squad-dir", str(store.squad_dir), "--mission-id", "m1", "coder",
@@ -946,3 +946,98 @@ def test_p01_prov_unknown_result_keys_are_dropped_and_flagged(tmp_path, monkeypa
     } <= paths
     serialized = json.dumps(flags)
     assert token not in serialized and "b" * 32 not in serialized and "c" * 32 not in serialized
+
+
+def test_wait_worker_rechecks_exit_on_budget_hit(tmp_path):
+    store = new_store(tmp_path)
+    script = "import time; time.sleep(0.05)"
+    record = spawn.spawn_worker(store, "m1", worker_policy(), "brief", tmp_path,
+                                command_override=[sys.executable, "-c", script])
+    proc = spawn._CHILDREN[record.pid]
+
+    def slow_budget_check():
+        proc.wait(timeout=10)  # worker finishes while budget check is running
+        return "budget_exceeded: max_usd 99/1"
+
+    outcome = spawn.wait_worker(record, proc, wall_timeout_s=10, no_output_stall_s=10,
+                                poll_interval_s=0.01, budget_check=slow_budget_check,
+                                budget_check_interval_s=0.01)
+    assert outcome.budget_reason is None
+    assert outcome.exit_code == 0
+
+
+def test_collect_any_rechecks_exit_on_budget_hit(tmp_path, monkeypatch, capsys):
+    store = new_store(tmp_path)
+    script = f"import time; time.sleep(0.05); print({json.dumps(PASS)!r})"
+    record = spawn.spawn_worker(store, "m1", worker_policy(), "brief", tmp_path,
+                                command_override=[sys.executable, "-c", script])
+    proc = spawn._CHILDREN[record.pid]
+    real_check = cli._live_budget_check
+
+    def slow_check(store_, mission_id, cache):
+        proc.wait(timeout=10)
+        return ("coder", record.spawn_token, "budget_exceeded: max_usd 99/1", 10, 99.0)
+
+    monkeypatch.setattr(cli, "_live_budget_check", slow_check)
+    code = cli.main(["collect", "--any", "--squad-dir", str(store.squad_dir), "--mission-id", "m1",
+                     "--poll-interval", "0.01", "--timeout", "10"])
+    monkeypatch.setattr(cli, "_live_budget_check", real_check)
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["outcome"] == "complete" and out["state"] == "COMPLETED"
+
+
+def test_collect_single_role_ignores_other_workers_budget_hit(tmp_path, monkeypatch, capsys):
+    store = new_store(tmp_path)
+    script = f"import time; time.sleep(0.05); print({json.dumps(PASS)!r})"
+    record = spawn.spawn_worker(store, "m1", worker_policy(), "brief", tmp_path,
+                                command_override=[sys.executable, "-c", script])
+    seen: list[str] = []
+
+    def other_culprit(_store, _mission_id, _cache):
+        seen.append("checked")
+        return ("other", "other-token", "budget_exceeded: max_usd 99/1", 10, 99.0)
+
+    monkeypatch.setattr(cli, "_live_budget_check", other_culprit)
+    code = cli.main(["collect", "--squad-dir", str(store.squad_dir), "--mission-id", "m1", "coder",
+                     "--poll-interval", "0.01"])
+    out = json.loads(capsys.readouterr().out)
+    assert seen, "budget check never ran"
+    assert code == 0 and out["outcome"] == "complete" and out["state"] == "COMPLETED"
+
+
+def test_collect_any_rechecks_timeout_before_stop(tmp_path, monkeypatch, capsys):
+    store = new_store(tmp_path)
+    script = "import time; time.sleep(30)"
+    record = spawn.spawn_worker(store, "m1", worker_policy(), "brief", tmp_path,
+                                command_override=[sys.executable, "-c", script])
+    stopped: list[str] = []
+    real_stop = cli.stop_worker
+    monkeypatch.setattr(cli, "stop_worker", lambda rec: stopped.append(rec.role) or real_stop(rec))
+
+    def slow_check(_store, _mission_id, _cache):
+        time.sleep(0.15)  # push past --timeout 0.05 during budget check
+        return ("coder", record.spawn_token, "budget_exceeded: max_usd 99/1", 10, 99.0)
+
+    monkeypatch.setattr(cli, "_live_budget_check", slow_check)
+    try:
+        code = cli.main(["collect", "--any", "--squad-dir", str(store.squad_dir), "--mission-id", "m1",
+                         "--poll-interval", "0.01", "--timeout", "0.05"])
+        out = json.loads(capsys.readouterr().out)
+        assert code == 0 and out["outcome"] == "timeout"
+        assert stopped == []
+    finally:
+        real_stop(record)
+
+
+def test_live_pi_usage_counts_compact_turn_end_without_message_end(tmp_path):
+    log = tmp_path / "pi.log"
+    line = json.dumps({
+        "type": "turn_end",
+        "message": {"role": "assistant", "content": "hi", "usage": {"input": 42, "cost": {"total": 0.12}}},
+    }, separators=(",", ":")) + "\n"
+    log.write_text(line)
+    cache = spawn.LiveUsageCache()
+    assert cache.read(("tok", str(log)), "pi", log) == (42, 0.12)
+    _, final_tokens, final_cost = spawn.extract_host_result_and_usage("pi", line)
+    assert (final_tokens, final_cost) == (42, 0.12)
+

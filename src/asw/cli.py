@@ -107,6 +107,7 @@ from asw.spawn import (
     worker_exited,
 )
 from asw.store import (
+    BEFORE_MOVE_SUFFIX,
     DB_NAME,
     LedgerStore,
     _check_files,
@@ -249,7 +250,6 @@ def _pin_bundle(tx: Any, mission_id: str, digest: str) -> str:
 SQUAD = ".agent-swarm"
 CURRENT = "current"
 REPO_OWNER_FILE = ".asw-repo"
-BEFORE_MOVE_SUFFIX = ".before-move"
 NO_MISSION = "No active mission: run asw start"
 HELD_OUT_PLACEHOLDER = "[held-out bundle]"
 RESERVED_WORKTREE_ROLES = frozenset({"base"})  # <worktree_root>/<mission>/base is the base worktree
@@ -752,9 +752,13 @@ def _open_dashboard(squad: Path) -> dict[str, Any]:
         from asw.web import ensure_dashboard
 
         info = ensure_dashboard(squad)
-        if not (os.environ.get("CI") or os.environ.get("SSH_CONNECTION")):
-            webbrowser.open(info["url"])
-        return {"url": info["url"], "started": bool(info["started"])}
+        url = info["url"]
+        ci = bool(os.environ.get("CI"))
+        if not (ci or os.environ.get("SSH_CONNECTION")):
+            webbrowser.open(url)
+        if ci:
+            url = url.partition("#")[0]
+        return {"url": url, "started": bool(info["started"])}
     except Exception as exc:
         return {"error": redact_text(str(exc))}
 
@@ -3184,6 +3188,7 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
     last_budget_check: float | None = None
     watches: dict[tuple[str, str], dict[str, Any]] = {}
     race_counts: dict[tuple[str, str], int] = {}
+    timeout_sentinel = object()
 
     def record_race(role: str, token: str, err: list[RuntimeError]) -> bool:
         """Track a ``_COLLECT_RACE``; raise once the same launch stays active too long."""
@@ -3281,7 +3286,14 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
             return _COLLECT_RACE
         live_terms = current_live_terminals(latest, [watch["role"]])
         if is_exited(latest_details, watch["token"], live_terms):
+            if budget_reason is not None:
+                return _collect_role(
+                    args, store, watch["role"], expected_token=watch["token"],
+                    from_any=True, race_error=race_error,
+                )
             return _COLLECT_RACE
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            return timeout_sentinel
         ownership_unknown = stop_worker(watch["record"])
         outcome = WaitOutcome(
             role=watch["role"],
@@ -3406,6 +3418,8 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
             watch, timed_out, stalled = hit_limit
             err = []
             res = stop_and_record(watch, timed_out=timed_out, stalled=stalled, race_error=err)
+            if res is timeout_sentinel:
+                return emit_idle("timeout", None)
             if res is not _COLLECT_RACE:
                 return res  # type: ignore[return-value]
             record_race(watch["role"], watch["token"], err)
@@ -3423,6 +3437,8 @@ def _collect_any(args: argparse.Namespace, store: LedgerStore) -> int:
                 if watch is not None:
                     err = []
                     res = stop_and_record(watch, budget_reason=reason, race_error=err)
+                    if res is timeout_sentinel:
+                        return emit_idle("timeout", None)
                     if res is not _COLLECT_RACE:
                         return res  # type: ignore[return-value]
                     record_race(watch["role"], watch["token"], err)
@@ -3723,7 +3739,9 @@ def _collect_role(
 
             def budget_check() -> str | None:
                 hit = _live_budget_check(store, args.mission_id, usage_cache)
-                return hit[2] if hit is not None else None
+                if hit is not None and hit[0] == role and hit[1] == (start_token or ""):
+                    return hit[2]
+                return None
 
             outcome = wait_worker(
                 record,
@@ -4439,6 +4457,79 @@ def _verify_ledger_copy(
             raise ValueError(f"Symlink target mismatch after copying {rel}")
 
 
+def _add_moved_trigger(conn: sqlite3.Connection) -> bool:
+    """Install the insert-blocking trigger; return True only when this call created it."""
+    has_events = bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+    ).fetchone())
+    if not has_events:
+        return False
+    existed = bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+        (MOVED_TRIGGER_NAME,),
+    ).fetchone())
+    if existed:
+        return False
+    conn.execute(
+        f"CREATE TRIGGER IF NOT EXISTS {MOVED_TRIGGER_NAME} BEFORE INSERT ON events "
+        f"BEGIN SELECT RAISE(ABORT, '{MOVED_TRIGGER_MSG}'); END"
+    )
+    return True
+
+
+def _compare_tree_with_backup(backup: Path, target: Path) -> None:
+    """Verify every copied regular file hash and symlink target in ``backup`` matches ``target``."""
+    db_files = {DB_NAME, f"{DB_NAME}-wal", f"{DB_NAME}-shm", f"{DB_NAME}-journal"}
+    missing: list[str] = []
+    different: list[str] = []
+
+    def _visit(src_dir: Path, dst_dir: Path, rel_base: Path) -> None:
+        with os.scandir(src_dir) as entries:
+            ordered = sorted(entries, key=lambda e: e.name)
+        for entry in ordered:
+            name = entry.name
+            if rel_base == Path(".") and name in db_files:
+                continue
+            rel = (rel_base / name).as_posix()
+            src_path = src_dir / name
+            dst_path = dst_dir / name
+            st = os.lstat(src_path)
+            if stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if not os.path.lexists(dst_path):
+                    missing.append(rel)
+                    continue
+                if os.path.islink(dst_path) or not dst_path.is_dir():
+                    different.append(rel)
+                    continue
+                _visit(src_path, dst_path, rel_base / name)
+            elif stat.S_ISLNK(st.st_mode):
+                if not os.path.lexists(dst_path):
+                    missing.append(rel)
+                    continue
+                if not os.path.islink(dst_path) or os.readlink(dst_path) != os.readlink(src_path):
+                    different.append(rel)
+            elif stat.S_ISREG(st.st_mode):
+                if not os.path.lexists(dst_path):
+                    missing.append(rel)
+                    continue
+                if os.path.islink(dst_path) or not dst_path.is_file():
+                    different.append(rel)
+                    continue
+                if _sha256_file(dst_path) != _sha256_file(src_path):
+                    different.append(rel)
+
+    _visit(backup, target, Path("."))
+    parts = []
+    if missing:
+        parts.append("missing: " + ", ".join(missing))
+    if different:
+        parts.append("different: " + ", ".join(different))
+    if parts:
+        raise ValueError("; ".join(parts))
+
+
 def _recover_interrupted_move(
     source: Path, backup: Path, target_root: Path, save_root: bool,
 ) -> int:
@@ -4448,27 +4539,69 @@ def _recover_interrupted_move(
     restore_cmd = f"mv {shlex.quote(str(backup))} {shlex.quote(str(source))}"
     target = _central_ledger_path(target_root, repo_top, allow_existing_owner=True)
     if target.is_dir() and not target.is_symlink() and _read_repo_owner(target) == repo_key and (target / DB_NAME).is_file():
-        try:
-            target_rows = _read_snapshot_events(target, check_integrity=True)
-        except (ValueError, OSError, sqlite3.Error) as exc:
+        if not _check_files(backup / DB_NAME):
             raise ValueError(
-                f"Recovery refused: central ledger {target} could not be verified ({exc}). "
-                f"Nothing was changed. Restore the original ledger with `{restore_cmd}`."
-            ) from exc
-        try:
-            backup_rows = _read_snapshot_events(backup)
-        except (ValueError, OSError, sqlite3.Error) as exc:
-            raise ValueError(
-                f"Recovery refused: backup ledger {backup} could not be read for comparison ({exc}). "
+                f"Recovery refused: backup ledger {backup} could not be read for comparison "
+                f"(no regular ledger database at {backup / DB_NAME}). "
                 f"Nothing was changed. Inspect both directories before retrying."
-            ) from exc
-        if target_rows != backup_rows:
-            raise ValueError(
-                f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
-                f"and backup {backup} ({len(backup_rows)}). Nothing was changed. "
-                f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
             )
-        os.symlink(target.resolve(), source)
+        backup_conn = _open_database(backup / DB_NAME, "rw")
+        created_trigger = committed = created_link = False
+        try:
+            try:
+                backup_conn.execute("PRAGMA busy_timeout=5000")
+                backup_conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                raise ValueError(
+                    f"Recovery refused: backup ledger {backup} could not be locked for comparison ({exc}). "
+                    f"Nothing was changed. Inspect both directories before retrying."
+                ) from exc
+            try:
+                target_rows = _read_snapshot_events(target, check_integrity=True)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise ValueError(
+                    f"Recovery refused: central ledger {target} could not be verified ({exc}). "
+                    f"Nothing was changed. Restore the original ledger with `{restore_cmd}`."
+                ) from exc
+            try:
+                backup_rows = _read_db_events_from_conn(backup_conn)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise ValueError(
+                    f"Recovery refused: backup ledger {backup} could not be read for comparison ({exc}). "
+                    f"Nothing was changed. Inspect both directories before retrying."
+                ) from exc
+            if target_rows != backup_rows:
+                raise ValueError(
+                    f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
+                    f"and backup {backup} ({len(backup_rows)}). Nothing was changed. "
+                    f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
+                )
+            try:
+                _compare_tree_with_backup(backup, target)
+            except (ValueError, OSError) as exc:
+                raise ValueError(
+                    f"Recovery refused: copied files differ between central ledger {target} and backup {backup} "
+                    f"({exc}). Nothing was changed. Inspect both directories, or restore the original ledger "
+                    f"with `{restore_cmd}`."
+                ) from exc
+            created_trigger = _add_moved_trigger(backup_conn)
+            backup_conn.execute("COMMIT")
+            committed = True
+            os.symlink(target.resolve(), source)
+            created_link = True
+        except BaseException:
+            if backup_conn.in_transaction:
+                with suppress(sqlite3.Error):
+                    backup_conn.execute("ROLLBACK")
+            if created_link and source.is_symlink():
+                with suppress(OSError):
+                    source.unlink()
+            if committed and created_trigger:
+                with suppress(sqlite3.Error):
+                    backup_conn.execute(f"DROP TRIGGER IF EXISTS {MOVED_TRIGGER_NAME}")
+            raise
+        finally:
+            backup_conn.close()
         _ensure_git_exclude(repo_top, (f"/{source.name}", f"/{backup.name}"))
         saved = False
         if save_root:
@@ -4609,11 +4742,11 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
 
         private_mkdir(target_root)
         staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
-        renamed_target = renamed_source = created_link = False
+        renamed_target = renamed_source = created_trigger = committed = created_link = False
         src_conn = _open_database(source / DB_NAME, "rw")
         try:
             src_conn.execute("PRAGMA busy_timeout=5000")
-            # Hold the write lock from before copying until the link and guard trigger are committed.
+            # Hold the write lock from before copying until the guard trigger is committed.
             src_conn.execute("BEGIN IMMEDIATE")
             regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
             _verify_ledger_copy(source, staging, regular_hashes, symlinks, src_conn=src_conn)
@@ -4621,17 +4754,11 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
             renamed_target = True
             os.rename(source, backup)
             renamed_source = True
+            created_trigger = _add_moved_trigger(src_conn)
+            src_conn.execute("COMMIT")
+            committed = True
             os.symlink(target.resolve(), source)
             created_link = True
-            has_events = bool(src_conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
-            ).fetchone())
-            if has_events:
-                src_conn.execute(
-                    f"CREATE TRIGGER IF NOT EXISTS {MOVED_TRIGGER_NAME} BEFORE INSERT ON events "
-                    f"BEGIN SELECT RAISE(ABORT, '{MOVED_TRIGGER_MSG}'); END"
-                )
-            src_conn.execute("COMMIT")
         except BaseException:
             if src_conn.in_transaction:
                 with suppress(sqlite3.Error):
@@ -4641,6 +4768,9 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
                     source.unlink()
             if renamed_source and os.path.lexists(backup) and not os.path.lexists(source):
                 os.rename(backup, source)
+            if committed and created_trigger:
+                with suppress(sqlite3.Error):
+                    src_conn.execute(f"DROP TRIGGER IF EXISTS {MOVED_TRIGGER_NAME}")
             if renamed_target and os.path.lexists(target) and not os.path.lexists(staging):
                 os.rename(target, staging)
             if os.path.lexists(staging):

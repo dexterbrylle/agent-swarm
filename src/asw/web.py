@@ -1406,17 +1406,21 @@ def _remove_dashboard_record(root: Path, *, pid: int, pid_start: str, url: str) 
             pass
 
 
-def _probe_dashboard(record: dict[str, Any], *, timeout: float = _HEALTH_TIMEOUT) -> bool:
-    parsed = _parse_dashboard_url(record.get("url"))
-    if parsed is None:
-        return False
-    port, token = parsed
+def _dashboard_process_alive(record: dict[str, Any]) -> bool:
     pid = record.get("pid")
     pid_start = record.get("pid_start")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not isinstance(pid_start, str):
         return False
     info = spawn._process_info(pid)
-    if info is None or info[0].startswith("Z") or info[1] != pid_start:
+    return info is not None and not info[0].startswith("Z") and info[1] == pid_start
+
+
+def _probe_dashboard(record: dict[str, Any], *, timeout: float = _HEALTH_TIMEOUT) -> bool:
+    parsed = _parse_dashboard_url(record.get("url"))
+    if parsed is None:
+        return False
+    port, token = parsed
+    if not _dashboard_process_alive(record):
         return False
     conn: HTTPConnection | None = None
     try:
@@ -1436,6 +1440,63 @@ def _probe_dashboard(record: dict[str, Any], *, timeout: float = _HEALTH_TIMEOUT
     finally:
         if conn is not None:
             conn.close()
+
+
+def _wait_existing_dashboard(record: dict[str, Any], *, timeout: float | None = None) -> bool:
+    """True if ``record`` answers health; False if its process exited; raise if alive but unresponsive."""
+    wait_s = _START_TIMEOUT if timeout is None else timeout
+    deadline = time.monotonic() + wait_s
+    while True:
+        if _probe_dashboard(record):
+            return True
+        if not _dashboard_process_alive(record):
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"Dashboard process {record['pid']} is still running but did not answer /api/health in time."
+            )
+        time.sleep(min(0.1, remaining))
+
+
+def _worker_alive(worker: dict[str, Any], live_terminals: set[tuple[str, str]] | None) -> bool:
+    details = worker.get("details", {})
+    if details.get("dispatch_mode") == "herdr-core":
+        terminal_id = details.get("terminal_id")
+        if not terminal_id:
+            return False
+        token = details.get("spawn_token") or ""
+        if live_terminals is not None:
+            return (terminal_id, token) in live_terminals
+        pid = details.get("pid")
+        return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not spawn.worker_exited(details)
+    pid = details.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    return not spawn.worker_exited(details)
+
+
+def _mission_has_live_worker(mission_id: str, state: Any) -> bool:
+    active = spawn.active_workers(state)
+    if not active:
+        return False
+    live_terminals: set[tuple[str, str]] | None = None
+    if any(
+        (d := state.workers.get(r, {}).get("details", {})).get("dispatch_mode") == "herdr-core"
+        and d.get("terminal_id")
+        for r in active
+    ):
+        from asw import herdr
+
+        try:
+            live_terminals = {
+                (t["terminal_id"], t.get("token") or "")
+                for t in herdr.list_mission_terminals(mission_id)
+                if t.get("live")
+            }
+        except herdr.HerdrError:
+            live_terminals = None
+    return any(_worker_alive(state.workers.get(r, {}), live_terminals) for r in active)
 
 
 def _parse_iso_ts(value: Any) -> float | None:
@@ -1466,7 +1527,7 @@ def _project_is_active(root: Path, idle_seconds: float, *, now: float | None = N
                 state = spawn.mission_state(events)
                 if state.status != "ACTIVE" or _is_aborted(events)[0]:
                     continue
-                if spawn.active_workers(state):
+                if _mission_has_live_worker(mission_id, state):
                     return True
                 lead_rec = _read_lead_json(root, mission_id)
                 if lead_rec is not None and _lead_running(lead_rec):
@@ -1492,9 +1553,9 @@ def ensure_dashboard(root: Path, *, timeout: float = _START_TIMEOUT) -> dict[str
     private_mkdir(root)
     with exclusive(root / DASHBOARD_LOCK, "Dashboard start in progress.", wait=True):
         existing = _read_dashboard_record(root)
-        if existing is not None and _probe_dashboard(existing):
-            return {"url": existing["url"], "started": False}
         if existing is not None:
+            if _wait_existing_dashboard(existing, timeout=timeout):
+                return {"url": existing["url"], "started": False}
             try:
                 (root / DASHBOARD_FILE).unlink(missing_ok=True)
             except OSError:
@@ -1559,7 +1620,7 @@ def serve(
         if not lock_held:
             lock_stack.enter_context(exclusive(root / DASHBOARD_LOCK, "Dashboard start in progress.", wait=True))
             existing = _read_dashboard_record(root)
-            if existing is not None and _probe_dashboard(existing):
+            if existing is not None and _wait_existing_dashboard(existing):
                 print(
                     f"Open {existing['url']}\nKeep this URL private. Dashboard is already running for this project.",
                     flush=True,

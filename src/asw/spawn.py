@@ -64,6 +64,7 @@ from asw.schema import (
     WorkerRunState,
 )
 from asw.store import (
+    BEFORE_MOVE_SUFFIX,
     LedgerStore,
     Transaction,
     active_workers,
@@ -1007,6 +1008,8 @@ _PI_PROGRESS = (
     b'{"type":"tool_execution_', b'{"type":"agent_end",', b'{"type":"turn_end",',
     b'{"type":"message_end","message":{"role":"toolResult",',
 )
+# Live usage keeps compact turn_end lines because older Pi streams omit message_end.
+_PI_LIVE_SKIP = tuple(p for p in _PI_PROGRESS if p != b'{"type":"turn_end",')
 
 
 def _pi_messages(path: Path) -> list[dict[str, Any]]:
@@ -1238,7 +1241,7 @@ class LiveUsageCache:
                 consumed += len(line)
                 break
             consumed += len(line)
-            if harness == "pi" and line.startswith(_PI_PROGRESS):
+            if harness == "pi" and line.startswith(_PI_LIVE_SKIP):
                 continue
             if b"{" not in line:
                 continue
@@ -1374,10 +1377,10 @@ def spawn_worker(
     raw_brief = squad_root / mission_id / "briefs" / f"{role}.md"
     raw_tmp = squad_root / mission_id / "tmp" / role
     before_move: list[Path] = []
-    if squad_root.name == ".agent-swarm":
-        before_move.append(squad_root.with_name(".agent-swarm.before-move"))
+    if squad_root.name:
+        before_move.append(squad_root.with_name(f"{squad_root.name}{BEFORE_MOVE_SUFFIX}"))
     if base_repo := state.defaults.get("base_repo"):
-        before_move.append(Path(base_repo) / ".agent-swarm.before-move")
+        before_move.append(Path(base_repo) / f".agent-swarm{BEFORE_MOVE_SUFFIX}")
     work_path = Path(os.path.abspath(os.path.expanduser(str(work_dir))))
     ceilings = {
         Path(p).resolve() for p in os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep)
@@ -1386,8 +1389,9 @@ def spawn_worker(
     for directory in (work_path, *work_path.parents):
         if directory != work_path and directory.resolve() in ceilings:
             break
-        if os.path.lexists(directory / ".agent-swarm") or os.path.lexists(directory / ".agent-swarm.before-move"):
-            before_move.append(directory / ".agent-swarm.before-move")
+        if (os.path.lexists(directory / ".agent-swarm")
+                or os.path.lexists(directory / f".agent-swarm{BEFORE_MOVE_SUFFIX}")):
+            before_move.append(directory / f".agent-swarm{BEFORE_MOVE_SUFFIX}")
         if os.path.lexists(directory / ".git"):
             break
     guard = compile_harness_guard(
@@ -1790,6 +1794,17 @@ def _wait_terminal_worker(
             last_budget_check = now
             budget_reason = budget_check()
             if budget_reason:
+                try:
+                    terminal = herdr.get_terminal(record.terminal_id, runner=runner)
+                except herdr.HerdrError:
+                    terminal = {"state": "unknown"}
+                if terminal is None or not herdr._labels_match(terminal, record_labels(record)):
+                    budget_reason = None
+                    capture()
+                elif terminal.get("state") == "finished":
+                    budget_reason = None
+                    exit_code = terminal.get("exit_code")
+                    capture()
                 break
         try:
             wait_cap = min(SCREEN_POLL_S, remaining, max(1.0, no_output_stall_s - silent_for))
@@ -1913,6 +1928,11 @@ def wait_worker(
             last_budget_check = now
             budget_reason = budget_check()
             if budget_reason:
+                if exited():
+                    budget_reason = None
+                    if group_owned():
+                        kill_process_group(record.pgid)
+                    break
                 if group_owned():
                     kill_process_group(record.pgid)
                     if proc:

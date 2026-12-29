@@ -150,7 +150,7 @@ def test_start_with_ledger_root_opens_one_dashboard_for_right_project(
 
         rec = json.loads((squad / web.DASHBOARD_FILE).read_text(encoding="utf-8"))
         pid = rec["pid"]
-        assert rec["url"] == out["dashboard"]["url"]
+        assert rec["url"].partition("#")[0] == out["dashboard"]["url"]
 
         status, setup = _api_get(rec["url"], "/api/setup")
         assert status == 200
@@ -220,7 +220,7 @@ def test_manual_watch_web_before_start_with_ledger_root(tmp_path: Path, monkeypa
         assert link.is_symlink() and link.resolve() == squad
         assert owner_file.is_file() and owner_file.read_text(encoding="utf-8").strip() == str(repo.resolve())
         assert out["dashboard"]["started"] is False
-        assert out["dashboard"]["url"] == watch_url
+        assert out["dashboard"]["url"] == watch_url.partition("#")[0]
     finally:
         proc.terminate()
         try:

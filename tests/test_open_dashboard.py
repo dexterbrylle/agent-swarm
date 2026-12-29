@@ -111,16 +111,17 @@ def test_start_opens_detached_dashboard_and_protects_token(tmp_path, monkeypatch
         out = json.loads(done.stdout)
         dash = out["dashboard"]
         assert dash["started"] is True
-        url = dash["url"]
-        token = urlsplit(url).fragment
-        assert len(token) >= 32
+        assert urlsplit(dash["url"]).fragment == ""
 
         record_path = squad / web.DASHBOARD_FILE
         assert record_path.is_file()
         assert stat.S_IMODE(record_path.stat().st_mode) == 0o600
         rec = _read_json(record_path)
         pid = rec["pid"]
-        assert rec["url"] == url
+        url = rec["url"]
+        token = urlsplit(url).fragment
+        assert len(token) >= 32
+        assert dash["url"] == url.partition("#")[0]
         assert rec["pid_start"]
         assert rec["auto"] is True
         assert os.getsid(pid) == pid
@@ -232,9 +233,16 @@ def test_auto_dashboard_stops_when_idle_and_manual_does_not(tmp_path):
     assert web._project_is_active(squad, 1800.0) is True
     assert web._project_is_active(squad, 1800.0, now=time.time() + 3600.0) is False
 
-    # Active running worker keeps project active even far in the future.
+    # Abandoned SPAWNING row without a live process or terminal must not keep project active.
     store.append("m-run", EventType.MISSION_INIT, {"objective": "run", "done_predicate": "d"})
     store.append("m-run", EventType.WORKER_SPAWNING, {"spawn_token": "a" * 32}, "coder")
+    assert web._project_is_active(squad, 1800.0, now=time.time() + 3600.0) is False
+    # A worker with a live process keeps project active even far in the future.
+    me = spawn._process_info(os.getpid())
+    assert me is not None
+    store.append("m-run", EventType.WORKER_RUNNING, {
+        "spawn_token": "a" * 32, "pid": os.getpid(), "pid_start": me[1], "dispatch_mode": "headless",
+    }, "coder")
     assert web._project_is_active(squad, 1800.0, now=time.time() + 3600.0) is True
     store.append("m-run", EventType.WORKER_FAIL, {"reason": "done"}, "coder")
     assert web._project_is_active(squad, 1800.0, now=time.time() + 3600.0) is False
@@ -320,11 +328,11 @@ def test_off_switches_ci_ssh_amend_and_errors(tmp_path, monkeypatch, capsys):
     assert "dashboard" not in json.loads(capsys.readouterr().out)
     assert calls == [] and opened == []
 
-    # CI suppresses browser open but still starts dashboard
+    # CI suppresses browser open and omits the #token fragment from the JSON URL.
     monkeypatch.setenv("CI", "1")
     assert cli.main(["start", "o", "--done", "d", "--mission-id", "ci1", "--squad-dir", str(squad), "--config", str(cfg)]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["dashboard"] == {"url": "http://127.0.0.1:9999/#tok", "started": True}
+    assert out["dashboard"] == {"url": "http://127.0.0.1:9999/", "started": True}
     assert len(calls) == 1 and opened == []
 
     # SSH_CONNECTION suppresses browser open
@@ -363,3 +371,107 @@ def test_off_switches_ci_ssh_amend_and_errors(tmp_path, monkeypatch, capsys):
         [sys.executable, "-c", "import os; print(os.environ.get('ASW_NO_DASHBOARD', ''))"]
     )
     assert code == 0 and out_s.strip() == "1"
+
+
+def test_eval_start_passes_no_dashboard(tmp_path, monkeypatch):
+    import importlib.util
+
+    eval_path = Path(__file__).resolve().parents[1] / "examples" / "eval" / "run_eval.py"
+    spec = importlib.util.spec_from_file_location("asw_run_eval_check", eval_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    calls: list[tuple] = []
+
+    def fake_asw(_repo, _row, _env, *args, **_kwargs):
+        calls.append(args)
+        if args[0] == "spawn":
+            return {"work_dir": str(tmp_path)}
+        if args[0] == "collect":
+            return {"event": {"payload": {"result": {"tokens_used": 1, "cost_usd": 0.0}}}}
+        return {"g3_output": {"stdout_tail": "ok"}}
+
+    monkeypatch.setattr(mod, "asw", fake_asw)
+    monkeypatch.setattr(mod, "git", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(mod, "config_for", lambda row, _v: row / "agentswarm.toml")
+    task = mod.Task("t", "Title", "easy", "stmt", "src/", 1, {}, {"test_a.py": ""}, {})
+    mod.mission(task, "anthropic", "current", tmp_path, tmp_path / "row", {}, True)
+    start_calls = [c for c in calls if c and c[0] == "start"]
+    assert len(start_calls) == 1
+    assert "--no-dashboard" in start_calls[0]
+
+
+def test_isolation_sets_browser(tmp_path_factory, monkeypatch):
+    import _isolation
+
+    monkeypatch.setenv("BROWSER", "original-browser")
+    gen = _isolation.git_ceiling.__wrapped__(tmp_path_factory)
+    next(gen)
+    assert os.environ.get("BROWSER") == "true"
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert os.environ.get("BROWSER") == "original-browser"
+
+
+def test_ensure_and_serve_retry_slow_alive_dashboard_without_replacing(tmp_path, monkeypatch):
+    squad = tmp_path / ".agent-swarm"
+    squad.mkdir()
+    me = spawn._process_info(os.getpid())
+    assert me is not None
+    rec = {"pid": os.getpid(), "pid_start": me[1], "url": "http://127.0.0.1:9/#tok", "origin": "http://127.0.0.1:9", "auto": True}
+    web._write_dashboard_record(squad, rec)
+
+    # Case 1: alive dashboard answers on the 3rd probe -> reused, never replaced.
+    probes = [False, False, True]
+    spawned: list[object] = []
+    monkeypatch.setattr(web, "_probe_dashboard", lambda _rec, **_kw: probes.pop(0) if probes else True)
+    monkeypatch.setattr(web.spawn, "_process_info", lambda _pid: ("S", me[1]))
+    monkeypatch.setattr(web.subprocess, "Popen", lambda *a, **kw: spawned.append(a))
+    assert web.ensure_dashboard(squad, timeout=1.0) == {"url": rec["url"], "started": False}
+    assert spawned == []
+
+    # Case 2: alive dashboard never answers -> raises clear error, keeps record, never spawns second.
+    monkeypatch.setattr(web, "_probe_dashboard", lambda _rec, **_kw: False)
+    with pytest.raises(RuntimeError, match="still running"):
+        web.ensure_dashboard(squad, timeout=0.25)
+    assert spawned == []
+    assert (squad / web.DASHBOARD_FILE).is_file()
+
+    # Case 3: serve also refuses to start a second dashboard while alive process is slow.
+    monkeypatch.setattr(web, "_START_TIMEOUT", 0.25)
+    with pytest.raises(RuntimeError, match="still running"):
+        web.serve(squad, None, 1.0)
+
+
+def test_project_is_active_requires_live_process_or_terminal(tmp_path, monkeypatch):
+    from asw import herdr
+
+    squad = tmp_path / ".agent-swarm"
+    store = LedgerStore.init(squad)
+    future = time.time() + 3600.0
+    store.append("m-spawn", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m-spawn", EventType.WORKER_SPAWNING, {"spawn_token": "s1"}, "coder")
+    assert web._project_is_active(squad, 1800.0, now=future) is False
+
+    # Exited PID must not keep dashboard active.
+    store.append("m-spawn", EventType.WORKER_RUNNING, {
+        "spawn_token": "s1", "pid": 999999, "pid_start": "dead", "dispatch_mode": "headless",
+    }, "coder")
+    assert web._project_is_active(squad, 1800.0, now=future) is False
+
+    # Herdr terminal counts as active only while live.
+    store.append("m-term", EventType.MISSION_INIT, {"objective": "o", "done_predicate": "d"})
+    store.append("m-term", EventType.WORKER_SPAWNING, {"spawn_token": "t1", "dispatch_mode": "herdr-core"}, "coder")
+    store.append("m-term", EventType.WORKER_RUNNING, {
+        "spawn_token": "t1", "terminal_id": "term1", "dispatch_mode": "herdr-core",
+    }, "coder")
+    monkeypatch.setattr(herdr, "list_mission_terminals", lambda _m: [{"terminal_id": "term1", "token": "t1", "live": True}])
+    assert web._project_is_active(squad, 1800.0, now=future) is True
+    monkeypatch.setattr(herdr, "list_mission_terminals", lambda _m: [])
+    assert web._project_is_active(squad, 1800.0, now=future) is False
+

@@ -134,7 +134,7 @@ def mission(task: Task, provider: str, variant: str, repo: Path, row: Path,
             env: dict[str, str], fake: bool) -> tuple[str, int, float]:
     write_files(row / "tests" / "held_out", task.held_out)
     asw(repo, row, env, "start", task.title, "--done", "The held-out tests pass.",
-        "--mission-id", "eval", "--config", str(config_for(row, variant)),
+        "--mission-id", "eval", "--config", str(config_for(row, variant)), "--no-dashboard",
         "--held-out-root", str(row / "tests"), "--held-out", "held_out",
         "--test", shlex.join([*TEST_COMMAND, "held_out"]), "--allowed-prefix", task.allowed_prefix)
     extra = ["--command-json", json.dumps(fake_command(task, PROVIDERS[provider]))] if fake else []
