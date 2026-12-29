@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -179,7 +179,7 @@ def replay_code_evidence(
     if base_dir.resolve() == head_dir.resolve():
         return result(ClaimVerdict.NOT_VERIFIED, "base and head are the same directory")
     for side, directory in (("base", base_dir), ("head", head_dir)):
-        if refusal := _dirty_checkout_reason(side, directory, ignore_untracked=_recorded_own_untracked(directory)):
+        if refusal := _dirty_checkout_reason(side, directory):
             return result(ClaimVerdict.NOT_VERIFIED, refusal)
     git_dirs = {"base": _inside_repository(base_dir), "head": _inside_repository(head_dir)}
     revisions = {"base": git_head(base_dir), "head": git_head(head_dir)}
@@ -198,7 +198,7 @@ def replay_code_evidence(
                           base_code, None)
         _record_own_untracked(base_dir, base_own_untracked)
     # Re-check head right before its own command runs so base cannot poison it.
-    if refusal := _dirty_checkout_reason("head", head_dir, ignore_untracked=_recorded_own_untracked(head_dir)):
+    if refusal := _dirty_checkout_reason("head", head_dir):
         return result(ClaimVerdict.NOT_VERIFIED, refusal, base_code, None)
     head_before_run = git_head(head_dir)
     if head_before_run is None and git_dirs["head"]:
@@ -215,7 +215,7 @@ def replay_code_evidence(
         if base_after_untracked is None:
             return result(ClaimVerdict.NOT_VERIFIED, f"{DIRTY_REFUSAL}git status failed for base checkout {base_dir}",
                           base_code, head_code)
-        extra_base = sorted(base_after_untracked - base_own_untracked - _recorded_own_untracked(base_dir))
+        extra_base = sorted(base_after_untracked - base_own_untracked)
         if extra_base:
             return result(
                 ClaimVerdict.NOT_VERIFIED,
@@ -314,46 +314,9 @@ def replay_claims_parallel(
                 mode, None, None, None, redact_text(f"replay error: {type(exc).__name__}: {exc}"),
             )
 
-    def run_group(group: list[tuple[int, dict[str, Any]]]) -> list[tuple[int, ReplayResult]]:
-        return [(idx, one(task)) for idx, task in group]
-
-    # Group tasks that transitively share a checkout so they run sequentially without racing.
-    parent = list(range(len(tasks)))
-
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    owner: dict[Path, int] = {}
-    for idx, task in enumerate(tasks):
-        if "evidence" in task:
-            continue
-        for key in ("base_dir", "head_dir"):
-            directory = task.get(key)
-            if directory is None:
-                continue
-            resolved = Path(directory).resolve()
-            prev = owner.get(resolved)
-            if prev is None:
-                owner[resolved] = idx
-            else:
-                ra, rb = find(prev), find(idx)
-                if ra != rb:
-                    parent[rb] = ra
-    groups: dict[int, list[tuple[int, dict[str, Any]]]] = {}
-    for idx, task in enumerate(tasks):
-        groups.setdefault(find(idx), []).append((idx, task))
-
-    results: list[ReplayResult | None] = [None] * len(tasks)
-    scope = track_own_untracked() if _OWN_UNTRACKED_VAR.get() is None else nullcontext()
-    with scope, ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [pool.submit(copy_context().run, run_group, group) for group in groups.values()]
-        for future in futures:
-            for idx, replay in future.result():
-                results[idx] = replay
-    return [r for r in results if r is not None]
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(copy_context().run, one, task) for task in tasks]
+        return [future.result() for future in futures]
 
 
 # --- I3: held-out bundle ----------------------------------------------------
@@ -612,16 +575,6 @@ def _record_own_untracked(directory: Path, paths: Iterable[str]) -> None:
         recorded.setdefault(key, set()).update(names)
 
 
-def _recorded_own_untracked(directory: Path) -> set[str]:
-    tracker = _OWN_UNTRACKED_VAR.get()
-    if tracker is None:
-        return set()
-    lock, recorded = tracker
-    key = Path(directory).resolve()
-    with lock:
-        return set(recorded.get(key, ()))
-
-
 def _format_paths(paths: list[str]) -> str:
     shown, more = paths[:5], len(paths) - 5
     return ", ".join(shown) + (f" (and {more} more)" if more > 0 else "")
@@ -729,9 +682,7 @@ def _hidden_edit_reason(side: str, directory: Path, assume_unchanged: list[str],
             f"--no-assume-unchanged / --no-skip-worktree before replaying.")
 
 
-def _dirty_checkout_reason(
-    side: str, directory: Path, *, ignore_untracked: Iterable[str] = (),
-) -> str | None:
+def _dirty_checkout_reason(side: str, directory: Path) -> str | None:
     """Why ``directory`` cannot be replayed (Git checkout only), or None when it is clean."""
     path = Path(directory)
     if not _inside_repository(path):
@@ -746,8 +697,7 @@ def _dirty_checkout_reason(
     status = _status_porcelain(path, include_untracked=True)
     if status is None:
         return f"{DIRTY_REFUSAL}git status failed for {side} checkout {path}"
-    ignored = set(ignore_untracked)
-    paths = [p for p in _porcelain_paths(status) if p not in ignored]
+    paths = _porcelain_paths(status)
     if not paths:
         return None
     return (f"{DIRTY_REFUSAL}{side} checkout {path} has uncommitted or untracked changes: "

@@ -332,53 +332,25 @@ def test_approve_strict_before_allows_untracked_after_and_cleans_only_managed(tm
     assert code_t == 409, body_t
 
 
-def test_batch_verify_ignores_own_untracked_and_serializes_shared_checkouts(tmp_path, capsys):
+def test_batch_verify_does_not_verify_from_other_claims_untracked_file(tmp_path):
     from asw.schema import ClaimVerdict
-    from asw.verify import replay_claims_parallel
+    from asw.verify import DIRTY_REFUSAL, replay_claims_parallel
 
     ctx = _setup_verify_mission(tmp_path, managed_base=True, head_managed=True)
-    # Add a second claim c2 on the same worker/base/head.
-    ctx["store"].append(
-        "m1", EventType.WORKER_COMPLETE,
-        {"result": {"role": "worker", "status": "PASS", "summary": "done", "claims": [
-            {"claim_id": "c1", "summary": "one", "verdict": "VERIFIED"},
-            {"claim_id": "c2", "summary": "two", "verdict": "VERIFIED"},
-        ]}},
-        role="worker",
-    )
-    # c1 leaves untracked files in both base and head; c2 runs on the same checkouts and must still verify.
-    claim1 = json.dumps({
-        "role": "worker", "claim_id": "c1",
-        "command": "echo a > batch_artifact_1.tmp; test -f feature.txt",
-    })
-    claim2 = json.dumps({
-        "role": "worker", "claim_id": "c2",
-        "command": "echo b > batch_artifact_2.tmp; test -f feature.txt",
-    })
-    code = cli.main(["verify", "--squad-dir", str(ctx["squad"]), "--mission-id", "m1",
-                     "--claim", claim1, "--claim", claim2])
-    out = json.loads(capsys.readouterr().out)
-    assert code == 0 and out["ok"] is True, out
-    assert [r["replay"]["verdict"] for r in out["results"]] == ["VERIFIED", "VERIFIED"]
-
-    # Clean leftover files from head before testing replay_claims_parallel concurrency directly.
-    for p in ("batch_artifact_1.tmp", "batch_artifact_2.tmp"):
-        target = ctx["head_dir"] / p
-        if target.exists():
-            target.unlink()
-        base_target = ctx["base_dir"] / p
-        if base_target.exists():
-            base_target.unlink()
-
-    # Two tasks sharing the same base/head run sequentially without racing on untracked files.
-    marker = tmp_path / "running.lock"
-    race_cmd = (
-        f'if [ -e {str(marker)!r} ]; then exit 77; fi; '
-        f'touch {str(marker)!r}; echo x > race_$$.tmp; sleep 0.15; rm -f {str(marker)!r}; test -f feature.txt'
-    )
+    # Run sequentially (max_workers=1) so c1 deterministically leaves poison.tmp before c2 runs,
+    # with no timing dependency. c2 passes only if it sees c1's untracked file in the head checkout.
     tasks = [
-        {"claim_id": "s1", "role": "worker", "command": race_cmd, "base_dir": ctx["base_dir"], "head_dir": ctx["head_dir"]},
-        {"claim_id": "s2", "role": "worker", "command": race_cmd, "base_dir": ctx["base_dir"], "head_dir": ctx["head_dir"]},
+        {
+            "claim_id": "c1", "role": "worker",
+            "command": '[ "$(basename "$PWD")" = base ] || echo ok > poison.tmp; test -f feature.txt',
+            "base_dir": ctx["base_dir"], "head_dir": ctx["head_dir"],
+        },
+        {
+            "claim_id": "c2", "role": "worker",
+            "command": "test -f poison.tmp",
+            "base_dir": ctx["base_dir"], "head_dir": ctx["head_dir"],
+        },
     ]
-    replays = replay_claims_parallel(tasks, max_workers=2)
-    assert [r.verdict for r in replays] == [ClaimVerdict.VERIFIED, ClaimVerdict.VERIFIED], replays
+    replays = replay_claims_parallel(tasks, max_workers=1)
+    assert [r.verdict for r in replays] == [ClaimVerdict.VERIFIED, ClaimVerdict.NOT_VERIFIED], replays
+    assert DIRTY_REFUSAL in replays[1].reason and "poison.tmp" in replays[1].reason, replays[1]

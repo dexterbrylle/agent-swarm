@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 import uuid
 from http.client import HTTPConnection
 from pathlib import Path
@@ -271,8 +272,13 @@ def test_collect_any_repeated_runtime_error_sleeps_and_raises(
         raise RuntimeError("persistent collect failure")
 
     real_sleep = time.sleep
+    fake_time = types.SimpleNamespace(
+        monotonic=time.monotonic,
+        time=time.time,
+        sleep=lambda s: (sleeps.append(s), real_sleep(0)),
+    )
     monkeypatch.setattr(cli, "collect_worker_result", boom)
-    monkeypatch.setattr(time, "sleep", lambda s: (sleeps.append(s), real_sleep(0)))
+    monkeypatch.setattr(cli, "time", fake_time)
 
     rc = cli.main(["collect", "--squad-dir", str(squad), "--mission-id", "m1", "--any", "--poll-interval", "0.02"])
     out = json.loads(capsys.readouterr().out)
@@ -280,7 +286,7 @@ def test_collect_any_repeated_runtime_error_sleeps_and_raises(
     assert rc == cli.EXIT_ERROR
     assert out["error"] == "RuntimeError" and out["message"] == "persistent collect failure"
     assert calls == cli._COLLECT_RACE_MAX_ATTEMPTS
-    assert sleeps and all(s >= 0.02 for s in sleeps)
+    assert len(sleeps) >= calls - 1 and all(s >= 0.02 for s in sleeps)
 
 
 def test_collect_any_repeated_race_honors_timeout(
