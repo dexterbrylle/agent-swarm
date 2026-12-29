@@ -917,7 +917,7 @@ def _guarded_result(store: LedgerStore, args: argparse.Namespace) -> tuple[Any, 
     else:
         data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
         tokens, cost = host_usage(store, args.mission_id, args.role)
-        if isinstance(data, dict) and (tokens or cost):
+        if isinstance(data, dict) and (tokens or cost is not None):
             data = {**data, "tokens_used": tokens, "cost_usd": cost}
     result, flags = guard_worker_result(data)
     if result.role != args.role:
@@ -941,7 +941,7 @@ def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
 def _fail_payload(store: LedgerStore, mission_id: str, role: str, reason: str) -> dict[str, Any]:
     """The failure reason plus any spend the worker's CLI output shows, so failed runs count too."""
     tokens, cost = host_usage(store, mission_id, role)
-    return {"reason": redact_text(reason), **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost else {})}
+    return {"reason": redact_text(reason), **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost is not None else {})}
 
 
 def _is_managed_base(defaults: Mapping[str, Any], mission_id: str, path: Path) -> bool:
@@ -2487,13 +2487,16 @@ def _launch_limits(store: LedgerStore, mission_id: str, wall_timeout: int | None
         wall = wall_timeout
     spent_usd, spent_tokens = _spend(events)
     deadline = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=wall)
-    return {
+    limits = {
         "deadline": deadline.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "wall_timeout_s": int(wall),
         "remaining_usd": round(max(0.0, budget.max_usd - spent_usd), 2),
         "remaining_tokens": int(max(0, budget.max_tokens - spent_tokens)),
         "pace": pace,
     }
+    if state.unreported_cost and budget.max_usd:
+        limits["unreported_cost"] = list(state.unreported_cost)
+    return limits
 
 
 def held_out_redactions(state: MissionState, events: list[LedgerEvent]) -> list[str]:
@@ -2851,7 +2854,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             tokens, cost = host_usage(store, args.mission_id, args.role, token, bound_log)
             if not same_launch(current_details(), token, bound_log):
                 raise RuntimeError(f"Worker {args.role} changed during collection; collect again")
-            if isinstance(data, dict) and (tokens or cost):
+            if isinstance(data, dict) and (tokens or cost is not None):
                 data = {**data, "tokens_used": tokens, "cost_usd": cost}
         result, flags = guard_worker_result(data)
         flags.extend(dropped_key_flags(dropped))
@@ -2861,13 +2864,13 @@ def cmd_collect(args: argparse.Namespace) -> int:
         return redacted_result, flags
 
     def fail_payload(reason: str, token: Any, bound_log: Any) -> dict[str, Any]:
-        tokens, cost = 0, 0
+        tokens, cost = 0, None
         if same_launch(current_details(), token, bound_log):
             tokens, cost = host_usage(store, args.mission_id, args.role, token, bound_log)
             if not same_launch(current_details(), token, bound_log):
-                tokens, cost = 0, 0
+                tokens, cost = 0, None
         return {"reason": redact_text(reason),
-                **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost else {})}
+                **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost is not None else {})}
 
     def emit(ok: bool, outcome: str, reason: str | None, current: MissionState, event: Any = None,
              wait: Any = None, **extra: Any) -> int:

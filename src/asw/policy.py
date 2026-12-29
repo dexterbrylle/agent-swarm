@@ -537,12 +537,18 @@ def limits_block(limits: dict[str, Any]) -> str:
     pace = limits.get("pace", "normal")
     if pace not in PACE_LINES:
         raise ValueError(f"Unknown pace: {pace!r}")
+    unreported = limits.get("unreported_cost")
+    cost_note = (
+        f"- Cost not reported by: {', '.join(unreported)}; max_usd does not include their spend.\n"
+        if isinstance(unreported, list) and unreported else ""
+    )
     return (
         "## Limits\n"
         f"- Deadline: {limits['deadline']} ({int(limits['wall_timeout_s']):,} s from launch). "
         "asw stops you after this.\n"
         f"- Mission budget remaining at launch: ${float(limits['remaining_usd']):,.2f} "
         f"and {int(limits['remaining_tokens']):,} tokens.\n"
+        f"{cost_note}"
         f"- Pace: {PACE_LINES[pace]}\n"
     )
 

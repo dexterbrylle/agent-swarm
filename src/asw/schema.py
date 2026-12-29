@@ -84,7 +84,7 @@ class WorkerResult:
     artifacts: list[str] = field(default_factory=list)
     blocked_reason: str | None = None
     tokens_used: int = 0
-    cost_usd: float = 0.0
+    cost_usd: float | None = None
     enforcement_grade: EnforcementGrade = EnforcementGrade.ADVISORY
 
 
@@ -139,6 +139,7 @@ class MissionState:
     event_count: int = 0
     defaults: dict[str, Any] = field(default_factory=dict)
     superseded_claims: list[dict[str, Any]] = field(default_factory=list)
+    unreported_cost: list[str] = field(default_factory=list)
 
 
 DECISIONS_TSV_HEADER = "timestamp\tmission_id\trole\twhat\twhy\tevidence\tresult"
@@ -221,10 +222,14 @@ def worker_result_from_dict(data: dict[str, Any]) -> WorkerResult:
         artifacts = data.get("artifacts", [])
         artifacts = [] if artifacts is None else _validated(artifacts, list, "artifacts")
         tokens_used = _validated(data.get("tokens_used", 0), int, "tokens_used")
-        cost_usd = float(_validated(data.get("cost_usd", 0.0), (int, float), "cost_usd"))
+        raw_cost = data.get("cost_usd")
+        if raw_cost is None:
+            cost_usd = None
+        else:
+            cost_usd = float(_validated(raw_cost, (int, float), "cost_usd"))
         if tokens_used < 0:
             raise ValueError("tokens_used must be non-negative")
-        if not math.isfinite(cost_usd) or cost_usd < 0:
+        if cost_usd is not None and (not math.isfinite(cost_usd) or cost_usd < 0):
             raise ValueError("cost_usd must be finite and non-negative")
         return WorkerResult(
             role=_validated(data["role"], str, "role"),

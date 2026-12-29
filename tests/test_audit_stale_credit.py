@@ -74,7 +74,8 @@ def test_s11_bad_timestamps_revoke_credit_without_adding_spend_or_finishing(tmp_
     assert mission["lifecycle"]["status"] == "ACTIVE"
     assert not mission["lifecycle"]["has_finish_event"] and mission["lifecycle"]["finish_events"] == 0
     assert mission["coverage"]["independently_verified"] == 0
-    assert mission["spend"] == {"raw_usd": 4, "raw_tokens": 40, "effective_usd": 2, "effective_tokens": 20}
+    assert mission["spend"] == {"raw_usd": 4, "raw_tokens": 40, "effective_usd": 2, "effective_tokens": 20,
+                                "cost_incomplete": True}
     status, g4, replayed = status_and_g4(path, capsys)
     assert status["status"] == "ACTIVE" and not replayed
     assert status["evidence_coverage"] == mission["coverage"]
