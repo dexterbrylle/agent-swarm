@@ -1012,6 +1012,7 @@ def enforce_inline_caps(
     *,
     per_worker_cap: int = 2000,
     wave_cap: int = 6000,
+    write_spills: bool = True,
 ) -> dict[str, dict[str, Any]]:
     if per_worker_cap < 0 or wave_cap < 0:
         raise ValueError("Inline caps must be non-negative")
@@ -1028,7 +1029,7 @@ def enforce_inline_caps(
         encoded = output.encode("utf-8")
         truncated = len(inline) < len(output)
         spill_path = None
-        if truncated:
+        if truncated and write_spills:
             private_mkdir(spill_dir)
             path = write_private_text(spill_dir / f"{role}.txt", output, mode=0o600)
             spill_path = str(path)

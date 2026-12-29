@@ -1492,6 +1492,8 @@ def test_failed_or_reaped_revision_returns_original_to_review(tmp_path, monkeypa
 
     # Approving the original is allowed again AND supplying a command for its commandless VERIFIED claim replays it.
     (ctx["work_dir"] / "app.txt").write_text("base\nchange\n")
+    _git(ctx["repo"], "add", "app.txt")
+    _git(ctx["repo"], "commit", "-q", "-m", "change")
     code, body = web_actions.ACTIONS["/api/approve"](root, {
         "mission": "m1", "role": "worker", "launch": ctx["launch"],
         "head_sha": None, "claim_commands": {"c1": "grep -q change app.txt"},

@@ -118,14 +118,14 @@ asw start --amend --replace-checklist --check docs  # replace the whole checklis
 asw resolve write-docs --why "README updated" --evidence "commit abc123"   # a manual row needs a reason
 asw supersede coder --by coder-r2 --why "revision approved"   # retire replaced worker claims from G2/G4
 asw collect coder --no-block
-asw status [--events | --watch | --write-resume]
+asw status [--events | --watch | --write-resume | --full]
 asw reap --role coder
 asw reap --abort
 asw audit                                          # read-only report over every mission
 asw move-ledger [--to ROOT] [--dry-run]            # move .agent-swarm into the central ledger folder
 ```
 
-`--squad-dir` and `--mission-id` work on every command. By default `asw` finds the nearest `.agent-swarm/` and reads the mission id from `.agent-swarm/current`.
+`--squad-dir` and `--mission-id` work on every command. By default `asw` finds the nearest `.agent-swarm/` and reads the mission id from `.agent-swarm/current`. `asw status` caps claim summaries, evidence commands and worker tasks at 200 characters and worker summaries at 2,000 each (6,000 in all); `--full` prints the complete text.
 
 `start`, `collect`, `reap`, and `finish` are safe to repeat after an interruption and to run concurrently: each records one event per launch, never overwrites what it did not create, and asks you to rerun if the ledger changed underneath it.
 
@@ -233,7 +233,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 - A `herdr-core` terminal address can be reused; `asw` rechecks the launch labels before every kill and rm, but an address reused between that check and the command can still signal the replacement.
 - Secret redaction covers known formats and your environment's values, not secrets a worker encodes or splits on purpose. Weak values are redacted only when assigned to a credential name or in a URL.
 - An unfinished JSON line over about 4 MiB is dropped from the log.
-- `asw verify` replays committed state only.
+- `asw verify` refuses a dirty base or head checkout (commit or remove changes) and replays committed state only.
 - `asw status` needs write access to the ledger; use `asw audit` for read-only ledgers.
 - A nonzero worker exit code is ignored if its result parses.
 

@@ -112,6 +112,7 @@ from asw.store import (
     validate_role,
 )
 from asw.verify import (
+    DIRTY_REFUSAL,
     bundle_digest,
     evaluate_all_gates,
     git_head,
@@ -993,28 +994,71 @@ def _merge_checklist(
 
 
 INLINE_PER_WORKER, INLINE_PER_WAVE = 2000, 6000
+STATUS_TEXT_CAP = 200
 
 
-def _capped_status(state: MissionState, spill_dir: Path) -> dict[str, Any]:
-    """The state as JSON with worker summaries held to 2,000 characters each and 6,000 together.
+def _truncate_status_text(text: str, limit: int = STATUS_TEXT_CAP) -> str:
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}... [truncated: {len(text)} chars; use asw status --full]"
 
-    Overflow goes to ``<spill_dir>/<role>.txt``; the row keeps the SHA-256 of the full text.
+
+def _capped_status(state: MissionState, spill_dir: Path | None = None) -> dict[str, Any]:
+    """The state as JSON with bounded claims, tasks and worker summaries.
+
+    With ``spill_dir`` the worker summary overflow goes to ``<spill_dir>/<role>.txt``; without it
+    nothing is written and the printed JSON points to ``asw status --full``.
     """
     data = json.loads(to_canonical_json(state))
     data, _ = redact_data(data)
+    cut = False
+    for claim in data.get("claims", {}).values():
+        if not isinstance(claim, dict):
+            continue
+        summary = claim.get("summary")
+        if isinstance(summary, str) and len(summary) > STATUS_TEXT_CAP:
+            claim.update(summary=_truncate_status_text(summary), summary_truncated=True,
+                         summary_chars=len(summary))
+            cut = True
+        evidence = claim.get("evidence")
+        if isinstance(evidence, dict):
+            command = evidence.get("command")
+            if isinstance(command, str) and len(command) > STATUS_TEXT_CAP:
+                evidence.update(command=_truncate_status_text(command), command_truncated=True,
+                                command_chars=len(command))
+                cut = True
+    for worker in data.get("workers", {}).values():
+        if not isinstance(worker, dict):
+            continue
+        details = worker.get("details")
+        if isinstance(details, dict):
+            task = details.get("task")
+            if isinstance(task, str) and len(task) > STATUS_TEXT_CAP:
+                details.update(task=_truncate_status_text(task), task_truncated=True,
+                               task_chars=len(task))
+                cut = True
     summaries = {role: worker["summary"] for role, worker in data["workers"].items()
                  if isinstance(worker.get("summary"), str)}
     capped = enforce_inline_caps(
-        summaries, spill_dir, per_worker_cap=INLINE_PER_WORKER, wave_cap=INLINE_PER_WAVE
+        summaries, spill_dir or Path("."), per_worker_cap=INLINE_PER_WORKER,
+        wave_cap=INLINE_PER_WAVE, write_spills=spill_dir is not None,
     )
     for role, entry in capped.items():
         worker = data["workers"][role]
         worker["summary"] = entry["inline"]
         if entry["truncated"]:
-            worker.update(summary_truncated=True, summary_spill_path=entry["spill_path"],
-                          summary_sha256=entry["sha256"], summary_chars=entry["original_chars"])
-    data["inline_caps"] = {"per_worker": INLINE_PER_WORKER, "per_wave": INLINE_PER_WAVE,
-                           "spill_dir": str(spill_dir)}
+            cut = True
+            worker.update(summary_truncated=True, summary_sha256=entry["sha256"],
+                          summary_chars=entry["original_chars"])
+            if entry["spill_path"] is not None:
+                worker["summary_spill_path"] = entry["spill_path"]
+            else:
+                worker["summary_hint"] = "asw status --full"
+    if spill_dir is not None:
+        data["inline_caps"] = {"per_worker": INLINE_PER_WORKER, "per_wave": INLINE_PER_WAVE,
+                               "spill_dir": str(spill_dir)}
+    elif cut:
+        data["full_hint"] = "asw status --full"
     return data
 
 
@@ -1033,11 +1077,12 @@ def cmd_status(args: argparse.Namespace) -> int:
             return EXIT_OK
         state = mission_state(events)
         coverage = claim_coverage(events)
-    if args.inline_caps or args.spill_dir:
-        spill_dir = Path(args.spill_dir) if args.spill_dir else _mission_dir(store, mission_id, "spills")
-        data = _capped_status(state, spill_dir)
-    else:
+    if args.full and not (args.inline_caps or args.spill_dir):
         data, _ = redact_data(to_dict(state))
+    else:
+        spill_dir = (Path(args.spill_dir) if args.spill_dir else
+                     _mission_dir(store, mission_id, "spills") if args.inline_caps else None)
+        data = _capped_status(state, spill_dir)
     _emit({**data, **_uncollected_view(state, data), "evidence_coverage": coverage})
     return EXIT_OK
 
@@ -2062,6 +2107,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 replays = [verify_query_evidence(**tasks[0])]
             else:
                 replays = [replay_code_evidence(**tasks[0], env_policy=env_policy)]
+    for replay in replays:
+        if replay.reason.startswith(DIRTY_REFUSAL):
+            raise ValueError(replay.reason)
     base_drifted_after = base_state["drifted_after"]
 
     # Read each checkout once after replay. Never share revisions across invocations.
@@ -2948,7 +2996,12 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 detail = redact_text(str(exc)) or type(exc).__name__
                 raise RuntimeError(f"{detail}; preserved worktree {preserved}") from exc
             raise
-    _emit({"ok": True, "spawn": record, "result_path": result_path, "work_dir": work_dir})
+    spawn_out = to_dict(record)
+    if spawn_out.get("harness") == "agy":
+        command = spawn_out.get("command")
+        if isinstance(command, list) and len(command) >= 2 and command[-2] == "-p":
+            command[-1] = "<brief omitted; see prompt_path>"
+    _emit({"ok": True, "spawn": spawn_out, "result_path": result_path, "work_dir": work_dir})
     return EXIT_OK
 
 
@@ -4165,6 +4218,7 @@ def _build_parser() -> argparse.ArgumentParser:
     status.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
                         help="with --watch, use the animated TUI (default in a terminal)")
     status.add_argument("--write-resume", action="store_true")
+    status.add_argument("--full", action="store_true", help="print full text without the default caps")
     status.add_argument("--inline-caps", action="store_true",
                         help="cap worker summaries at 2,000 characters each and 6,000 in all; spill the rest")
     status.add_argument("--spill-dir", help="where capped text goes (implies --inline-caps)")

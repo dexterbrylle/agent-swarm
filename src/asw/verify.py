@@ -176,6 +176,9 @@ def replay_code_evidence(
         return result(ClaimVerdict.INCONCLUSIVE, "base or head directory does not exist")
     if base_dir.resolve() == head_dir.resolve():
         return result(ClaimVerdict.NOT_VERIFIED, "base and head are the same directory")
+    for side, directory in (("base", base_dir), ("head", head_dir)):
+        if refusal := _dirty_checkout_reason(side, directory):
+            return result(ClaimVerdict.NOT_VERIFIED, refusal)
     revisions = {"base": git_head(base_dir), "head": git_head(head_dir)}
     for side, directory in (("base", base_dir), ("head", head_dir)):
         if revisions[side] is None and _inside_repository(directory):
@@ -242,6 +245,22 @@ def replay_claims_parallel(
     A task holds the keyword arguments of ``verify_query_evidence`` (when it has
     ``evidence``) or of ``replay_code_evidence``.
     """
+
+    # Refuse every dirty checkout before any replay command starts.
+    for task in tasks:
+        if "evidence" in task:
+            continue
+        for side, key in (("base", "base_dir"), ("head", "head_dir")):
+            directory = task.get(key)
+            if directory is not None and (reason := _dirty_checkout_reason(side, Path(directory))):
+                return [
+                    ReplayResult(
+                        str(item.get("claim_id", "")), str(item.get("role", "")), ClaimVerdict.NOT_VERIFIED,
+                        EvidenceMode.ARTIFACT_VERIFIED if "evidence" in item else EvidenceMode.REPLAY_VERIFIED,
+                        None, None, None, redact_text(reason),
+                    )
+                    for item in tasks
+                ]
 
     def one(task: dict[str, Any]) -> ReplayResult:
         query = "evidence" in task
@@ -486,6 +505,47 @@ def _status_porcelain(directory: Path, *, include_untracked: bool = True) -> str
     return done.stdout if done.returncode == 0 else None
 
 
+DIRTY_REFUSAL = "dirty checkout: "
+
+
+def _porcelain_paths(status: str) -> list[str]:
+    """Changed paths from ``git status --porcelain=v1 -z``; asw's own untracked ledger is ignored."""
+    parts = status.split("\0")
+    paths: list[str] = []
+    index = 0
+    while index < len(parts):
+        entry = parts[index]
+        index += 1
+        if not entry or len(entry) < 4:
+            continue
+        code, name = entry[:2], entry[3:]
+        if "R" in code or "C" in code:
+            index += 1  # the original path of a rename or copy follows
+        if code == "??" and (name == ".agent-swarm" or name.startswith(".agent-swarm/")):
+            continue
+        paths.append(name)
+    return paths
+
+
+def _dirty_checkout_reason(side: str, directory: Path) -> str | None:
+    """Why ``directory`` cannot be replayed (Git checkout only), or None when it is clean."""
+    path = Path(directory)
+    if not _inside_repository(path):
+        if (path / ".git").exists():
+            return f"{DIRTY_REFUSAL}git status failed for {side} checkout {path}"
+        return None
+    status = _status_porcelain(path, include_untracked=True)
+    if status is None:
+        return f"{DIRTY_REFUSAL}git status failed for {side} checkout {path}"
+    paths = _porcelain_paths(status)
+    if not paths:
+        return None
+    shown, more = paths[:5], len(paths) - 5
+    listing = ", ".join(shown) + (f" (and {more} more)" if more > 0 else "")
+    return (f"{DIRTY_REFUSAL}{side} checkout {path} has uncommitted or untracked changes: "
+            f"{listing}. Commit or remove them before replaying.")
+
+
 def worktree_fingerprint(directory: Path) -> tuple[str | None, str | None, str | None] | None:
     """``(head_sha, tracked_status_porcelain, diff_head_sha256)`` for detecting drift even without a HEAD move."""
     path = Path(directory)
@@ -561,10 +621,13 @@ def verify_base_worktree(base_dir: Path, base_sha: str, *, managed: bool) -> tup
             )
         return True, False, ""
     if not managed:
+        dirty = _porcelain_paths(tracked_status or "")
+        listing = f" has uncommitted changes: {', '.join(dirty[:5])}." if dirty else ""
         return (
             False,
             False,
-            f"Base worktree {path} drifted from {base_sha[:12]}; restore it with: {cmd}",
+            f"{DIRTY_REFUSAL}Base worktree {path}{listing} Commit or remove them before replaying; "
+            f"restore it with: {cmd}",
         )
     env = _git_env()
     try:

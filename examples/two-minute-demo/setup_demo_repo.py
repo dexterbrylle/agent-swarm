@@ -216,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
         print(replay_command(args.claim_id, args.python))
     elif args.command == "fast-worker":
         apply_fix(Path(args.head))
+        _git(Path(args.head), "add", "pkg/rate_limiter.py")
+        _git(Path(args.head), "commit", "-qm", "fast worker fix")
         print(json.dumps(worker_result("coder", "Fixed the off-by-one burst limit and the stale window.", CLAIMS)))
     else:
         print(json.dumps(worker_result("challenger", "Read the diff: both fixes are in pkg/rate_limiter.py.", [])))
