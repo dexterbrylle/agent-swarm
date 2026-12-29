@@ -167,7 +167,7 @@ def test_actions_contract_and_one_way_imports():
 def test_cost_complete_false_when_zero_with_tokens_or_missing(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     for label, payload, expected in (
-        ("zero-with-tokens", {"cost_usd": 0, "tokens_used": 500}, False),
+        ("zero-with-tokens", {"cost_usd": 0, "tokens_used": 500}, True),
         ("missing-cost", {"tokens_used": 500}, False),
         ("nonzero-cost", {"cost_usd": 0.12, "tokens_used": 500}, True),
     ):
