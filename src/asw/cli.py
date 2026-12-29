@@ -443,6 +443,30 @@ def _check_link_slot(squad: Path, link: Path) -> None:
         raise ValueError(f"Refusing to replace existing path: {link}")
 
 
+STRAY_SUFFIX = ".stray"
+OUTDATED_SUFFIX = ".outdated"
+
+
+def _free_sibling_path(path: Path, suffix: str) -> Path:
+    """Return a free sibling path ``<path><suffix>``, ``<path><suffix>-2``, ..."""
+    candidate = path.parent / f"{path.name}{suffix}"
+    n = 2
+    while os.path.lexists(candidate):
+        candidate = path.parent / f"{path.name}{suffix}-{n}"
+        n += 1
+    return candidate
+
+
+def _is_stray_dir(source: Path, backup: Path) -> bool:
+    """True when ``source`` is a real folder without a ledger beside a ``.before-move`` ledger."""
+    return (
+        source.is_dir() and not source.is_symlink()
+        and backup.is_dir() and not backup.is_symlink()
+        and not _check_files(source / DB_NAME)
+        and _check_files(backup / DB_NAME)
+    )
+
+
 def _refuse_if_before_move_exists(squad: Path, link: Path | None = None) -> None:
     """Refuse to start a new empty ledger beside a ``.before-move`` backup from an interrupted move."""
     for candidate in (link, squad):
@@ -451,8 +475,10 @@ def _refuse_if_before_move_exists(squad: Path, link: Path | None = None) -> None
         backup = candidate.parent / f"{candidate.name}{BEFORE_MOVE_SUFFIX}"
         if not os.path.lexists(backup):
             continue
-        if not os.path.lexists(candidate) or (
-            candidate.is_symlink() and not _check_files(candidate / DB_NAME)
+        if (
+            not os.path.lexists(candidate)
+            or (candidate.is_symlink() and not _check_files(candidate / DB_NAME))
+            or _is_stray_dir(candidate, backup)
         ):
             raise ValueError(
                 f"Incomplete move detected: {candidate} is missing and {backup} exists; "
@@ -4637,10 +4663,53 @@ def _describe_move_state(source: Path, backup: Path, target: Path, target_root: 
     )
 
 
+def _copy_verify_publish(
+    source: Path,
+    target_root: Path,
+    target: Path,
+    repo_key: str,
+    src_conn: sqlite3.Connection,
+    *,
+    on_staging: Any = None,
+) -> tuple[list[dict[str, str]], tuple[int, int]]:
+    """Copy ``source`` through a staging folder under ``target_root``, verify it, and rename to ``target``."""
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
+    st = os.lstat(staging)
+    staging_id = (st.st_dev, st.st_ino)
+    if on_staging is not None:
+        on_staging(staging, staging_id)
+    regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
+    _verify_ledger_copy(source, staging, regular_hashes, symlinks, src_conn=src_conn)
+    os.rename(staging, target)
+    return skipped, staging_id
+
+
+def _find_outdated_siblings(target: Path, repo_key: str) -> list[Path]:
+    """Return owned ``<target>.outdated*`` directories beside ``target``, oldest to newest."""
+    prefix = f"{target.name}{OUTDATED_SUFFIX}"
+    if not target.parent.is_dir():
+        return []
+    found: list[tuple[int, Path]] = []
+    for entry in target.parent.iterdir():
+        name = entry.name
+        if name == prefix:
+            order = 1
+        elif name.startswith(prefix + "-") and name[len(prefix) + 1:].isdigit():
+            order = int(name[len(prefix) + 1:])
+        else:
+            continue
+        if entry.is_dir() and not entry.is_symlink() and _read_repo_owner(entry) == repo_key:
+            found.append((order, entry))
+    return [path for _, path in sorted(found)]
+
+
 def _raise_post_rename_error(
     exc: BaseException, source: Path, backup: Path, target: Path, target_root: Path,
+    *, outdated: Path | None = None,
 ) -> Any:
     state = _describe_move_state(source, backup, target, target_root)
+    if outdated is not None:
+        state = f"{state} Outdated copy left at {outdated}."
     detail = str(exc)
     msg = f"{detail}\n{state}" if detail else state
     if isinstance(exc, Exception):
@@ -4673,6 +4742,7 @@ def _finish_move_metadata(
 
 def _recover_interrupted_move(
     source: Path, backup: Path, target_root: Path, save_root: bool,
+    *, stray: Path | None = None,
 ) -> int:
     """Finish or explain recovery when ``.agent-swarm`` is absent and ``.agent-swarm.before-move`` exists."""
     repo_top = source.parent
@@ -4683,13 +4753,21 @@ def _recover_interrupted_move(
     )
     restore_cmd = f"mv {shlex.quote(str(backup))} {shlex.quote(str(source))} && {drop_trigger_cmd}"
     target = _central_ledger_path(target_root, repo_top, allow_existing_owner=True)
-    if target.is_dir() and not target.is_symlink() and _read_repo_owner(target) == repo_key and (target / DB_NAME).is_file():
+    has_target = (
+        target.is_dir() and not target.is_symlink()
+        and _read_repo_owner(target) == repo_key and (target / DB_NAME).is_file()
+    )
+    outdated_siblings = (
+        [] if os.path.lexists(target) else _find_outdated_siblings(target, repo_key)
+    )
+    if has_target or outdated_siblings:
         if not _check_files(backup / DB_NAME):
             raise ValueError(
                 f"Recovery refused: backup ledger {backup} could not be read for comparison "
                 f"(no regular ledger database at {backup / DB_NAME}). "
                 f"Nothing was changed. Inspect both directories before retrying."
             )
+        outdated: Path | None = None
         backup_conn = _open_database(backup / DB_NAME, "rw")
         try:
             try:
@@ -4701,50 +4779,78 @@ def _recover_interrupted_move(
                     f"Nothing was changed. Inspect both directories before retrying."
                 ) from exc
             try:
-                target_rows = _read_snapshot_events(target, check_integrity=True)
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                raise ValueError(
-                    f"Recovery refused: central ledger {target} could not be verified ({exc}). "
-                    f"Nothing was changed. Inspect both directories before changing anything."
-                ) from exc
-            try:
                 backup_rows = _read_db_events_from_conn(backup_conn)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 raise ValueError(
                     f"Recovery refused: backup ledger {backup} could not be read for comparison ({exc}). "
                     f"Nothing was changed. Inspect both directories before retrying."
                 ) from exc
-            target_has_all = target_rows[:len(backup_rows)] == backup_rows
-            backup_has_all = backup_rows[:len(target_rows)] == target_rows
-            is_prefix = len(backup_rows) < len(target_rows) and target_has_all
-            if target_rows != backup_rows and not is_prefix:
-                if backup_has_all:
+            if has_target:
+                try:
+                    target_rows = _read_snapshot_events(target, check_integrity=True)
+                except (ValueError, OSError, sqlite3.Error) as exc:
                     raise ValueError(
-                        f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
-                        f"and backup {backup} ({len(backup_rows)}). Nothing was changed. "
-                        f"Restore the original ledger with `{restore_cmd}`."
+                        f"Recovery refused: central ledger {target} could not be verified ({exc}). "
+                        f"Nothing was changed. Inspect both directories before changing anything."
+                    ) from exc
+                target_has_all = target_rows[:len(backup_rows)] == backup_rows
+                backup_has_all = backup_rows[:len(target_rows)] == target_rows
+                is_prefix = len(backup_rows) < len(target_rows) and target_has_all
+                is_outdated = len(target_rows) < len(backup_rows) and backup_has_all
+                if is_outdated:
+                    link_points_here = (
+                        _symlink_points_to(source, target)
+                        or (source != repo_top / SQUAD and _symlink_points_to(repo_top / SQUAD, target))
                     )
-                raise ValueError(
-                    f"Recovery refused: event rows differ between central ledger {target} ({len(target_rows)}) "
-                    f"and backup {backup} ({len(backup_rows)}); both folders hold events the other lacks. "
-                    f"Nothing was changed. Inspect both directories."
-                )
-            try:
-                if is_prefix:
-                    _compare_tree_with_backup(backup, target, allow_changed=True)
+                    if link_points_here:
+                        raise ValueError(
+                            f"Recovery refused: event rows differ between central ledger {target} "
+                            f"({len(target_rows)}) and backup {backup} ({len(backup_rows)}), and a symlink "
+                            f"points to {target}. Nothing was changed. Inspect both directories."
+                        )
+                    outdated = _free_sibling_path(target, OUTDATED_SUFFIX)
+                    os.rename(target, outdated)
+                    _copy_verify_publish(backup, target_root, target, repo_key, backup_conn)
                 else:
-                    _compare_tree_with_backup(backup, target)
-            except (ValueError, OSError) as exc:
-                advice = (
-                    f"Inspect both directories carefully before changing anything "
-                    f"(central ledger {target} already has newer events than backup {backup})."
-                    if is_prefix
-                    else f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
-                )
-                raise ValueError(
-                    f"Recovery refused: copied files differ between central ledger {target} and backup {backup} "
-                    f"({exc}). Nothing was changed. {advice}"
-                ) from exc
+                    if target_rows != backup_rows and not is_prefix:
+                        raise ValueError(
+                            f"Recovery refused: event rows differ between central ledger {target} "
+                            f"({len(target_rows)}) and backup {backup} ({len(backup_rows)}); both folders "
+                            f"hold events the other lacks. Nothing was changed. Inspect both directories."
+                        )
+                    try:
+                        if is_prefix:
+                            _compare_tree_with_backup(backup, target, allow_changed=True)
+                        else:
+                            _compare_tree_with_backup(backup, target)
+                    except (ValueError, OSError) as exc:
+                        advice = (
+                            f"Inspect both directories carefully before changing anything "
+                            f"(central ledger {target} already has newer events than backup {backup})."
+                            if is_prefix
+                            else f"Inspect both directories, or restore the original ledger with `{restore_cmd}`."
+                        )
+                        raise ValueError(
+                            f"Recovery refused: copied files differ between central ledger {target} and "
+                            f"backup {backup} ({exc}). Nothing was changed. {advice}"
+                        ) from exc
+            else:
+                prev = outdated_siblings[-1]
+                try:
+                    prev_rows = _read_snapshot_events(prev, check_integrity=True)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise ValueError(
+                        f"Recovery refused: outdated central ledger {prev} could not be verified ({exc}). "
+                        f"Nothing was changed. Inspect both directories before changing anything."
+                    ) from exc
+                if not (len(prev_rows) < len(backup_rows) and backup_rows[:len(prev_rows)] == prev_rows):
+                    raise ValueError(
+                        f"Recovery refused: central ledger {target} is missing and outdated copy {prev} "
+                        f"does not match a prefix of backup {backup}. Nothing was changed. "
+                        f"Inspect both directories."
+                    )
+                outdated = prev
+                _copy_verify_publish(backup, target_root, target, repo_key, backup_conn)
             _add_moved_trigger(backup_conn)
             backup_conn.execute("COMMIT")
             _symlink_target_or_ok(target, source)
@@ -4754,11 +4860,11 @@ def _recover_interrupted_move(
                     backup_conn.execute("ROLLBACK")
             if isinstance(exc, ValueError) and str(exc).startswith("Recovery refused:"):
                 raise
-            _raise_post_rename_error(exc, source, backup, target, target_root)
+            _raise_post_rename_error(exc, source, backup, target, target_root, outdated=outdated)
         finally:
             backup_conn.close()
         saved = _finish_move_metadata(repo_top, source, backup, target, target_root, save_root)
-        _emit({
+        payload: dict[str, Any] = {
             "ok": True,
             "moved": False,
             "recovered": True,
@@ -4766,7 +4872,12 @@ def _recover_interrupted_move(
             "target": target.resolve(),
             "backup": backup,
             "ledger_root_saved": saved,
-        })
+        }
+        if stray is not None:
+            payload["stray"] = stray
+        if outdated is not None:
+            payload["outdated"] = outdated
+        _emit(payload)
         return EXIT_OK
     raise ValueError(
         f"Incomplete move detected: {source} is missing, {backup} exists, "
@@ -4793,14 +4904,29 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
     if target_root is None:
         raise ValueError("No ledger_root configured; pass --to ROOT or set ledger_root in config.toml")
 
-    if not os.path.lexists(source) and os.path.lexists(backup):
+    stray_detected = os.path.lexists(backup) and _is_stray_dir(source, backup)
+    if (not os.path.lexists(source) and os.path.lexists(backup)) or stray_detected:
         if args.dry_run:
+            if stray_detected:
+                raise ValueError(
+                    f"Incomplete move detected: {source} has no ledger database and {backup} exists; "
+                    "rerun `asw move-ledger` without --dry-run to move the stray folder aside and recover"
+                )
             raise ValueError(
                 f"Incomplete move detected: {source} is missing and {backup} exists; "
                 "rerun `asw move-ledger` without --dry-run to recover"
             )
         assert_local_filesystem(target_root)
-        return _recover_interrupted_move(source, backup, target_root, save_root)
+        stray_path: Path | None = None
+        if stray_detected:
+            stray_path = _free_sibling_path(source, STRAY_SUFFIX)
+            os.rename(source, stray_path)
+        try:
+            return _recover_interrupted_move(source, backup, target_root, save_root, stray=stray_path)
+        except BaseException as exc:
+            if stray_path is not None and isinstance(exc, (ValueError, RuntimeError)):
+                raise type(exc)(f"{exc} (stray folder {source} moved to {stray_path})") from exc
+            raise
 
     if source.is_symlink() and os.path.lexists(backup):
         repo_top = source.parent
@@ -4896,6 +5022,12 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
         private_mkdir(target_root)
         staging: Path | None = None
         staging_id: tuple[int, int] | None = None
+        outdated: Path | None = None
+
+        def _record_staging(path: Path, ident: tuple[int, int]) -> None:
+            nonlocal staging, staging_id
+            staging, staging_id = path, ident
+
         st_src = os.lstat(source)
         source_id = (st_src.st_dev, st_src.st_ino)
         src_conn = _open_database(source / DB_NAME, "rw")
@@ -4909,20 +5041,31 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
                     target_rows = _read_snapshot_events(target, check_integrity=True)
                     src_rows = _read_db_events_from_conn(src_conn)
                     if target_rows != src_rows:
-                        raise ValueError("event rows differ")
-                    _compare_tree_with_backup(source, target)
+                        link_points_here = (
+                            _symlink_points_to(source, target)
+                            or (source != repo_top / SQUAD and _symlink_points_to(repo_top / SQUAD, target))
+                        )
+                        if (
+                            not link_points_here
+                            and len(target_rows) < len(src_rows)
+                            and src_rows[:len(target_rows)] == target_rows
+                        ):
+                            outdated = _free_sibling_path(target, OUTDATED_SUFFIX)
+                            os.rename(target, outdated)
+                            reuse_target = False
+                        else:
+                            raise ValueError("event rows differ")
+                    else:
+                        _compare_tree_with_backup(source, target)
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise ValueError(
                         f"Target ledger directory already exists and belongs to this repository: {target} ({exc}). "
                         f"If a previous move was interrupted, verify it or move {target} aside before retrying."
                     ) from exc
-            else:
-                staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.move-", dir=target_root))
-                st = os.lstat(staging)
-                staging_id = (st.st_dev, st.st_ino)
-                regular_hashes, symlinks, skipped = _copy_ledger_tree(source, staging, repo_key)
-                _verify_ledger_copy(source, staging, regular_hashes, symlinks, src_conn=src_conn)
-                os.rename(staging, target)
+            if not reuse_target:
+                skipped, staging_id = _copy_verify_publish(
+                    source, target_root, target, repo_key, src_conn, on_staging=_record_staging,
+                )
             _check_no_live_workers(source, src_conn=src_conn)
             os.rename(source, backup)
             _add_moved_trigger(src_conn)
@@ -4946,7 +5089,7 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
                 ):
                     shutil.rmtree(target, ignore_errors=True)
                 raise
-            _raise_post_rename_error(exc, source, backup, target, target_root)
+            _raise_post_rename_error(exc, source, backup, target, target_root, outdated=outdated)
         finally:
             src_conn.close()
     finally:
@@ -4954,7 +5097,7 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
             os.close(fd)
 
     saved = _finish_move_metadata(repo_top, source, backup, target, target_root, save_root)
-    _emit({
+    payload: dict[str, Any] = {
         "ok": True,
         "moved": True,
         "dry_run": False,
@@ -4963,7 +5106,10 @@ def cmd_move_ledger(args: argparse.Namespace) -> int:
         "backup": backup,
         "skipped": skipped,
         "ledger_root_saved": saved,
-    })
+    }
+    if outdated is not None:
+        payload["outdated"] = outdated
+    _emit(payload)
     return EXIT_OK
 
 
