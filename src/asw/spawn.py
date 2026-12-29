@@ -1323,10 +1323,25 @@ def host_usage(
             return 0, None
         if log_path is not _UNSET and str(details.get("log_path") or "") != str(log_path):
             return 0, None
-        log_path = Path(details["log_path"])
-        _, tokens, cost = _read_host_output(details["harness"], log_path)
-    except (KeyError, OSError, ValueError):
+        bound_log = Path(details["log_path"])
+        harness = details["harness"]
+    except (KeyError, ValueError):
         return 0, None
+    tokens, cost = 0, None
+    try:
+        _, tokens, cost = _read_host_output(harness, bound_log)
+    except (OSError, ValueError):
+        pass
+    if details.get("dispatch_mode") == "herdr-core":
+        terminal_log = terminal_log_path_for(bound_log)
+        if terminal_log.is_file():
+            try:
+                _, term_tokens, term_cost = _read_terminal_log(harness, terminal_log, codex_output_path_for(bound_log))
+            except (OSError, ValueError):
+                pass
+            else:
+                if term_tokens > tokens or (term_tokens == tokens and cost is None and term_cost is not None):
+                    tokens, cost = term_tokens, term_cost
     return tokens, cost
 
 

@@ -430,3 +430,396 @@ def test_terminal_log_enforces_schema_and_refuses_symlinks(tmp_path, capsys, mon
     os.symlink(target, tlog)
     code2, out2 = _collect(store2, capsys, "coder")
     assert code2 == 1 and out2["outcome"] == "failed"
+
+
+def test_pty_worker_exit_ends_ignoring_child_before_reap_and_keeps_status(tmp_path):
+    tlog = tmp_path / "leftover.log"
+    script = (
+        "import os, signal, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "\"import signal, time; signal.signal(signal.SIGHUP, signal.SIG_IGN); "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)\"])\n"
+        "print(f'CHILD={child.pid}', flush=True)\n"
+        "print('done', flush=True)\n"
+        "raise SystemExit(7)\n"
+    )
+    order_file = tmp_path / "order.json"
+    boot = (
+        "import json, subprocess, sys; sys.path.append(sys.argv[1]); import asw.logfilter as lf; "
+        "order = []; real_end = lf._end_group; real_wait = subprocess.Popen.wait\n"
+        "def track_end(pgid):\n"
+        "    order.append('end_group'); return real_end(pgid)\n"
+        "def track_wait(self, *a, **kw):\n"
+        "    order.append('wait'); return real_wait(self, *a, **kw)\n"
+        "lf._end_group = track_end; subprocess.Popen.wait = track_wait\n"
+        "try:\n"
+        "    rc = lf.pty_main(sys.argv[3:])\n"
+        "finally:\n"
+        "    open(sys.argv[2], 'w').write(json.dumps(order))\n"
+        "raise SystemExit(rc)"
+    )
+    pkg = str(Path(logfilter.__file__).resolve().parents[1])
+    cmd = [sys.executable, "-I", "-S", "-c", boot, pkg, str(order_file),
+           json.dumps({"log_path": str(tlog)}), sys.executable, "-c", script]
+    t0 = time.monotonic()
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    elapsed = time.monotonic() - t0
+    assert done.returncode == 7
+    assert "done" in done.stdout and "done" in tlog.read_text(encoding="utf-8")
+    assert json.loads(order_file.read_text(encoding="utf-8")) == ["end_group", "wait"]
+    assert elapsed < 3.0
+    child_pid = int(done.stdout.splitlines()[0].split("=", 1)[1])
+    try:
+        info = subprocess.run(["ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True)
+        alive = info.returncode == 0 and bool(info.stdout.strip()) and not info.stdout.strip().startswith("Z")
+        assert not alive, f"child {child_pid} still running after wrapper exited"
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def test_pty_watchdog_sends_sigkill_at_once(tmp_path):
+    term_flag = tmp_path / "got_term"
+    driver = (
+        "import os, signal, subprocess, sys, time; sys.path.append(sys.argv[1]); "
+        "from asw.logfilter import _watch_child\n"
+        "flag = sys.argv[2]\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "\"import signal, sys, time; "
+        "signal.signal(signal.SIGTERM, lambda *_: open(sys.argv[1], 'w').write('1')); "
+        "time.sleep(10)\", flag], start_new_session=True)\n"
+        "time.sleep(0.1)\n"
+        "r, w = os.pipe()\n"
+        "wpid = os.fork()\n"
+        "if wpid == 0:\n"
+        "    _watch_child(r, child.pid, (w,))\n"
+        "os.close(r)\n"
+        "t0 = time.monotonic()\n"
+        "os.close(w)\n"
+        "rc = child.wait(timeout=3)\n"
+        "elapsed = time.monotonic() - t0\n"
+        "os.waitpid(wpid, 0)\n"
+        "print(f'{rc} {elapsed:.3f}', flush=True)\n"
+    )
+    pkg = str(Path(logfilter.__file__).resolve().parents[1])
+    done = subprocess.run([sys.executable, "-I", "-S", "-c", driver, pkg, str(term_flag)],
+                          capture_output=True, text=True, timeout=10, check=True)
+    rc_s, elapsed_s = done.stdout.strip().split()
+    assert int(rc_s) == -signal.SIGKILL
+    assert not term_flag.exists()
+    assert float(elapsed_s) < 0.4
+
+
+def test_pty_large_paste_does_not_block_output_or_sigterm(tmp_path):
+    # Real PTY: worker never reads stdin, prints periodic TICKs, and must still receive SIGTERM.
+    worker = (
+        "import time\n"
+        "print('READY', flush=True)\n"
+        "for i in range(40):\n"
+        "    print(f'TICK={i}', flush=True)\n"
+        "    time.sleep(0.05)\n"
+    )
+    argv = logfilter.terminal_log_command([sys.executable, "-c", worker], tmp_path / "paste.log")
+    master, slave = os.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    attrs = termios.tcgetattr(slave)
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+    def setup():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
+                            preexec_fn=setup, close_fds=True)
+    os.close(slave)
+    os.set_blocking(master, False)
+    buf = b""
+    pasted = bytearray(b"x" * 4096)
+    paste_started = False
+    ticks_after_paste = 0
+    sigterm_sent = False
+    deadline = time.monotonic() + 3.0
+    try:
+        while time.monotonic() < deadline and proc.poll() is None:
+            want = select.POLLIN | (select.POLLOUT if paste_started and pasted else 0)
+            rlist = [master]
+            wlist = [master] if (paste_started and pasted) else []
+            r, w, _ = select.select(rlist, wlist, [], 0.02)
+            if master in r:
+                try:
+                    chunk = os.read(master, 65536)
+                except BlockingIOError:
+                    chunk = b""
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+                if chunk:
+                    buf += chunk
+                    if paste_started and not pasted:
+                        ticks_after_paste = buf.count(b"TICK=")
+            if not paste_started and b"READY" in buf:
+                paste_started = True
+            if master in w and pasted:
+                try:
+                    n = os.write(master, pasted)
+                    del pasted[:n]
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    pasted.clear()
+            if paste_started and buf.count(b"TICK=") >= 3 and not sigterm_sent:
+                os.kill(proc.pid, signal.SIGTERM)
+                sigterm_sent = True
+        rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2)
+        os.close(master)
+    assert paste_started and sigterm_sent and rc == -signal.SIGTERM
+    assert b"TICK=" in buf and ticks_after_paste >= 0
+
+
+def test_pump_pty_buffers_input_and_pauses_reads_above_64kb(tmp_path, monkeypatch):
+    # Deterministic check: master_fd stops accepting writes while stdin_fd stays open with >64KB.
+    import threading
+
+    master, slave = os.openpty()
+    attrs = termios.tcgetattr(slave)
+    attrs[3] &= ~(termios.ECHO | termios.ICANON)
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+    os.set_blocking(master, False)
+    in_r, in_w = os.pipe()
+    os.set_blocking(in_r, False)
+    os.set_blocking(in_w, False)
+    # Fill the inner PTY input queue so writes from _pump_pty hit backpressure immediately.
+    filler = b"a" * 1024
+    while True:
+        try:
+            os.write(master, filler)
+        except BlockingIOError:
+            break
+    out_r, out_w = os.pipe()
+    os.set_blocking(out_r, False)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.35)"],
+                            start_new_session=True)
+    real_read = os.read
+    stdin_bytes = [0]
+
+    def spy_read(fd, n):
+        if fd == in_r:
+            data = real_read(fd, min(n, 16384))
+            stdin_bytes[0] += len(data)
+            return data
+        return real_read(fd, n)
+
+    monkeypatch.setattr(logfilter.os, "read", spy_read)
+    stop_writer = threading.Event()
+
+    def writer():
+        payload = b"b" * 16384
+        for _ in range(16):  # 256 KB total
+            if stop_writer.is_set():
+                break
+            view = memoryview(payload)
+            while view and not stop_writer.is_set():
+                try:
+                    view = view[os.write(in_w, view):]
+                except BlockingIOError:
+                    time.sleep(0.005)
+                except OSError:
+                    return
+
+    t = threading.Thread(target=writer, daemon=True)
+    t.start()
+    try:
+        def send_output():
+            time.sleep(0.08)
+            os.write(slave, b"STILL-ALIVE\n")
+        threading.Thread(target=send_output, daemon=True).start()
+        logfilter._pump_pty(proc, master, in_r, out_w, None, ())
+        proc.wait(timeout=2)
+    finally:
+        stop_writer.set()
+        t.join(timeout=1)
+        out_chunks = []
+        while True:
+            try:
+                c = real_read(out_r, 65536)
+                if not c:
+                    break
+                out_chunks.append(c)
+            except (BlockingIOError, OSError):
+                break
+        for fd in (master, slave, in_r, in_w, out_r, out_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2)
+    assert b"STILL-ALIVE" in b"".join(out_chunks)
+    assert logfilter.MAX_INPUT_BUF < stdin_bytes[0] <= logfilter.MAX_INPUT_BUF + 16384
+
+
+def test_pty_log_redacts_secret_wrapped_across_line_break(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SYNTH_SECRET)
+    half1 = SYNTH_SECRET[:15]
+    half2 = SYNTH_SECRET[15:]
+    # Split across two separate writes with a delay so StreamSanitizer receives two chunks.
+    script = (
+        f"import time; print({half1!r}, flush=True); time.sleep(0.05); print({half2!r}, flush=True); "
+        f"print({SYNTH_SECRET[:12]!r} + '\\n' + {SYNTH_SECRET[12:]!r}, flush=True)"
+    )
+    tlog = tmp_path / "wrapped.log"
+    cmd = logfilter.terminal_log_command([sys.executable, "-c", script], tlog)
+    subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=True)
+    text = tlog.read_text(encoding="utf-8")
+    assert SYNTH_SECRET not in text
+    assert half1 not in text
+    assert half2 not in text
+    assert SYNTH_SECRET[:12] not in text
+    assert SYNTH_SECRET[12:] not in text
+    assert REDACTED_SECRET in text
+
+
+def test_host_usage_falls_back_to_terminal_log_for_herdr_reap(tmp_path, monkeypatch):
+    hc = FastExitHerdr()
+    store = _setup_mission(tmp_path, monkeypatch, hc)
+    envelope = json.dumps({
+        "type": "result",
+        "result": _result_json(summary="done"),
+        "usage": {"input_tokens": 100, "output_tokens": 23},
+        "total_cost_usd": 0.42,
+    })
+    record = _spawn_fast(store, tmp_path, f"print({envelope!r})")
+    assert not record.log_path.exists()
+
+    # Screen log missing -> falls back to terminal log.
+    assert spawn.host_usage(store, "m1", "coder") == (123, 0.42)
+
+    # Screen log present with no usage -> falls back to terminal log.
+    record.log_path.write_text("partial screen output without usage\n", encoding="utf-8")
+    assert spawn.host_usage(store, "m1", "coder") == (123, 0.42)
+
+    # Screen log present with fewer tokens -> terminal log wins.
+    other = json.dumps({
+        "type": "result",
+        "result": _result_json(summary="from screen"),
+        "usage": {"input_tokens": 5, "output_tokens": 5},
+        "total_cost_usd": 0.05,
+    })
+    record.log_path.write_text(other, encoding="utf-8")
+    assert spawn.host_usage(store, "m1", "coder") == (123, 0.42)
+
+    # Screen log present with more tokens -> screen log wins.
+    larger = json.dumps({
+        "type": "result",
+        "result": _result_json(summary="from screen"),
+        "usage": {"input_tokens": 150, "output_tokens": 50},
+        "total_cost_usd": 0.80,
+    })
+    record.log_path.write_text(larger, encoding="utf-8")
+    assert spawn.host_usage(store, "m1", "coder") == (200, 0.80)
+
+    # Reap with missing screen log records tokens_used and cost_usd from terminal log.
+    record.log_path.unlink()
+    spawn.reap_worker(store, "m1", "coder", "timed out", herdr_runner=hc)
+    reap_event = [e for e in store.events("m1") if e.event_type is EventType.WORKER_REAP][-1]
+    assert reap_event.payload["tokens_used"] == 123
+    assert reap_event.payload["cost_usd"] == 0.42
+
+
+def test_terminal_sanitizer_exact_across_breaks_escapes_and_chunks():
+    import random
+
+    from asw.redact import _strip_sequences
+
+    def feed_chunks(san, raw: bytes, sizes: list[int]) -> bytes:
+        out = bytearray()
+        pos = 0
+        i = 0
+        while pos < len(raw):
+            step = sizes[i % len(sizes)]
+            out.extend(san.feed(raw[pos:pos + step]))
+            pos += step
+            i += 1
+        out.extend(san.finish())
+        return bytes(out)
+
+    secret = "sk-ant-AbCdEf123456"
+    breaks = ("\n", "\r\n", "\r\r\n", "\x1b[0m\r\n", "\x1b[31m\r\r\n", "\x1b]0;t\x07\r\n", "\r\x1b[0m\n")
+    before = "pre \x1b[32mhéllo\x1b[0m: "
+    after = " :post 日本語\n"
+    rng = random.Random(20261229)
+
+    t0 = time.monotonic()
+    cases = 0
+    # Deterministic splits inside every break and escape boundary.
+    explicit_chunks = (
+        [f"{before}{secret[:8]}\r".encode(), f"\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\r".encode(), f"\r\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\r\r".encode(), f"\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\x1b[".encode(), f"0m\r\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\x1b".encode(), f"[0m\r\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\x1b[0m\r".encode(), f"\n{secret[8:]}{after}".encode()],
+        [f"{before}{secret[:8]}\r\x1b[".encode(), f"0m\n{secret[8:]}{after}".encode()],
+    )
+    for parts in explicit_chunks:
+        san = logfilter._TerminalSanitizer((secret,))
+        out = b"".join(san.feed(p) for p in parts) + san.finish()
+        text = out.decode("utf-8")
+        assert secret not in _strip_sequences(text).replace("\r", "").replace("\n", "")
+        assert text == before + REDACTED_SECRET + after
+        cases += 1
+
+    # Seeded random matrix: every break, every split position, random read sizes 1..30.
+    normal = (
+        '{"role":"coder","status":"PASS","summary":"ok 🌍"}\n'
+        "\x1b[31mred\x1b[0m \x1b[1;32mgreen\x1b[0m\r\n"
+        "café 日本語 🚀\r\r\n"
+    ).encode("utf-8")
+    for brk in breaks:
+        for pos in range(1, len(secret)):
+            for _ in range(16):
+                raw = f"{before}{secret[:pos]}{brk}{secret[pos:]}{after}".encode("utf-8")
+                sizes = [rng.randint(1, 30) for _ in range(12)]
+                out = feed_chunks(logfilter._TerminalSanitizer((secret,)), raw, sizes)
+                text = out.decode("utf-8")
+                assert secret not in _strip_sequences(text).replace("\r", "").replace("\n", "")
+                assert text == before + REDACTED_SECRET + after
+                cases += 1
+
+    # Normal output (JSON lines, colours, non-ASCII) passes through byte for byte.
+    for _ in range(200):
+        sizes = [rng.randint(1, 30) for _ in range(16)]
+        assert feed_chunks(logfilter._TerminalSanitizer((secret,)), normal, sizes) == normal
+        cases += 1
+
+    assert cases >= 2000
+    assert time.monotonic() - t0 < 5.0
+
+
+def test_terminal_sanitizer_leaves_unbroken_secrets_to_stream_sanitizer():
+    secret = "1234567890"
+    raw = b'APP_PASSWORD=1234567890\n{"role":"x","n":1234567890}\n'
+    for size in (1, 5, 13, 64, len(raw)):
+        t_san = logfilter._TerminalSanitizer((secret,))
+        s_san = logfilter.StreamSanitizer((secret,))
+        t_out = bytearray()
+        s_out = bytearray()
+        for i in range(0, len(raw), size):
+            chunk = raw[i:i + size]
+            t_out.extend(t_san.feed(chunk))
+            s_out.extend(s_san.feed(chunk))
+        t_out.extend(t_san.finish())
+        s_out.extend(s_san.finish())
+        assert bytes(t_out) == bytes(s_out)
+        parsed = json.loads(bytes(t_out).decode("utf-8").splitlines()[1])
+        assert parsed["role"] == "x"
+
