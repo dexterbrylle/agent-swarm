@@ -22,7 +22,7 @@ from asw.fsutil import open_private_exclusive, private_mkdir, write_private_text
 from asw.logfilter import start_filtered
 from asw.policy import env_policy_from_config, worker_env
 from asw.redact import redact_text, sensitive_env_values
-from asw.resources import stable_path
+from asw.resources import safe_python_env, stable_path
 from asw.store import DB_NAME, utc_now, validate_mission_id
 
 LEAD_PROVIDERS = {"claude": "anthropic", "codex": "openai", "agy": "google", "pi": "pi"}
@@ -539,7 +539,7 @@ def _start_collector(
 ) -> subprocess.Popen[Any]:
     cmd = (command_fn or _default_command)(root, mission, "collect", role)
     collector = subprocess.Popen(
-        cmd, cwd=_project_dir(root), start_new_session=True,
+        cmd, cwd=_project_dir(root), env=safe_python_env(), start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     threading.Thread(target=collector.wait, daemon=True).start()

@@ -29,7 +29,7 @@ from asw import cli, evidence, spawn, tui, web_actions, worker_progress
 from asw.fsutil import private_mkdir, write_private_text
 from asw.ownership import exclusive
 from asw.redact import PEM_BEGIN_RE, PEM_END_RE, REDACTED_SECRET, redact_text
-from asw.resources import stable_path
+from asw.resources import safe_python_env, stable_path
 from asw.schema import BudgetConfig, EventType
 from asw.store import DB_NAME, LedgerStore, _select_events, utc_now, validate_mission_id, validate_role
 from asw.watch_log import _log_file, preview_line, worker_log_mtime, worker_tail
@@ -1513,7 +1513,7 @@ def ensure_dashboard(root: Path, *, timeout: float = _START_TIMEOUT) -> dict[str
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
-            env=dict(os.environ),
+            env=safe_python_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
