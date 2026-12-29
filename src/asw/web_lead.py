@@ -139,7 +139,7 @@ _COMMAND_RULES: dict[str, tuple[frozenset[str], frozenset[str], tuple[int, ...]]
     ),
     "status": (
         frozenset({"--squad-dir", "--mission-id", "--spill-dir"}),
-        frozenset({"--events", "--write-resume", "--inline-caps"}),
+        frozenset({"--events", "--write-resume", "--inline-caps", "--full"}),
         (0,),
     ),
     "decide": (
