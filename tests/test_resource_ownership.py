@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -365,3 +366,108 @@ def test_abort_reaps_and_prunes_a_worker_spawned_meanwhile(project, monkeypatch)
     assert not (project / "trees" / "m1" / "coder" / ".git").exists()
     assert not (project / "trees" / "m1" / "base").exists()
     assert reap(project) == 0
+
+
+# --- the held-out tests are run once on plain base ------------------------------
+
+PYTEST_LINE = f"{shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovider tests"
+HELD_MARKER = "held-marker-91b7"
+
+
+def base_check(project, mission="m1"):
+    plans = [e.payload for e in LedgerStore(project / "squad").events(mission) if e.event_type is EventType.MISSION_PLAN]
+    return [p["held_out_base_check"] for p in plans if "held_out_base_check" in p]
+
+
+def add_held_test(project, body):
+    """Uncommitted, so it is in the bundle and not in the base worktree."""
+    (project / "repo" / "tests" / "test_heldsecretname.py").write_text(f"def test_held():\n    {body}\n")
+
+
+@pytest.mark.parametrize("body, command, expected", [
+    ("assert True", PYTEST_LINE, {"status": "passes_on_base", "exit_code": 0}),
+    (f"print('{HELD_MARKER}'); assert False", PYTEST_LINE, {"status": "fails_on_base", "exit_code": 1}),
+    ("import no_such_module_yet", PYTEST_LINE, {"status": "inconclusive", "exit_code": 1}),
+    ("assert True", "no-such-program-91b7", {"status": "inconclusive", "exit_code": None}),
+    ("assert True", None, {"status": "not_run", "exit_code": None}),
+])
+def test_start_runs_the_held_out_tests_on_base_and_records_only_status_and_exit_code(
+        project, capsys, body, command, expected):
+    add_held_test(project, body)
+    assert start(project, "m1", *(["--test", command] if command else [])) == 0
+    out = capsys.readouterr().out
+    assert json.loads(out)["held_out_base_check"] == expected and base_check(project) == [expected]
+    recorded = json.dumps([e.payload for e in LedgerStore(project / "squad").events("m1")])
+    for secret in (HELD_MARKER, "test_heldsecretname"):
+        assert secret not in out and secret not in recorded
+
+
+def test_amend_runs_the_recorded_test_command_on_base(project, capsys):
+    add_held_test(project, "assert False")
+    flags = ["--squad-dir", str(project / "squad"), "--mission-id", "m1"]
+    assert cli.main(["start", "o", "--done", "d", *flags, "--config", str(project / "agentswarm.toml"),
+                     "--test", PYTEST_LINE]) == 0
+    assert base_check(project) == []  # no bundle, no key
+    capsys.readouterr()
+    assert cli.main(["start", "--amend", *flags, "--held-out", "tests"]) == 0
+    expected = {"status": "fails_on_base", "exit_code": 1}
+    assert json.loads(capsys.readouterr().out)["held_out_base_check"] == expected == base_check(project)[0]
+
+
+@pytest.mark.parametrize("amend", [False, True])
+def test_an_interrupted_base_check_rolls_back(project, monkeypatch, amend):
+    flags = ["--squad-dir", str(project / "squad"), "--mission-id", "m1"]
+    if amend:
+        assert cli.main(["start", "o", "--done", "d", *flags, "--config", str(project / "agentswarm.toml"),
+                         "--test", PYTEST_LINE]) == 0
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(verify, "_run", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        if amend:
+            cli.main(["start", "--amend", *flags, "--held-out", "tests"])
+        else:
+            start(project, "m1", "--test", PYTEST_LINE)
+    if amend:
+        assert not bundle_of(project).exists() and base_check(project) == []
+    else:
+        assert_nothing_left(project)
+
+
+def test_a_base_check_that_cannot_prepare_names_no_held_out_file(project, monkeypatch, capsys):
+    add_held_test(project, "assert True")
+    real = verify._clear_for
+
+    def refuse(tree, relative):
+        if "heldsecretname" in relative:
+            raise OSError(f"cannot write {tree}/{relative}")
+        return real(tree, relative)
+
+    monkeypatch.setattr(verify, "_clear_for", refuse)
+    assert start(project, "m1", "--test", PYTEST_LINE) == 2
+    out = capsys.readouterr()
+    assert "held-out base check" in out.out and "heldsecretname" not in out.out + out.err
+    assert_nothing_left(project)
+
+
+@pytest.mark.parametrize("command, warned", [("true", True), ("test -f src/done", False)])
+def test_finish_warns_when_the_held_out_tests_already_passed_on_base(project, capsys, command, warned):
+    assert start(project, "m1", "--test", command) == 0
+    (project / "repo" / "src").mkdir()
+    (project / "repo" / "src" / "done").write_text("")  # the work: what G3 takes from the head
+    capsys.readouterr()
+    finish = ["finish", "--squad-dir", str(project / "squad"), "--mission-id", "m1"]
+    assert cli.main(finish) == 0
+    warnings = json.loads(capsys.readouterr().out)["warnings"]
+    assert ["already passed on base" in w for w in warnings] == ([True] if warned else [])
+    assert cli.main(finish) == 0
+    assert json.loads(capsys.readouterr().out)["warnings"] == warnings
+
+
+def test_web_start_allows_for_the_base_check():
+    from asw import web_lead
+
+    assert web_lead._start_timeout("pytest", ["tests"]) == web_lead._START_SPAWN_TIMEOUT + 120.0
+    assert web_lead._start_timeout(None, ["tests"]) == web_lead._START_SPAWN_TIMEOUT

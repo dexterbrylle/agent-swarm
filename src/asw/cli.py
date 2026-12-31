@@ -126,6 +126,7 @@ from asw.store import (
 from asw.verify import (
     DIRTY_REFUSAL,
     bundle_digest,
+    check_held_out_on_base,
     evaluate_all_gates,
     git_head,
     kill_active_replays,
@@ -163,6 +164,7 @@ DEFAULT_SESSION = "agent-swarm"
 
 EXIT_OK, EXIT_GATE_BLOCKED, EXIT_ERROR = 0, 1, 2
 BUNDLE_PIN = "held_out_bundle_sha256"
+BASE_CHECK = "held_out_base_check"
 G3_PERSISTED = (
     "passed", "exit_code", "reason", "tamper_detected", "protected_paths", "manifest_ok", "manifest_sha256",
     "held_out_bundle", "base_sha", "head_sha",
@@ -753,6 +755,9 @@ def _resolve_mission_config(
 @contextmanager
 def _sigterm_as_exit(on_signal: Any = None):
     """Turn SIGTERM into SystemExit so finally/rollback blocks clean up child worktrees and replays."""
+    if threading.current_thread() is not threading.main_thread():  # only the main thread gets signals
+        yield
+        return
     previous = signal.getsignal(signal.SIGTERM)
 
     def _handler(signum: int, _frame: Any) -> None:
@@ -868,7 +873,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     base_repo = git_toplevel(Path(args.base or ".").resolve())
     config_path = _start_config_path(args.config, base_repo=base_repo)
     config = _config(config_path)
-    env_policy_from_config(config)
+    env_policy = env_policy_from_config(config)
     root = _worktree_root(config)
     pairs = _parse_pairs(args.pair, config)
     budget = validate_budget({name: value for name in BUDGET_FLAGS if (value := getattr(args, name)) is not None})
@@ -891,7 +896,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             raise ValueError("A base worktree needs [runtime].worktree_root in the config")
         base_sha = _git(base_repo, "rev-parse", "HEAD").stdout.strip()
         _, base_dir = _checked_base_dir(root, mission_id)
-    given_bundle = pin = store = None
+    given_bundle = pin = store = base_check = None
     bundle: OwnedDirectory | None = None
     base: OwnedDirectory | None = None
     try:
@@ -912,6 +917,9 @@ def cmd_start(args: argparse.Namespace) -> int:
                     if not _base_is_below(resolved_root, base.path):
                         raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
                     base_identity = _path_identity(base_dir)
+            if bundle is not None:
+                base_check = check_held_out_on_base(base_dir, bundle.path, g3_cmd, timeout_s=args.test_timeout,
+                                                    env_policy=env_policy)
 
             defaults = {
                 "config": config_path,
@@ -934,6 +942,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             if pin:
                 plan[BUNDLE_PIN] = pin
                 plan["held_out_bundle_given"] = given_bundle
+                plan[BASE_CHECK] = base_check
             if base_identity is not None:
                 plan["worktree_identities"] = {str(base_dir): base_identity}
             if squad_link is not None:
@@ -964,7 +973,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if open_dashboard is not False and not args.no_dashboard and os.environ.get("ASW_NO_DASHBOARD") != "1":
         dashboard = _open_dashboard(squad)
     payload = {"ok": True, "mission_id": mission_id, "squad_dir": squad.resolve(), "ledger": store.db_path.resolve(),
-               "defaults": defaults, **({BUNDLE_PIN: pin} if pin else {})}
+               "defaults": defaults, **({BUNDLE_PIN: pin, BASE_CHECK: base_check} if pin else {})}
     safe = redact_data(to_dict(payload))[0]
     if dashboard is not None:
         safe["dashboard"] = dashboard
@@ -986,7 +995,7 @@ def _start_amend(args: argparse.Namespace) -> int:
     with _mission_lock(store, mission_id):
         with store.transaction() as tx:
             state = _state_in(tx, mission_id)
-        _, config, _ = _resolve_mission_config(args, state.defaults)
+        _, config, env_policy = _resolve_mission_config(args, state.defaults)
         pairs = _parse_pairs(args.pair, config)
         budget = validate_budget({
             name: value for name in BUDGET_FLAGS if (value := getattr(args, name)) is not None
@@ -1014,6 +1023,14 @@ def _start_amend(args: argparse.Namespace) -> int:
             held_root = (Path(args.held_out_root).resolve() if args.held_out_root
                          else Path(state.defaults.get("base_repo") or Path.cwd()).resolve())
             bundle, pin = _lock_bundle(args.held_out, held_root, Path(given))
+            try:
+                with _sigterm_as_exit():
+                    payload[BASE_CHECK] = check_held_out_on_base(
+                        state.defaults.get("base_dir"), bundle.path, state.defaults.get("g3_cmd"),
+                        timeout_s=state.defaults.get("g3_timeout") or 120.0, env_policy=env_policy)
+            except BaseException:
+                _roll_back(store, mission_id, bundle, None, None)
+                raise
             payload.update({BUNDLE_PIN: pin, "held_out_bundle_given": given,
                             "defaults": {**state.defaults, "held_out_bundle": str(bundle.path)}})
         noop = False
@@ -1055,7 +1072,7 @@ def _start_amend(args: argparse.Namespace) -> int:
             _emit({"ok": True, "mission_id": mission_id, "event": None, "already_applied": True})
             return EXIT_OK
         _emit({"ok": True, "mission_id": mission_id, "event": event,
-               **({BUNDLE_PIN: payload[BUNDLE_PIN]} if BUNDLE_PIN in payload else {})})
+               **({name: payload[name] for name in (BUNDLE_PIN, BASE_CHECK) if name in payload})})
         return EXIT_OK
 
 
@@ -1942,6 +1959,23 @@ def _capture_cleanup(events: list[LedgerEvent], roles: Iterable[str] | None = No
     return cleanup
 
 
+def _finish_warnings(state: MissionState, events: list[LedgerEvent], coverage: Mapping[str, Any]) -> list[str]:
+    """What passed the gates but should not be taken as proof. All from the ledger, so a retry repeats it."""
+    warnings = []
+    if state.gate_results.get("G3", {}).get("status") == "NOT_CONFIGURED":
+        warnings.append("G3 is not configured: no test command was run on the finished work.")
+    check = next((e.payload[BASE_CHECK] for e in reversed(events)
+                  if e.event_type is EventType.MISSION_PLAN and e.payload.get(BASE_CHECK)), {})
+    if check.get("status") == "passes_on_base":
+        warnings.append("The held-out tests already passed on base, before any work: they may test nothing new.")
+    if weak := coverage["weak_claims"]:
+        names = ", ".join(f"{claim['role']}:{claim['claim_id']}" for claim in weak)
+        more = coverage["weak_claims_truncated"]
+        warnings.append(f"Weak evidence for {names}{f' and {more} more' if more else ''}: "
+                        "each verify reason says why.")
+    return warnings
+
+
 def cmd_finish(args: argparse.Namespace) -> int:
     """Finish the mission once. On a finished one, complete what is left and report the same result."""
     store = LedgerStore(args.squad_dir)
@@ -1964,6 +1998,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
         "status": state.status,
         "gate_results": state.gate_results,
         "evidence_coverage": coverage,
+        "warnings": _finish_warnings(state, events, coverage),
         "artifacts": [out / "result.json", out / "resume.md", out / "decisions.tsv"],
         "pruned": prune_result.removed,
         "prune_errors": prune_result.errors,
@@ -1980,6 +2015,8 @@ def _verdict_payload(claim_id: str, replay: Any, evidence: EvidenceRecord | None
         "claim_id": claim_id,
         "verdict": replay.verdict,
         "reason": replay.reason,
+        **{name: getattr(replay, name, None)
+           for name in ("base_exit_code", "head_exit_code", "overlay_exit_code", "contrast")},
     }
     if evidence is not None:
         payload["evidence"] = evidence

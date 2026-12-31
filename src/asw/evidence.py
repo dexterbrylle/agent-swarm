@@ -208,6 +208,7 @@ class ActiveClaim:
     raw_evidence: Any = None
     checked: bool = False  # a well-formed verification of this generation exists
     verified_seq: int | None = None  # the valid VERIFIED verification that currently stands
+    contrast: Any = None  # of that verification: "weak" is a warning, never a gate
     superseded: bool = False
     superseded_by: str | None = None
     superseded_reason: str | None = None
@@ -275,6 +276,7 @@ class ClaimLedger:
             valid = evidence is None or isinstance(evidence, dict) and evidence.get("mode") in INDEPENDENT_MODES
         claim.checked = valid
         claim.verified_seq = seq if valid and verified else None
+        claim.contrast = payload.get("contrast") if valid and verified else None
         claim.raw_evidence = evidence if valid else None
         if valid:
             claim.verdict = verdict
@@ -352,6 +354,7 @@ def evaluate_claims(
         "not_verified": 0,
     }
     unresolved: list[dict[str, Any]] = []
+    weak: list[dict[str, str]] = []
     replayed_keys: set[str] = set()
     superseded_keys: set[str] = set()
     superseded_list: list[dict[str, Any]] = []
@@ -372,6 +375,8 @@ def evaluate_claims(
         if claim.verified_seq is not None:
             counts["independently_verified"] += 1
             replayed_keys.add(key)
+            if claim.contrast == "weak":
+                weak.append({"role": format_role(role), "claim_id": format_claim(cid)})
         elif claim.verdict == ClaimVerdict.VERIFIED.value:
             counts["self_reported_verified"] += 1
         else:
@@ -392,6 +397,8 @@ def evaluate_claims(
         "independent_coverage_pct": pct,
         "unresolved": unresolved[:LIST_CAP],
         "unresolved_truncated": max(0, len(unresolved) - LIST_CAP),
+        "weak_claims": weak[:LIST_CAP],
+        "weak_claims_truncated": max(0, len(weak) - LIST_CAP),
         "unresolved_next_step": NEXT_STEPS["INCONCLUSIVE"] if unresolved else None,
         "self_reported_next_step": NEXT_STEPS["SELF_REPORTED_ONLY"] if counts["self_reported_verified"] else None,
     }

@@ -26,8 +26,8 @@ Call `asw finish` only after all four gates pass.
 
 - **G1 Liveness.** Zero spawning or running ledger rows and zero live mission processes.
 - **G2 Coverage.** Every checklist row is resolved. Inconclusive results fail coverage.
-- **G3 Integrity.** After G1, run held-out checks from the immutable outside-worktree test closure on the clean merged integration tree.
-- **G4 Evidence.** Every verified claim has pinned replay evidence or a verified wrapped-artifact hash.
+- **G3 Integrity.** After G1, run held-out checks from the immutable outside-worktree test closure on the clean merged integration tree. Read `held_out_base_check` from `asw start` (`passes_on_base` means the tests may check nothing new) and the `warnings` from `asw finish`.
+- **G4 Evidence.** Every verified claim has pinned replay evidence or a verified wrapped-artifact hash. `asw verify` rejects a claim whose new tests also pass on base's code, and marks a contrast that shows little as `weak`: a warning, not a block, so say why it is weak when you report.
 
 Write progress updates in plain words. Say what a checklist row asks instead of citing its ID, name each worker by its job and model, and give a commit's subject with its hash.
 

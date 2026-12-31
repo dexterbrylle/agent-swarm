@@ -68,7 +68,7 @@ asw finish
 1. `start` creates the mission, a detached base worktree, and a read-only held-out test bundle outside every worker worktree, with its SHA-256 pinned before any worker spawns.
 2. `spawn --write` creates branch `fix-token-race/coder` in its own worktree, resolves model and effort from `agentswarm.toml`, and launches the worker. `--dispatch herdr-core` runs it in a Herdr terminal.
 3. `collect` waits with wall-clock and stall timeouts, then validates and sanitizes the worker's result.
-4. `verify` replays the claim on base and head with no LLM. It passes only if the command fails on base and passes on head.
+4. `verify` replays the claim on base and head with no LLM. It passes only if the command fails on base and passes on head. When the head changed test files, it also runs the head's tests on base's code: if they pass there too, they prove nothing and the claim is rejected. A contrast that shows little (the tests could not run there, the command does not pass on a clean copy of the head either, or the head changed only tests) is accepted as weak, and `finish` warns.
 5. You or the lead merge the branch.
 6. `finish` runs gates G1 through G4, writes `result.json`, and removes the worktrees `asw` created. Worktrees with uncommitted files are kept.
 
@@ -195,7 +195,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 
 1. **G1 Liveness.** No `SPAWNING` or `RUNNING` workers in the ledger and no live mission process groups.
 2. **G2 Coverage.** Every required checklist row is resolved and no claim is `INCONCLUSIVE`.
-3. **G3 Integrity.** The held-out tests run on a clean copy of base plus only the paths allowed by `--allowed-prefix`. Without a held-out bundle, the `--test` command runs the same way; a recorded command is never skipped. Any change to runner files (`conftest.py`, `pyproject.toml`, `.pth`, symlinks) fails.
+3. **G3 Integrity.** The held-out tests run on a clean copy of base plus only the paths allowed by `--allowed-prefix`. Without a held-out bundle, the `--test` command runs the same way; a recorded command is never skipped. Any change to runner files (`conftest.py`, `pyproject.toml`, `.pth`, symlinks) fails. `start` runs the test command once on base plus the bundle and records whether it already passes there; `finish` warns about that, and when G3 is not configured.
 4. **G4 Evidence.** Every `VERIFIED` claim has an `asw verify` event with base-versus-head replay or a SHA-256 artifact hash and pinned time window. The latest verification wins.
 
 ## Invariants
@@ -207,7 +207,7 @@ Workers get an environment allowlist, not your shell: `PATH`, `HOME`, locale, to
 | I3 | Held-out integrity | Bundle locked `0444`/`0555` outside worktrees, manifest hash pinned |
 | I4 | Domain and tool containment | Tool allowlists compiled into native CLI guards |
 | I5 | Writer isolation | Unique `TMPDIR` and `PORT_OFFSET` per worker; G3 on the merged tree |
-| I6 | Reproducible evidence | Rejects tautologies and rolling time windows |
+| I6 | Reproducible evidence | Rejects tautologies (including new tests that pass on base's code) and rolling time windows; flags weak contrasts |
 | I7 | Cross-vendor independence | Reviewer and author must use different providers; labels scrubbed before judging |
 | I8 | Prompt-cache prefix | Byte-identical shared prefix; inline output capped at 2,000 chars/worker, 6,000/wave |
 | I9 | Bounded cost | Spawn, wave, token, and dollar budgets (live enforcement requires a running `asw collect`); `PREMISE_STOP` after two failures on a gate; watchdogs |
