@@ -2490,6 +2490,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
             web_kwargs["auto"] = bool(args.auto)
             web_kwargs["lock_held"] = bool(args.lock_held)
         return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval, **web_kwargs)
+    # An ASCII or Latin-1 stdout shows "?" for what it cannot encode. A StringIO has no reconfigure.
+    if reconfigure := getattr(sys.stdout, "reconfigure", None):
+        reconfigure(errors="replace")
     path = Path(args.squad_dir) / DB_NAME
     identity = previous = None
     spellings: list[str] = []

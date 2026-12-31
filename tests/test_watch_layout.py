@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import time
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from unicodedata import east_asian_width
 
@@ -69,6 +69,14 @@ def test_w1_terminal_frames(ledger, monkeypatch, tty, once):
     else:
         assert "\x1b" not in output
         assert output.count("asw  m") == (1 if once else 2)
+
+
+def test_w1_unencodable_stdout_replaces(ledger, monkeypatch):
+    ledger.append("m", EventType.MISSION_INIT, {"objective": "café"})
+    raw = BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", TextIOWrapper(raw, encoding="ascii"))
+    assert cli.main(["watch", "--once", "--squad-dir", str(ledger.squad_dir)]) == 0
+    assert b"objective: caf?" in raw.getvalue()
 
 
 @pytest.mark.parametrize("width", [40, 80])

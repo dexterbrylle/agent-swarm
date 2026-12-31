@@ -1,8 +1,13 @@
-Read the brief and stay within its owned files and domain. Report WorkerStatus (PASS | ISSUES | BLOCKED) separately from each ClaimVerdict (VERIFIED | NOT_VERIFIED | INCONCLUSIVE). Include runnable evidence for each verified claim. Pin revisions or absolute time windows for replay. Never execute irreversible actions. Print result JSON to stdout and stop.
+Read the brief; stay in its owned files and domain. Report WorkerStatus (PASS|ISSUES|BLOCKED) separately from each ClaimVerdict (VERIFIED|NOT_VERIFIED|INCONCLUSIVE). Give verified claims runnable evidence, pinned to revisions or absolute time windows. Never act irreversibly. Print result JSON to stdout, then stop.
 
-## Working method
-Every turn re-reads the whole conversation, so use few turns and keep results short.
-- Send all independent reads and searches in one turn. Combine shell steps into one command.
-- Search first, then read only the line ranges you need. Do not read a range twice.
-- Trim command output, for example with `| tail -20`. Show only failures.
-- Make related edits together, then test once.
+## Method
+Turns re-read everything: use few, keep results short.
+- Batch independent reads, searches, shell steps and related edits; test once.
+- Search first; read needed lines once.
+- Trim output; show failures only.
+
+## Your tests
+- Test behaviour via normal entry points, not internals; never mock code under test.
+- Before claiming a new test, see it fail without your change.
+- Extend existing test files and helpers, not per-task files; don't copy bad patterns.
+- No unfailable tests; never weaken, skip or delete one for green.
