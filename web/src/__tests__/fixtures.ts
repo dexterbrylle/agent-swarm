@@ -1,3 +1,5 @@
+import { vi } from "vitest";
+import type { ApiClient } from "../api";
 import type {
   DiffPayload,
   SetupInfo,
@@ -235,7 +237,6 @@ export function makeMissionFixture(overrides: Partial<WatchMission> = {}): Watch
     kind: "mission",
     mode: "active",
     aborted: false,
-    reason: "",
     mission_id: "web-fix-token-race-1a2b3c4d",
     status: "ACTIVE",
     playbook: "implement",
@@ -432,3 +433,28 @@ export const WAITING_WATCH: WatchWaiting = {
   reason: "Mission not started yet.",
   history: ["web-prior-audit-9f8e7d6c"],
 };
+
+export function createMockClient(overrides: Partial<ApiClient> = {}): ApiClient {
+  return {
+    getSetup: vi.fn(async () => makeSetupFixture()),
+    getOptions: vi.fn(async () => makeOptionsFixture()),
+    getWatch: vi.fn(async () => makeMissionFixture()),
+    getWorker: vi.fn(async (params: { readonly mission: string; readonly role: string }) =>
+      makeWorkerDetailFixture({ mission: params.mission, role: params.role }),
+    ),
+    getDiff: vi.fn(async () => makeDiffFixture()),
+    startMission: vi.fn(async () => ({ mission: "web-new-12345678", errors: [] })),
+    approveWorker: vi.fn(async () => ({
+      ok: true as const,
+      merged_sha: "deadbeef123",
+      verified: ["c-auth"],
+      skipped_claims: ["c-doc"],
+      resolved: ["coder-1"],
+    })),
+    requestChanges: vi.fn(async () => ({ ok: true as const, role: "coder-1-r2" })),
+    resolveItem: vi.fn(async () => ({ ok: true as const })),
+    reap: vi.fn(async () => ({ ok: true as const })),
+    finishMission: vi.fn(async () => ({ ok: true as const, gates: {}, result: {} })),
+    ...overrides,
+  };
+}

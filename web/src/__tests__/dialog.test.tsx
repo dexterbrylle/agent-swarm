@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { DiffDrawer } from "../components/DiffDrawer";
@@ -497,6 +497,43 @@ describe("NewSwarmDialog", () => {
     expect(leadBtn).toHaveAttribute("aria-pressed", "false");
   });
 
+  it("stays open on Escape and on the native cancel event while submitting", async () => {
+    const user = userEvent.setup();
+    let finish = () => {};
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<{ mission: string; errors: [] }>((resolve) => {
+          finish = () => resolve({ mission: "m", errors: [] });
+        }),
+    );
+    const onClose = vi.fn();
+    render(
+      <NewSwarmDialog
+        open={true}
+        setup={makeSetupFixture()}
+        options={makeOptionsFixture()}
+        optionsError={null}
+        onLoadOptions={vi.fn(async () => {})}
+        onSubmit={onSubmit}
+        onStarted={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+    await user.type(screen.getByLabelText(/^objective$/i), "Ship it");
+    await user.type(screen.getByLabelText(/done predicate/i), "Tests pass");
+    await user.click(screen.getByRole("button", { name: /confirm and start lead/i }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Once the launch has answered, Escape closes again.
+    await act(async () => finish());
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalled();
+  });
+
   it("opens as a native modal dialog with scroll lock, returns focus, and Escape closes only the top one", async () => {
     const trigger = document.createElement("button");
     trigger.textContent = "Open";
@@ -521,6 +558,10 @@ describe("NewSwarmDialog", () => {
     expect(document.body.style.overflow).toBe("hidden");
     expect(document.documentElement.style.overflow).toBe("hidden");
 
+    // Focus has to be inside a dialog, or closing it proves nothing about where focus goes back to.
+    const objective = screen.getByLabelText(/^objective$/i);
+    objective.focus();
+
     // DiffDrawer opened second sits on top; Escape closes only it.
     const diffOnClose = onCloseDiff;
     const { rerender: rerenderDiff } = render(
@@ -541,6 +582,7 @@ describe("NewSwarmDialog", () => {
     expect(diffOnClose).toHaveBeenCalledTimes(1);
     expect(onCloseNew).not.toHaveBeenCalled();
 
+    screen.getByRole("button", { name: /close diff/i }).focus();
     rerenderDiff(
       <DiffDrawer
         open={false}
@@ -553,6 +595,7 @@ describe("NewSwarmDialog", () => {
       />,
     );
     expect(document.body.style.overflow).toBe("hidden");
+    expect(document.activeElement).toBe(objective);
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onCloseNew).toHaveBeenCalledTimes(1);
     rerender(<NewSwarmDialog open={false} {...base} />);

@@ -13,7 +13,7 @@ SKILL_DIRS := \
 	$(HOME)/.gemini/config/skills \
 	$(HOME)/.pi/agent/skills
 
-.PHONY: help sync test test-v smoke build check-wheel check install install-skills uninstall-skills clean web-install web-build web-test
+.PHONY: help sync test test-v smoke build check-wheel check install install-skills uninstall-skills clean web-install web-build web-test web-e2e
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*##/ {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -70,6 +70,9 @@ web-install: ## Install web dashboard dependencies from lockfile
 web-test: ## Typecheck and run Vitest for the web dashboard
 	npm --prefix web run typecheck
 	npm --prefix web run test
+
+web-e2e: ## Smoke-test the built dashboard in Chromium (once: cd web && npx playwright install --no-shell chromium)
+	npm --prefix web run e2e
 
 web-build: ## Build the web dashboard assets into src/asw/data/web
 	npm --prefix web run build

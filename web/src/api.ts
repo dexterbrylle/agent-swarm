@@ -583,7 +583,6 @@ export function parseWatchSnapshot(raw: unknown): WatchSnapshot {
     kind: "mission",
     mode,
     aborted: obj.aborted === undefined ? false : expectBoolean(obj.aborted, "watch.aborted"),
-    reason: expectStringOrEmpty(obj.reason, "watch.reason"),
     mission_id: expectString(obj.mission_id, "watch.mission_id"),
     status: expectStringOrEmpty(obj.status, "watch.status"),
     playbook: expectStringOrEmpty(obj.playbook, "watch.playbook"),

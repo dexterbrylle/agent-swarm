@@ -54,7 +54,6 @@ class EventLine:
 @dataclass(frozen=True)
 class MissionView:
     mode: str
-    reason: str
     mission_id: str
     status: str
     playbook: str
@@ -204,7 +203,7 @@ def build_view(
         elapsed = "—"
 
     return MissionView(
-        mode="finished" if finished else "active", reason="", mission_id=clean(state.mission_id),
+        mode="finished" if finished else "active", mission_id=clean(state.mission_id),
         status=clean(state.status), playbook=clean(state.playbook), objective=clean(state.objective),
         wave=int(state.wave), next_action=next_action, checks_done=checks_done, checks_total=checks_total,
         gates=gates, workers=tuple(worker_rows), events=tuple(ev_lines),
