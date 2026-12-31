@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 
 from _isolation import git_ceiling  # noqa: F401
+from _signals import reset_signals
 from asw import cli
 from asw.fsutil import PRIVATE_DIR, write_private_text
 from asw.schema import EventType
@@ -506,7 +507,7 @@ class TestMoveLedger:
 
     def test_move_ledger_refuses_live_process(self, tmp_path, monkeypatch, capsys):
         repo, _ = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], preexec_fn=reset_signals)
         try:
             store = LedgerStore(repo / ".agent-swarm")
             store.append("m1", EventType.WORKER_SPAWNING, {"spawn_token": "t1"}, role="coder")

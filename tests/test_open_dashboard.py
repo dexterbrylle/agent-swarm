@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -35,6 +36,8 @@ def _stop_pid(pid: int | None) -> None:
         return
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)  # our own child stays a zombie, "alive" to kill 0, until reaped
         try:
             os.kill(pid, 0)
         except OSError:
@@ -142,6 +145,7 @@ def test_start_opens_detached_dashboard_and_protects_token(tmp_path, monkeypatch
 
         # Second start reuses the same dashboard.
         monkeypatch.setattr(cli.webbrowser, "open", lambda u: opened.append(u) or True)
+        monkeypatch.chdir(tmp_path)  # without --base, start takes the cwd's repo
         code = cli.main([
             "start", "Second mission", "--done", "Done",
             "--mission-id", "m2", "--squad-dir", str(squad), "--config", str(cfg),
@@ -158,6 +162,7 @@ def test_start_opens_detached_dashboard_and_protects_token(tmp_path, monkeypatch
 
 
 def test_start_does_not_redact_secret_like_dashboard_token(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)  # without --base, start takes the cwd's repo
     monkeypatch.delenv("ASW_NO_DASHBOARD", raising=False)
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("SSH_CONNECTION", raising=False)
@@ -295,6 +300,7 @@ def test_auto_dashboard_stops_when_idle_and_manual_does_not(tmp_path):
 
 
 def test_off_switches_ci_ssh_amend_and_errors(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)  # without --base, start takes the cwd's repo
     calls: list[str] = []
     opened: list[str] = []
     monkeypatch.setattr(web, "ensure_dashboard", lambda _root: calls.append("start") or {"url": "http://127.0.0.1:9999/#tok", "started": True})

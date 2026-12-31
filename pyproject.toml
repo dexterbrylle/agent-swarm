@@ -21,7 +21,10 @@ Repository = "https://github.com/dexterbrylle/agent-swarm"
 Issues = "https://github.com/dexterbrylle/agent-swarm/issues"
 
 [dependency-groups]
-dev = ["pytest>=8.0"]
+dev = [
+    "pytest>=8.0",
+    "pytest-xdist>=3.6",
+]
 
 [tool.setuptools]
 include-package-data = false

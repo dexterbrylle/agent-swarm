@@ -14,6 +14,8 @@ from unicodedata import east_asian_width
 import pytest
 
 from _isolation import git_ceiling  # noqa: F401
+from _sleep import loop_sleep
+from _signals import reset_signals
 from asw import cli
 from asw.schema import EventType
 from asw.store import DB_NAME, LedgerStore
@@ -53,7 +55,7 @@ def test_w1_terminal_frames(ledger, monkeypatch, tty, once):
         if next(ticks, False) is False:
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli.time, "sleep", tick)
+    monkeypatch.setattr(cli.time, "sleep", loop_sleep(tick))
     assert cli.main(["watch", "--no-render-tui", "--squad-dir", str(ledger.squad_dir),
                      *(["--once"] if once else [])]) == 0
     output = out.getvalue()
@@ -261,26 +263,30 @@ def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tt
             master, slave = pty.openpty()
             opened.append(master)
             proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
-                                    env=env, close_fds=True, process_group=0)
+                                    env=env, close_fds=True, process_group=0,
+                                    preexec_fn=reset_signals)
             os.close(slave)
             fd = master
         elif out_tty:
             master_out, slave_out = pty.openpty()
             opened.append(master_out)
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=slave_out, stderr=slave_out,
-                                    env=env, close_fds=True, process_group=0)
+                                    env=env, close_fds=True, process_group=0,
+                                    preexec_fn=reset_signals)
             os.close(slave_out)
             fd = master_out
         elif in_tty:
             master_in, slave_in = pty.openpty()
             opened.append(master_in)
             proc = subprocess.Popen(argv, stdin=slave_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    env=env, close_fds=True, process_group=0)
+                                    env=env, close_fds=True, process_group=0,
+                                    preexec_fn=reset_signals)
             os.close(slave_in)
             fd = proc.stdout.fileno()
         else:
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    env=env, close_fds=True, process_group=0)
+                                    env=env, close_fds=True, process_group=0,
+                                    preexec_fn=reset_signals)
             fd = proc.stdout.fileno()
 
         if tui and "--once" not in flags:

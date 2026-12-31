@@ -256,7 +256,7 @@ To keep every project's ledger in one folder, set `ledger_root = "/abs/path"` in
 These commands need a source checkout. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and releasing.
 
 ```bash
-uv run pytest -q                                              # full suite
+make test                                                     # full suite, in parallel
 examples/two-minute-demo/run_demo.sh --fast                   # offline demo
 PYTHONPATH=src python examples/benchmark_verify.py --claims 512 --subprocess
 PYTHONPATH=src python examples/benchmark_control_plane.py --samples 9

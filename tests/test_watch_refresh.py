@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from _isolation import git_ceiling  # noqa: F401
+from _sleep import loop_sleep
 from asw import cli
 from asw.schema import EventType
 from asw.store import LedgerStore
@@ -25,7 +26,7 @@ def watch(squad, *steps, mission=None):
 
     flags = ["--mission-id", mission] if mission else []
     with patch("builtins.print", side_effect=lambda text, **kw: frames.append(text)), \
-            patch.object(cli.time, "sleep", tick):
+            patch.object(cli.time, "sleep", loop_sleep(tick)):
         assert cli.main(["status", "--watch", "--squad-dir", str(squad), *flags]) == 0
     return frames
 
@@ -190,7 +191,7 @@ def test_b4_clean_closed_ledger_reads_create_no_files(tmp_path, capsys, monkeypa
             if len(calls) >= 2:
                 raise KeyboardInterrupt
 
-        monkeypatch.setattr(cli.time, "sleep", stop)
+        monkeypatch.setattr(cli.time, "sleep", loop_sleep(stop, 0.01))
         assert cli.main([*flags, "--interval", "0.01"]) == 0
     capsys.readouterr()
     assert sorted(path.name for path in squad.iterdir()) == ["ledger.db"]

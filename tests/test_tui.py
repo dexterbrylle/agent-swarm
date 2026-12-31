@@ -2158,7 +2158,9 @@ def test_d5_stop_during_suspend_restore_exits_without_stopping(monkeypatch, fake
     def interrupting_tcsetattr(fd, when, attrs):
         if not fired["tc"]:
             fired["tc"] = True
-            real_kill(os.getpid(), signal.SIGINT)
+            # Aimed at this thread, so it pends behind _leave's mask. A process-wide kill can land on
+            # another thread and reach the handler only after run_tui has checked for it.
+            signal.raise_signal(signal.SIGINT)
 
     monkeypatch.setattr(tui, "_job_control_orphaned", lambda: False)
     monkeypatch.setattr(tui.os, "kill", fake_kill)
@@ -2167,7 +2169,8 @@ def test_d5_stop_during_suspend_restore_exits_without_stopping(monkeypatch, fake
     def driver():
         try:
             _wait_until(lambda: len(out.raw_frames()) >= 1, 2.0, "initial paint")
-            real_kill(os.getpid(), signal.SIGTSTP)
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGTSTP)
+            _wait_until(lambda: fired["tc"], 2.0, "suspend restore")  # an early q would skip the suspend
         finally:
             os.write(write_fd, b"q")
 
@@ -2176,10 +2179,10 @@ def test_d5_stop_during_suspend_restore_exits_without_stopping(monkeypatch, fake
         code = tui.run_tui(squad_dir=".", mission_id=None, interval=5.0, once=False,
                            poll_fn=lambda _: snap, env={"TERM": "xterm-256color"},
                            stdout=out, stdin=_FakeTTYIn(read_fd))
+        _join_driver(thread, errors)  # before the close: its q is still on the way
     finally:
         os.close(read_fd)
         os.close(write_fd)
-    _join_driver(thread, errors)
     assert code == 0
     assert signal.SIGTSTP not in sent, "process sent itself SIGTSTP after a stop arrived during restore"
 

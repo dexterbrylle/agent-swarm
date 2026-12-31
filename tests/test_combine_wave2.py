@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -34,6 +35,8 @@ def _stop_pid(pid: int | None) -> None:
         return
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)  # our own child stays a zombie, "alive" to kill 0, until reaped
         try:
             os.kill(pid, 0)
         except OSError:

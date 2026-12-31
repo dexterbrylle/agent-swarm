@@ -3,7 +3,8 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 UV ?= uv
-PYTEST_FLAGS ?= -q
+# Parallel; capped because more workers slow the subprocess-heavy tests. Serial: make test PYTEST_FLAGS=-q
+PYTEST_FLAGS ?= -q -n auto --maxprocesses=8
 SKILL_NAME := agent-swarm-skill
 SKILL_SRC := $(CURDIR)/skills/$(SKILL_NAME)
 SKILL_DIRS := \
@@ -20,7 +21,7 @@ help: ## Show available targets
 sync: ## Install development dependencies with uv
 	$(UV) sync
 
-test: ## Run the pytest suite
+test: ## Run the pytest suite in parallel (serial: PYTEST_FLAGS=-q)
 	$(UV) run pytest $(PYTEST_FLAGS)
 
 test-v: ## Run the pytest suite with verbose output

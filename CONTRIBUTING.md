@@ -19,6 +19,8 @@ make test
 make check-wheel
 ```
 
+`make test` runs the suite in parallel. Use `make test PYTEST_FLAGS=-q` to run it serially.
+
 The offline demo is available only in a checkout, not in the wheel:
 
 ```sh

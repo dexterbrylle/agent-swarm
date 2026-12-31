@@ -441,7 +441,7 @@ def test_installed_wheel_runs_a_mission_without_the_checkout(wheel_env, tmp_path
     package = subprocess.run(
         [str(root / "venv" / "bin" / "python"), "-c", "import asw; print(asw.__file__)"],
         cwd=project, env=env, capture_output=True, text=True, check=True).stdout.strip()
-    assert "site-packages" in package and not package.startswith(str(REPO))
+    assert "site-packages" in package and not Path(package).is_relative_to(REPO)
 
     flags = ["--mission-id", "m1", "--squad-dir", str(project / ".agent-swarm")]
     held = project / "held"
