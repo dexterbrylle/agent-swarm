@@ -398,6 +398,9 @@ _BARE_NON_STRING = re.compile(
 )
 _BARE_WORD = re.compile(r"[a-z_][a-z_.]*")
 _BARE_CALL = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*\(")
+_ESCAPE = re.compile(r"\\.")
+# Inside a JSON string, a command at the start of a line reads as ``ncurl``: only the decoded string shows ``curl``.
+_ESCAPED_COMMAND = re.compile(r"\\[nrtbf](?:curl|wget)")
 # A quoted key and its quoted string value, as in JSON, a Python dict or a pretty-printed document: any case,
 # ``-`` for ``_``. Only the value is replaced, so the document stays valid. Cheap words first: most text has none.
 _QUOTED_HINT = re.compile(r"(?i)pass|secret|token|key|cred|pwd|pat\b|dsn|connection|database_url|mongo|redis")
@@ -616,16 +619,38 @@ def _literal(separator: str, value: str) -> bool:
 
 def _line_spans(text: str) -> Iterator[tuple[int, int]]:
     """The value of every ``key: value`` or ``key = value`` whose key, any case and with ``-`` for ``_``, names a
-    credential. A reference, a stand-in, a mask, a number, a boolean and a call or a bare word stay."""
-    for m in _LINE_ASSIGNMENT.finditer(text):
+    credential. A reference, a stand-in, a mask, a number, a boolean and a call or a bare word stay.
+
+    In a JSON document a quoted value lies inside one string. Otherwise a string that ends in ``password: `` would
+    pair its closing quote with the next opening one, and replacing what is between would break the document."""
+    whole = None  # whether all of ``text`` is a document, found out when first needed
+    end, document, seen, inside = -1, False, 0, False  # of the line that holds the last quoted value
+    position = 0
+    while m := _LINE_ASSIGNMENT.search(text, position):
+        position = m.end()
         key = _decoded_key(m["key"])
         if _key_kind(key) != "credential":
             continue
         for group in ("dq", "sq"):
             if (value := m[group]) is not None:
-                if (value.strip() and _literal('"', value.strip()) and not _MASK.fullmatch(value.strip())
+                if not (value.strip() and _literal('"', value.strip()) and not _MASK.fullmatch(value.strip())
                         and not _is_identifier_value(key, value)):
-                    yield m.span(group)
+                    break
+                start = m.start(group)
+                if start > end:
+                    if whole is None:
+                        whole = _parsed(text) is not None
+                    seen, inside = text.rfind("\n", 0, start) + 1, False
+                    end = text.find("\n", start)
+                    end = len(text) if end < 0 else end
+                    document = whole or _parsed(text[seen:end]) is not None
+                if document:
+                    inside ^= _ESCAPE.sub("", text[seen:start]).count('"') % 2 == 1
+                    seen = start
+                    if not inside or '"' in _ESCAPE.sub("", value):
+                        position = start  # not a value: what it ran over may still hold one
+                        break
+                yield m.span(group)
                 break
         else:
             value = m["bare"]
@@ -874,7 +899,7 @@ def _credential_item(key: Any, item: Any, secrets: tuple[str, ...], *, keep_iden
 def _alternate_json_escapes(text: str, secrets: tuple[str, ...]) -> bool:
     if "\\" not in text:
         return False
-    return "\\u" in text or "\\/" in text or any(
+    return "\\u" in text or "\\/" in text or _ESCAPED_COMMAND.search(text) is not None or any(
         any(char in secret for char in '\\"\r\n\t\b\f') for secret in secrets)
 
 

@@ -189,6 +189,18 @@ def test_curl_user_without_a_password_is_not_a_secret(command):
     assert not command_has_secret(command)
 
 
+@pytest.mark.parametrize("command", ["curl -u bob:'' https://h", ["curl", "-u", "bob:''"],
+                                     ["curl", '--user=bob:""']])
+def test_curl_empty_password_is_not_a_secret(command):
+    assert not command_has_secret(command)
+
+
+def test_a_json_string_ending_in_a_key_does_not_pair_with_the_next_string():
+    secret = synthetic()
+    text = json.dumps({"a": "password='", "b": f"token={secret}", "c": "'"})
+    assert json.loads(redact_output(text, ())) == {"a": "password='", "b": f"token={REDACTED_SECRET}", "c": "'"}
+
+
 # --- end to end ---------------------------------------------------------------------------------
 
 def config(tmp_path: Path) -> Path:
