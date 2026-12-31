@@ -1324,3 +1324,40 @@ def test_diff_strips_pem_base64_hunk_header(tmp_path, monkeypatch):
     assert hunk["header"].startswith("@@ ") and hunk["header"].endswith(" @@")
     assert all(line["text"] == "[REDACTED_SECRET]" for line in hunk["lines"])
 
+
+def test_worker_tail_is_confined_bounded_and_redacted(tmp_path, monkeypatch):
+    from asw.watch_log import TAIL_BYTES, worker_tail
+
+    token = "a" * 32
+    logs = tmp_path / "mission" / "logs"
+    logs.mkdir(parents=True)
+    path = logs / f"coder-{token}.log"
+    outside = tmp_path / "outside"
+    outside.write_text("private")
+    monkeypatch.setenv("ASW_TEST_SECRET_TOKEN", "never-display-this-secret")
+
+    def read():
+        return worker_tail(tmp_path, "mission", "coder",
+                           {"spawn_token": token, "log_path": str(outside)}, ["hidden/path"])
+
+    path.symlink_to(outside)
+    assert read() == ("Log unavailable.",)
+    path.unlink()
+    path.write_text("x" * TAIL_BYTES + "\n\x1b[31mvisible\x1b[0m\x07\nnever-display-this-secret hidden/path")
+    text = "\n".join(read())
+    assert "visible" in text and len(text) < 100
+    for value in ("private", "never-display-this-secret", "hidden/path", "\x1b", "\x07"):
+        assert value not in text
+
+
+@pytest.mark.parametrize(("line", "expected"), [
+    ('{"item":{"type":"command_execution","command":"pytest -q"}}', "command_execution  pytest -q"),
+    ('{"message":{"role":"assistant","content":[{"text":"Checking tests"}]}}', "assistant  Checking tests"),
+    ('{"type":"result","result":"ok\\u001b[2J"}', "result  ok [2J"),
+    ('{"type":"partial"', '{"type":"partial"'),
+    ("  indented text", "  indented text"),
+])
+def test_preview_line_preserves_unknown_records_and_strips_controls(line, expected):
+    from asw.watch_log import preview_line
+
+    assert preview_line(line) == expected

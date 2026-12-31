@@ -129,60 +129,15 @@ def test_b3_watch_recovers_when_replacement_lacks_shown_mission(tmp_path, remove
     assert "replacement X" in frames[2] and "Unknown mission" not in frames[2]
 
 
-def test_e2_pin_after_recovery_remembers_ignored_current(tmp_path, monkeypatch):
-    squad = tmp_path / "squad"
-    store = LedgerStore.init(squad, clock=lambda: "2026-01-01T00:00:00Z")
-    store.append("a", EventType.MISSION_INIT, {"objective": "old A"})
-    (squad / "current").write_text("a")
-    other = LedgerStore.init(tmp_path / "other", clock=lambda: "2026-01-01T00:00:00Z")
-    other.append("b", EventType.MISSION_INIT, {"objective": "recovered B"})
-
-    from asw import tui
-
-    snaps = []
-
-    def fake_run(**kwargs):
-        poll = kwargs["poll_fn"]
-        snaps.append(poll(None))
-        other.db_path.replace(store.db_path)
-        snaps.append(poll(None))
-        snaps.append(poll("b"))
-        snaps.append(poll(None))
-        store.append("c", EventType.MISSION_INIT, {"objective": "mission C"})
-        (squad / "current").write_text("c")
-        snaps.append(poll(None))
-        return 0
-
-    monkeypatch.setattr(tui, "run_tui", fake_run)
-    assert cli.main(["watch", "--render-tui", "--squad-dir", str(squad), "--interval", "0.01"]) == 0
-    assert snaps[0].mission_id == "a" and "old A" in snaps[0].objective
-    assert snaps[1].mission_id == "b" and "recovered B" in snaps[1].objective
-    assert snaps[2].mission_id == "b" and "recovered B" in snaps[2].objective
-    assert snaps[3].mission_id == "b" and "recovered B" in snaps[3].objective
-    assert "Unknown mission" not in snaps[3].reason
-    assert snaps[4].mission_id == "c" and "mission C" in snaps[4].objective
-
-
-@pytest.mark.parametrize("view", ["plain", "tui"])
 @pytest.mark.parametrize("mode", ["once", "continuous"])
-def test_b4_clean_closed_ledger_reads_create_no_files(tmp_path, capsys, monkeypatch, view, mode):
+def test_b4_clean_closed_ledger_reads_create_no_files(tmp_path, capsys, monkeypatch, mode):
     squad = tmp_path / "squad"
     store = LedgerStore.init(squad, clock=lambda: "2026-01-01T00:00:00Z")
     store.append("m", EventType.MISSION_INIT, {"objective": "read only"})
     before = store.db_path.read_bytes()
-    flags = ["watch", *(["--render-tui"] if view == "tui" else []), "--squad-dir", str(squad)]
+    flags = ["watch", "--squad-dir", str(squad)]
     if mode == "once":
         assert cli.main([*flags, "--once"]) == 0
-    elif view == "tui":
-        from asw import tui
-
-        def fake_run(**kwargs):
-            for _ in range(2):
-                kwargs["poll_fn"](kwargs.get("mission_id"))
-            return 0
-
-        monkeypatch.setattr(tui, "run_tui", fake_run)
-        assert cli.main([*flags, "--interval", "0.01"]) == 0
     else:
         calls = []
 
@@ -329,8 +284,7 @@ def test_d2_keyboard_interrupt_is_not_swallowed_by_retry(tmp_path, monkeypatch):
         store.status_events("m")
 
 
-@pytest.mark.parametrize("view", ["plain", "tui"])
-def test_d7_recovered_mission_stays_until_current_changes(tmp_path, monkeypatch, view):
+def test_d7_recovered_mission_stays_until_current_changes(tmp_path):
     squad = tmp_path / "squad"
     store = LedgerStore.init(squad, clock=lambda: "2026-01-01T00:00:00Z")
     store.append("a", EventType.MISSION_INIT, {"objective": "old A"})
@@ -348,28 +302,7 @@ def test_d7_recovered_mission_stays_until_current_changes(tmp_path, monkeypatch,
     def switch_current():
         (squad / "current").write_text("x")
 
-    steps = [replace, noop, noop, switch_current]
-    if view == "plain":
-        frames = watch(squad, *steps)
-        assert "old A" in frames[0]
-        assert all("newest Y" in frame and "Unknown mission" not in frame for frame in frames[1:4])
-        assert "replacement X" in frames[4] and "newest Y" not in frames[4]
-    else:
-        from asw import tui
-
-        snaps = []
-
-        def fake_run(**kwargs):
-            poll = kwargs["poll_fn"]
-            mission = kwargs.get("mission_id")
-            snaps.append(poll(mission))
-            for step in steps:
-                step()
-                snaps.append(poll(mission))
-            return 0
-
-        monkeypatch.setattr(tui, "run_tui", fake_run)
-        assert cli.main(["watch", "--render-tui", "--squad-dir", str(squad), "--interval", "0.01"]) == 0
-        assert snaps[0].mission_id == "a"
-        assert all(snap.mission_id == "y" and "Unknown mission" not in snap.reason for snap in snaps[1:4])
-        assert snaps[4].mission_id == "x"
+    frames = watch(squad, replace, noop, noop, switch_current)
+    assert "old A" in frames[0]
+    assert all("newest Y" in frame and "Unknown mission" not in frame for frame in frames[1:4])
+    assert "replacement X" in frames[4] and "newest Y" not in frames[4]

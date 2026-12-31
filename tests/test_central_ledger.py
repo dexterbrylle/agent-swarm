@@ -2083,9 +2083,9 @@ class TestMoveLedger:
         target_root = tmp_path / "central"
         env = self._subprocess_env(tmp_path, xdg)
 
-        # Start a real long-running `asw watch --no-render-tui` holding LOCK_SH.
+        # Start a real long-running `asw watch` holding LOCK_SH.
         holder = subprocess.Popen(
-            [sys.executable, "-m", "asw.cli", "watch", "--no-render-tui", "--interval", "5"],
+            [sys.executable, "-m", "asw.cli", "watch", "--interval", "5"],
             cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:

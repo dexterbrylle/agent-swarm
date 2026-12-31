@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from asw import cli, evidence, spawn, tui, web_actions, worker_progress
+from asw import cli, evidence, mission_view, spawn, web_actions, worker_progress
 from asw.fsutil import private_mkdir, write_private_text
 from asw.ownership import exclusive
 from asw.redact import PEM_BEGIN_RE, PEM_END_RE, REDACTED_SECRET, redact_text
@@ -215,21 +215,17 @@ def snapshot(root: Path, mission: str | None, selected: str | None) -> dict:
         if worker.get("state") in ("SPAWNING", "RUNNING"):
             needs_collect_by_worker[id(worker)] = bool(cli._needs_collect(worker, now))
 
-    view = tui.build_snapshot(
+    view = mission_view.build_view(
         state, now, replayed, spellings=spellings, events=events,
         result_path=root / requested / "result.json",
         needs_collect_fn=lambda w, _now: needs_collect_by_worker.get(id(w), False),
         age_seconds_fn=cli._age_seconds,
     )
     result = asdict(view)
-    del result["result_path"]
-    for row, ev in zip(result["events"], events[-200:]):
-        row["timestamp"] = clean(ev.timestamp)
     result["history"] = [clean(mid) for mid in history]
     result["done"] = clean(state.done_predicate)
     result["checks"] = [{"id": clean(c["id"]), "item": clean(c["item"]), "resolved": bool(c.get("resolved"))}
                         for c in state.checklist]
-    result["next_action"] = "Mission finished" if view.mode == "finished" else view.next_action.removeprefix("Next: ")
     start = events[0].timestamp
     result["seconds"] = cli._age_seconds(start, clock_end) or 0
     for row in result["workers"]:

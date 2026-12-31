@@ -2473,116 +2473,14 @@ def render_dashboard(
     return "\n".join(_watch_clip(line, width) for line in lines)
 
 
-def _watch_tui(args: argparse.Namespace) -> int:
-    from asw import tui
-
-    path = Path(args.squad_dir) / DB_NAME
-    identity = previous = store = None
-    spellings: list[str] = []
-    cached_mission = cached_state = cached_replayed = None
-    cached_events: list[LedgerEvent] = []
-    shown_mission: str | None = None
-    ignored_current: str | None = None
-
-    def reset() -> None:
-        nonlocal previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
-        previous = None
-        spellings = []
-        cached_mission = cached_state = cached_replayed = None
-        cached_events = []
-
-    def poll_snapshot(pinned: str | None) -> Any:
-        nonlocal identity, store, previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
-        nonlocal shown_mission, ignored_current
-        rendering = False
-        try:
-            stat = path.stat()
-            stamp = (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
-            if identity != stamp:
-                store = LedgerStore(args.squad_dir)
-                identity = stamp
-                reset()
-            requested, sticky, ignored_current = _watch_selection(
-                pinned, args.squad_dir, shown_mission, ignored_current)
-            if requested is not None and requested != cached_mission:
-                reset()
-            try:
-                events = store.status_events(requested, previous)
-            except ValueError as exc:
-                fallback, ignored_current = _watch_recovery(
-                    requested, pinned, sticky, shown_mission, ignored_current, exc)
-                if not fallback:
-                    raise
-                requested = None
-                reset()
-                events = store.status_events(None, previous)
-            if events:
-                mission_id = events[-1].mission_id
-                if mission_id != cached_mission:
-                    reset()
-                state = mission_state(events)
-                replayed = replayed_claims(events)
-                spellings = held_out_redactions(state, events)
-                previous = (state.mission_id, events[-1].seq)
-                cached_mission, cached_state, cached_replayed, cached_events = (
-                    state.mission_id, state, replayed, events)
-                shown_mission = state.mission_id
-            if cached_state is None:
-                return tui.waiting_snapshot("no mission events")
-            rendering = True
-            result_path = Path(args.squad_dir) / cached_state.mission_id / "result.json"
-            return tui.build_snapshot(
-                cached_state, utc_now(), cached_replayed, spellings=spellings, events=cached_events,
-                result_path=result_path, needs_collect_fn=_needs_collect, age_seconds_fn=_age_seconds,
-            )
-        except (OSError, ValueError, sqlite3.DatabaseError, AttributeError, KeyError, TypeError) as exc:
-            message = str(exc)
-            if isinstance(exc, FileNotFoundError):
-                reason = "no ledger yet"
-            elif message.startswith("Unknown mission:"):
-                reason = "Unknown mission"
-                shown_mission = None
-            elif message == "No mission in this ledger":
-                reason = message
-            elif rendering:
-                secrets = (*sensitive_env_values(), *spellings)
-                reason = one_line(redact_held_out(redact_output(message, secrets), spellings))
-            else:
-                reason = "cannot read ledger"
-            identity = None
-            reset()
-            return tui.waiting_snapshot(reason)
-
-    def read_log(index: int) -> tuple[str, ...]:
-        from asw.watch_log import worker_tail
-
-        state = cached_state
-        roles = sorted(state.workers) if state is not None else []
-        if not 0 <= index < len(roles):
-            return ()
-        # build_snapshot uses this same role order, before display redaction.
-        role = roles[index]
-        details = state.workers[role].get("details") or {}
-        return worker_tail(Path(args.squad_dir), state.mission_id, role, details, spellings)
-
-    return tui.run_tui(
-        log_fn=read_log,
-        squad_dir=args.squad_dir,
-        mission_id=args.mission_id,
-        interval=args.interval,
-        once=args.once,
-        poll_fn=poll_snapshot,
-    )
-
-
 def cmd_watch(args: argparse.Namespace) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise ValueError("--interval must be positive and finite")
     if getattr(args, "web", False):
         from asw.web import serve
 
-        if args.once or args.render_tui is not None:
-            raise ValueError("--web cannot be combined with --once or --[no-]render-tui")
+        if args.once:
+            raise ValueError("--web cannot be combined with --once")
         web_kwargs: dict[str, Any] = {}
         if getattr(args, "project_dir", None):
             web_kwargs["project"] = Path(args.project_dir)
@@ -2592,11 +2490,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
             web_kwargs["auto"] = bool(args.auto)
             web_kwargs["lock_held"] = bool(args.lock_held)
         return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval, **web_kwargs)
-    tui = args.render_tui
-    if tui is None:  # pipes and --once keep the plain text that scripts read
-        tui = not args.once and sys.stdin.isatty() and sys.stdout.isatty()
-    if tui:
-        return _watch_tui(args)
     path = Path(args.squad_dir) / DB_NAME
     identity = previous = None
     spellings: list[str] = []
@@ -5331,8 +5224,6 @@ def _build_parser() -> argparse.ArgumentParser:
     status.add_argument("--watch", action="store_true", help="a live dashboard")
     status.add_argument("--interval", type=float, default=1.0)
     status.add_argument("--once", action="store_true")
-    status.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
-                        help="with --watch, use the animated TUI (default in a terminal)")
     status.add_argument("--write-resume", action="store_true")
     status.add_argument("--full", action="store_true", help="print full text without the default caps")
     status.add_argument("--inline-caps", action="store_true",
@@ -5377,8 +5268,6 @@ def _build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--web", action="store_true", help="serve a local dashboard with swarm launch controls")
     watch.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     watch.add_argument("--lock-held", action="store_true", help=argparse.SUPPRESS)
-    watch.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
-                       help="interactive dashboard (default in a terminal). Use Up/Down to select a worker and Enter for logs")
 
     move = add("move-ledger", cmd_move_ledger, "move the ledger into the central folder", mission="none",
                squad="lenient")
@@ -5568,7 +5457,6 @@ def build_launch_plan(
         "-m",
         "asw.cli",
         "watch",
-        "--render-tui",
         "--squad-dir",
         squad_path,
     ]

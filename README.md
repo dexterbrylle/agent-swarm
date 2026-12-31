@@ -10,7 +10,7 @@ Run parallel coding, investigation, arena, and review missions across Claude Cod
 
 `agent-swarm` runs parallel coding, investigation, arena, and code-review missions across four agent CLIs: Claude Code, Codex, Antigravity, and Pi. The package installs two commands, `agent-swarm` and `asw`. It uses only the Python standard library and SQLite, with no daemons except the optional loopback web dashboard started on `asw start` (which stops when idle).
 
-- **Two commands.** `asw` drives a mission one step at a time and prints JSON. `agent-swarm` starts a lead agent in your terminal and prints the `asw watch` command for a live dashboard. In a terminal the dashboard is an animated TUI; `asw watch --no-render-tui` gives plain text.
+- **Two commands.** `asw` drives a mission one step at a time and prints JSON. `agent-swarm` starts a lead agent in your terminal and prints the `asw watch` command, a live plain-text view of the mission. `asw watch --web` serves the dashboard in your browser.
 - **Zero runtime dependencies.** Python standard library and an append-only SQLite WAL ledger at `.agent-swarm/ledger.db`. No daemons besides the idle-stopping web dashboard.
 - **Herdr is optional.** Headless runs need Python and at least one agent CLI.
 
@@ -94,21 +94,7 @@ For source checkouts, the browser app lives in `web/` and compiles into `src/asw
 
 ## Watch a mission
 
-Run `asw watch` in a terminal. The dashboard shows the objective, next action, gates, worker states and recent events. The **>** marks the worker whose output appears below the table. A gate shown as `BLOCK` in amber is still open while workers run; in red it needs your attention.
-
-| Key | Action |
-| --- | --- |
-| ↑ / ↓ or k / j | Select a worker. In the expanded log, scroll through recent output. |
-| Enter | Expand the selected log or return to the overview. |
-| Tab | Switch to the next worker in either view. |
-| g | Follow the latest output again in the expanded log. |
-| Space | Pause or resume log updates and animation. Mission status keeps updating. |
-| e / m / a | Toggle events, pin the mission, or switch to ASCII icons. |
-| q | Leave the dashboard. Workers keep running. |
-
-The overview extracts messages and commands from common JSON events. Expand the log to read the sanitized records. Watch reads up to 500 nonempty lines from the latest 32 KiB of the selected launch every second by default. Use `asw watch --interval 2` to refresh every two seconds. Output appears as the worker writes it.
-
-Use `NO_COLOR=1 ASW_NO_ANIM=1 asw watch` for a static, color-free layout or `asw watch --once` for a plain text snapshot.
+Run `asw watch` in a terminal for a plain-text view that refreshes in place: next action, objective, gates, latest event and worker states. Use `asw watch --interval 2` to refresh every two seconds (the default is one), or `asw watch --once` for a single snapshot. Ctrl+C leaves the view; workers keep running. Worker output is in the [web dashboard](#start-and-watch-swarms-in-your-browser).
 
 ## Commands
 
