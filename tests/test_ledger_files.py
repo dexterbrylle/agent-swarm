@@ -13,7 +13,7 @@ import pytest
 
 from _isolation import git_ceiling  # noqa: F401
 from asw import store as store_module
-from asw.fsutil import LEDGER_COLUMNS, validate_remediation_scope
+from asw.fsutil import LEDGER_COLUMNS, fix_permissions
 from asw.schema import EventType
 from asw.store import LedgerStore
 
@@ -224,4 +224,4 @@ def test_remediation_recognizes_exactly_the_schema_the_store_writes(ledger):
     finally:
         conn.close()
     assert columns == LEDGER_COLUMNS
-    assert validate_remediation_scope(ledger.squad_dir) == ledger.squad_dir.resolve()
+    assert fix_permissions(ledger.squad_dir)["complete"]

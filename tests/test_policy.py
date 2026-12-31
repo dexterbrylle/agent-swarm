@@ -11,7 +11,6 @@ import pytest
 
 from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
 
-import asw.policy as policy_module
 from asw.policy import (
     assert_cross_vendor,
     build_isolated_env,
@@ -28,15 +27,6 @@ from asw.policy import (
 from asw.schema import EnforcementGrade
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def test_config_fallback_matches_standard_parser(monkeypatch):
-    path = ROOT / "agentswarm.toml"
-    tomllib = pytest.importorskip("tomllib")
-    expected = tomllib.loads(path.read_text(encoding="utf-8"))
-    monkeypatch.setattr(policy_module, "tomllib", None)
-    assert load_config(path) == expected
-    assert expected["domains"]["review"]["read_only"] is True
 
 
 @pytest.mark.parametrize("role", ["lead", "scout", "worker", "challenger", "judge"])
@@ -57,13 +47,12 @@ def test_load_config_uses_bundled_defaults_outside_the_repo(tmp_path, monkeypatc
     assert config["roles"]["worker"]["models"]["pi"]["model"] == "default"
 
 
-def test_two_vendor_panels_parse_with_the_python_310_fallback(tmp_path, monkeypatch):
+def test_two_vendor_panels_parse(tmp_path, monkeypatch):
     (tmp_path / "agentswarm.toml").write_text(
         '[panels]\narena = ["anthropic", "openai"]\ninterrogate = ["openai", "google"]\n',
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(policy_module, "tomllib", None)
     assert load_config()["panels"] == {
         "arena": ["anthropic", "openai"],
         "interrogate": ["openai", "google"],

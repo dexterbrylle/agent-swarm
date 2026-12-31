@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import _make_stub  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, spawn, web, web_actions, web_lead
 from asw.schema import EventType
@@ -54,14 +55,6 @@ def _init_repo(path: Path) -> tuple[Path, str, str]:
     base = _git(path, "rev-parse", "HEAD")
     main = _git(path, "symbolic-ref", "--short", "HEAD")
     return path, base, main
-
-
-def _make_stub(directory: Path, name: str, script: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    stub = directory / name
-    stub.write_text("#!/bin/sh\n" + script)
-    stub.chmod(0o755)
-    return stub
 
 
 def _worker_stub(directory: Path, name: str = "claude") -> Path:

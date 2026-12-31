@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unicodedata
 import webbrowser
 from contextlib import contextmanager, nullcontext, suppress
@@ -36,7 +37,6 @@ from asw.ownership import OwnedDirectory, claimed_directory, exclusive
 from asw.policy import (
     EnvPolicy,
     _canonical_provider as canonical_provider,
-    _load_basic_toml,
     assert_cross_vendor,
     build_shared_prefix,
     build_worker_policy,
@@ -48,7 +48,6 @@ from asw.policy import (
     resolve_harness,
     resolve_role_model,
     strip_vendor_labels,
-    tomllib,
 )
 from asw.projections import publish
 from asw.redact import (
@@ -309,10 +308,6 @@ def user_config_path() -> Path:
     return base / "agent-swarm" / "config.toml"
 
 
-def _parse_toml_text(text: str) -> dict[str, Any]:
-    return tomllib.loads(text) if tomllib is not None else _load_basic_toml(text)
-
-
 def _validate_ledger_root(raw: Any, source: str, *, validate_fs: bool = False) -> Path:
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"ledger_root in {source} must be a non-empty string")
@@ -345,7 +340,7 @@ def _write_ledger_root(cfg_path: Path, root: Path) -> None:
         new_text = new_line
     else:
         existing = cfg_path.read_text(encoding="utf-8")
-        _parse_toml_text(existing)  # never overwrite a malformed config
+        tomllib.loads(existing)  # never overwrite a malformed config
         lines = existing.splitlines(keepends=True)
         table_idx = next(
             (i for i, line in enumerate(lines) if re.match(r"^\s*\[", line)),
@@ -360,7 +355,7 @@ def _write_ledger_root(cfg_path: Path, root: Path) -> None:
         else:
             lines.insert(table_idx, new_line)
         new_text = "".join(lines)
-    parsed = _parse_toml_text(new_text)
+    parsed = tomllib.loads(new_text)
     if parsed.get("ledger_root") != str(root):
         raise ValueError(f"Failed to update ledger_root in {cfg_path}")
     write_private_text(cfg_path, new_text)
@@ -1288,29 +1283,6 @@ def cmd_scrub(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _guarded_result(store: LedgerStore, args: argparse.Namespace) -> tuple[Any, list[str]]:
-    """The worker's result, from ``--result-file`` or from its own output, checked by the guard.
-
-    Tokens and cost are always the host's own observation when the worker's CLI output has
-    any; only a result file with none keeps the file's numbers.
-    """
-    def reject_constant(name: str) -> None:
-        raise ValueError(f"Non-finite number in result file: {name}")
-
-    if args.result_file is None:
-        _, data, _, _ = collect_worker_result(store, args.mission_id, args.role, squad_dir=args.squad_dir)
-    else:
-        data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
-        tokens, cost = host_usage(store, args.mission_id, args.role)
-        if isinstance(data, dict) and (tokens or cost is not None):
-            data = {**data, "tokens_used": tokens, "cost_usd": cost}
-    result, flags = guard_worker_result(data)
-    if result.role != args.role:
-        raise ValueError(f"Result role {result.role!r} does not match role {args.role!r}")
-    redacted_result, _ = redact_data(result)
-    return redacted_result, flags
-
-
 def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
     """Best effort: the outcome is already recorded, and G1 still sees a survivor. Collecting again retries."""
     details = state.workers.get(role, {}).get("details", {})
@@ -1321,12 +1293,6 @@ def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
         return {"herdr_cleanup": herdr.kill_and_remove_terminal(details["terminal_id"], labels=labels)}
     except (herdr.HerdrError, ValueError) as exc:
         return {"herdr_cleanup": {"terminal_id": details["terminal_id"], "error": redact_text(str(exc))}}
-
-
-def _fail_payload(store: LedgerStore, mission_id: str, role: str, reason: str) -> dict[str, Any]:
-    """The failure reason plus any spend the worker's CLI output shows, so failed runs count too."""
-    tokens, cost = host_usage(store, mission_id, role)
-    return {"reason": redact_text(reason), **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost is not None else {})}
 
 
 def _is_managed_base(defaults: Mapping[str, Any], mission_id: str, path: Path) -> bool:
@@ -5411,19 +5377,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # --- agent-swarm launcher ---------------------------------------------------
-
-
-def _runtime_config(cwd: Path) -> dict[str, str]:
-    """``[runtime]`` from agentswarm.toml in ``cwd`` (else the bundled defaults), over defaults.
-
-    Read with ``load_config``, so it also works on Python 3.10, which has no TOML module.
-    """
-    local = Path(cwd) / "agentswarm.toml"
-    try:
-        runtime = load_config(local if local.is_file() else None).get("runtime", {})
-    except (OSError, ValueError):
-        runtime = {}
-    return _launch_runtime(runtime)
 
 
 def _launch_runtime(runtime: dict[str, Any]) -> dict[str, str]:

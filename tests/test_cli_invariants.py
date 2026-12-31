@@ -18,11 +18,12 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import state_of  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
 
 from asw import cli, spawn
 from asw.schema import EventType, to_canonical_json
-from asw.spawn import is_group_alive, mission_state
+from asw.spawn import is_group_alive
 from asw.store import LedgerStore
 from asw.verify import bundle_digest, lock_held_out_bundle
 
@@ -120,10 +121,6 @@ def complete(capsys, flags, tmp_path, role, **kwargs):
     code, out = asw(capsys, "collect", *flags, role, "--result-file", result_file(tmp_path, role, **kwargs))
     assert code == 0, out
     return out
-
-
-def state_of(store):
-    return mission_state(store.events("m1"))
 
 
 def kinds(store):

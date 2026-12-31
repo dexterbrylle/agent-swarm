@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
 from asw import cli, resources, spawn, web_lead
-from asw.evidence import claim_key, evaluate_claims, replayed_claims, superseded_claims
+from asw.evidence import claim_key, evaluate_claims, replayed_claims
 from asw.logfilter import start_filtered
 from asw.ownership import exclusive
 from asw.policy import build_worker_policy, git_helper_env
@@ -34,7 +34,6 @@ from asw.web_lead import (
     LEAD_PROVIDERS,
     _PROJECT_CONTEXT,
     _SQUAD_LINK_CONTEXT,
-    _lead_identity,
     _lead_running,
     _project_dir,
     _read_lead_json,

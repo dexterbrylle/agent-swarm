@@ -34,7 +34,7 @@ def filters(text: str):
         yield f"stream_{size}", (out + sanitizer.finish()).decode().rstrip("\n")
 
 
-@pytest.mark.parametrize("separator", [",", ";", " ", "\n", "\r\n"])
+@pytest.mark.parametrize("separator", [",", ";", " ", "\n", "\r\n", "\v", "\f", "\u00a0", ",\v", ";\f"])
 @pytest.mark.parametrize("first_kind", ["standin", "bearer", "basic"])
 def test_adjacent_authorization_headers_redact_the_second_credential(separator, first_kind):
     second = "ABCD" + "EFGHIJKLMN"
@@ -68,31 +68,6 @@ def test_adjacent_authorization_header_with_basic_second_value():
         assert first not in out, (entry, out)
         assert second not in out, (entry, out)
         assert out.count(REDACTED_SECRET) == 2, (entry, out)
-
-
-@pytest.mark.parametrize("separator", ["\v", "\f", "\u00a0", ",\v", ";\f"])
-@pytest.mark.parametrize("first_kind", ["standin", "bearer", "basic"])
-def test_adjacent_authorization_headers_all_whitespace_separators(separator, first_kind):
-    second = "ABCD" + "EFGHIJKLMN"
-    first = synthetic("R7m")
-    if first_kind == "standin":
-        prefix = "Authorization: Bearer $TOKEN"
-    elif first_kind == "bearer":
-        prefix = f"Authorization: Bearer {first}"
-    else:
-        first = "Ym9i" + "OnB3"
-        prefix = f"Authorization: Basic {first}"
-    text = prefix + separator + f"Proxy-Authorization: Bearer {second}"
-
-    assert command_has_secret(text, env={})
-    for entry, out in filters(text):
-        assert second not in out, (entry, out)
-        assert REDACTED_SECRET in out, (entry, out)
-        assert "Proxy-Authorization: Bearer " in out, (entry, out)
-        if first_kind == "standin":
-            assert "$TOKEN" in out, (entry, out)
-        else:
-            assert first not in out, (entry, out)
 
 
 def test_adjacent_empty_literal_before_bare_identifier_stays_unredacted():

@@ -70,7 +70,7 @@ def parse_iso_instant(value: Any) -> datetime:
             raise ValueError("instant offset must be Z, +HH:MM or +HHMM")
         if int(match.group(2)) > 23 or int(match.group(3)) > 59:
             raise ValueError("instant offset is out of range")
-        # CPython 3.10 accepts only +HH:MM, not the compact +HHMM form.
+        # Rebuilding also drops the one trailing newline OFFSET_RE allows, which fromisoformat rejects.
         text = f"{value[:match.start()]}{match.group(1)}{match.group(2)}:{match.group(3)}"
     parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:

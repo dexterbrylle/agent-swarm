@@ -32,7 +32,6 @@ from asw.logfilter import filter_command, sanitized_tail, start_filtered, termin
 from asw.policy import (
     EnvPolicy,
     HarnessGuardArtifact,
-    PI_READ_ONLY_TOOLS,
     PI_TOOLS,
     WorkerPolicy,
     build_isolated_env,
@@ -1631,12 +1630,6 @@ def _group_leader_start(pid: int | None) -> str | None:
         return info[1] if info and os.getpgid(pid) == pid else None
     except OSError:
         return None
-
-
-def _launch_tokens(events: list[LedgerEvent], role: str | None = None) -> set[str]:
-    return {e.payload["spawn_token"] for e in events
-            if e.event_type is EventType.WORKER_SPAWNING and e.payload.get("spawn_token")
-            and role in (None, e.role)}
 
 
 def _launch_identities(events: list[LedgerEvent], role: str | None = None) -> set[tuple[str, str]]:

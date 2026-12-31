@@ -14,7 +14,7 @@ import pytest
 
 from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
 
-from asw import cli, policy
+from asw import cli
 from asw.store import LedgerStore
 
 REPO = Path(__file__).resolve().parents[1]
@@ -261,13 +261,13 @@ def test_install_skills_refuses_a_source_without_playbooks(tmp_path, capsys, mon
     assert code == 2 and "playbooks/implement.md" in out["message"] and not (tmp_path / "home").exists()
 
 
-# --- no checkout-relative paths; Python 3.10 config -------------------------
+# --- no checkout-relative paths ---------------------------------------------
 
 
 def test_cli_has_no_checkout_relative_lookups_or_pythonpath_injection():
     source = CLI_SOURCE.read_text()
     assert "parents[2]" not in source and "parents[1]" not in source and "parents[0]" not in source
-    assert "PYTHONPATH" not in source and "import tomllib" not in source
+    assert "PYTHONPATH" not in source
 
 
 def test_launcher_runs_watch_with_the_current_interpreter_only(tmp_path):
@@ -357,27 +357,10 @@ def test_spawn_forwards_role_profile_to_worker_policy(tmp_path, capsys, monkeypa
     assert out["spawn"]["harness"] == "agy"
 
 
-def test_runtime_config_reads_the_file_without_tomllib(tmp_path, monkeypatch):
-    monkeypatch.setattr(policy, "tomllib", None)  # what Python 3.10 sees
+def test_launch_plan_reads_the_project_config(tmp_path):
     (tmp_path / "agentswarm.toml").write_text(
         '[runtime]\nherdr_session = "custom"\ndefault_lead = "codex"\nworktree_root = "/x"\n')
-    assert cli._runtime_config(tmp_path) == {"herdr_session": "custom", "default_lead": "codex"}
     assert cli.build_launch_plan(None, None, ".agent-swarm", tmp_path)["lead"] == "codex"
-
-
-def test_runtime_config_falls_back_to_bundled_defaults_and_survives_a_broken_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(policy, "tomllib", None)
-    monkeypatch.chdir(tmp_path)
-    bundled = cli._runtime_config(tmp_path)
-    assert bundled["herdr_session"] and bundled["default_lead"] in cli.LEADS
-    (tmp_path / "agentswarm.toml").write_text("[runtime\nbroken")
-    assert cli._runtime_config(tmp_path) == {"herdr_session": cli.DEFAULT_SESSION, "default_lead": "claude"}
-
-
-def test_the_shipped_config_loads_without_tomllib(monkeypatch):
-    with_tomllib = cli._config(str(REPO / "agentswarm.toml"))
-    monkeypatch.setattr(policy, "tomllib", None)
-    assert cli._config(str(REPO / "agentswarm.toml")) == with_tomllib
 
 
 def test_spawn_needs_no_checkout_or_config_file(tmp_path, capsys, monkeypatch):

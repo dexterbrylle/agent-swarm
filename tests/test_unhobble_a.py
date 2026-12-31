@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import run  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
 
 from asw import cli, herdr, policy, schema, spawn
@@ -74,12 +75,6 @@ def squad(tmp_path, config_path, capsys):
 
 
 # --- CLI helpers (one place to change if command names change) --------------
-
-
-def run(capsys, *argv):
-    code = cli.main([str(a) for a in argv])
-    out = capsys.readouterr().out
-    return code, (json.loads(out) if out.strip() else None)
 
 
 def spawn_cli(capsys, squad_dir, config_path, script, *extra, role="scout"):

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import os
 import re
 import shlex
 import sys
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -18,11 +18,6 @@ from .fsutil import private_mkdir, write_private_text
 from .redact import KNOWN_CREDENTIAL_ENV_VARS, is_proxy_env_name, is_sensitive_env_name, proxy_url_has_credentials
 from .resources import default_config_text, stable_path
 from .schema import EnforcementGrade, to_canonical_json
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    tomllib = None
 
 
 _NATIVE_HARNESSES = {
@@ -60,10 +55,6 @@ _VENDOR_LABEL = re.compile(
     r"mistral|qwen|grok)(?:[-._][\w]+)*(?![^\W_])",
     re.IGNORECASE,
 )
-DESTRUCTIVE_COMMAND_PATTERNS: tuple[str, ...] = (
-    "rm -rf", "git push --force", "git push -f", "git reset --hard",
-    "curl ", "wget ", "mkfs", "dd if=",
-)
 
 
 @dataclass(frozen=True)
@@ -91,38 +82,6 @@ class HarnessGuardArtifact:
     policy_path: Path | None = None
 
 
-def _load_basic_toml(text: str) -> dict[str, Any]:
-    """Read the config's subset of TOML on Python 3.10."""
-    result: dict[str, Any] = {}
-    table = result
-    for number, raw in enumerate(text.splitlines(), 1):
-        line = re.sub(
-            r"""("(?:[^"\\]|\\.)*"|'[^']*')|#.*""",
-            lambda item: item.group(1) or "",
-            raw,
-        ).strip()
-        if not line:
-            continue
-        header = re.fullmatch(r"\[([\w-]+(?:\.[\w-]+)*)\]", line)
-        if header:
-            table = result
-            for part in header[1].split("."):
-                table = table.setdefault(part, {})
-            continue
-        entry = re.fullmatch(r"([\w-]+)\s*=\s*(.+)", line)
-        if not entry or entry[1] in table:
-            raise ValueError(f"Invalid config entry on line {number}")
-        key, value = entry.groups()
-        try:
-            if value in ("true", "false"):
-                table[key] = value == "true"
-            else:
-                table[key] = ast.literal_eval(value)
-        except (SyntaxError, ValueError) as exc:
-            raise ValueError(f"Unsupported config value on line {number}") from exc
-    return result
-
-
 def load_config(config_path: Path | None = None) -> dict[str, Any]:
     """Read a config path, else ``./agentswarm.toml``, else the bundled defaults."""
     if config_path is None:
@@ -130,7 +89,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
         source = local.read_text(encoding="utf-8") if local.is_file() else default_config_text()
     else:
         source = Path(config_path).read_text(encoding="utf-8")
-    return tomllib.loads(source) if tomllib is not None else _load_basic_toml(source)
+    return tomllib.loads(source)
 
 
 def _canonical_provider(provider_family: str) -> str:

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import sandbox  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli
 from asw import spawn as spawn_module
@@ -27,14 +28,6 @@ from asw.spawn import mission_state
 from asw.store import LedgerStore
 
 REPO = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture(autouse=True)
-def sandbox(tmp_path, monkeypatch):
-    for name, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "xdg")):
-        (tmp_path / sub).mkdir()
-        monkeypatch.setenv(name, str(tmp_path / sub))
-    monkeypatch.delenv("HC_TERMINAL_SOCKET", raising=False)
 
 
 @pytest.fixture

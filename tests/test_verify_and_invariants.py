@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import writable_tmp  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
 
 from asw import cli, verify
@@ -61,18 +62,6 @@ def project(root: Path, calc: str = CALC_OK) -> Path:
         "conftest.py": "# runner config\n",
         "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\ntestpaths = ["tests"]\n',
     })
-
-
-@pytest.fixture(autouse=True)
-def writable_tmp(tmp_path):
-    """Locked bundles are read-only; restore permissions so pytest can clean up."""
-    yield
-    for directory, _, names in os.walk(tmp_path):
-        os.chmod(directory, 0o755)
-        for name in names:
-            path = Path(directory) / name
-            if not path.is_symlink():
-                path.chmod(0o644)
 
 
 @pytest.fixture

@@ -245,15 +245,6 @@ def read_terminal(
     return text
 
 
-def label_terminal(
-    terminal_id: str, labels: Mapping[str, str], *, runner: Runner | None = None
-) -> dict[str, Any]:
-    if not labels or any(not key or "=" in key or key.startswith("-") for key in labels):
-        raise ValueError(f"Invalid labels: {dict(labels)!r}")
-    pairs = [f"{key}={value}" for key, value in labels.items()]
-    return _terminal_object(_call(["label", _address(terminal_id), *pairs, "--json"], runner))
-
-
 def launch_labels(mission_id: str, role: str, spawn_token: str) -> dict[str, str]:
     """The labels that tie a terminal to one launch. An address alone does not: herdr may give it out again."""
     return {"asw.mission": mission_id, "asw.role": role, "asw.token": spawn_token}

@@ -391,13 +391,6 @@ def _roots_for(squad_dir: Path | str) -> list[tuple[str, Path]]:
     return roots
 
 
-def validate_remediation_scope(squad_dir: Path | str) -> Path:
-    """Prove that ``squad_dir`` is a ledger directory; its resolved path. Raises ``ValueError``, changes nothing."""
-    target = _open_target("ledger", Path(squad_dir))
-    os.close(target.fd)
-    return target.path
-
-
 class _Walk:
     """Visits ledger-owned entries through descriptors, recording and optionally removing group/other bits.
 
