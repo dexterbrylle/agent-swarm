@@ -672,10 +672,14 @@ class TestMoveLedger:
 
         def verify_with_waiting_writer(source, staging, regular_hashes, symlinks, *, src_conn=None):
             env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+            # Simulate an older asw / raw SQLite writer that does not take the project flock.
+            writer_code = (
+                "import sys; from asw.schema import EventType; from asw.store import LedgerStore; "
+                f"LedgerStore({str(source)!r}).append('m1', EventType.DECISION, "
+                "{'role': 'lead', 'what': 'late-race', 'why': 'should-be-blocked', 'evidence': '', 'result': 'aborted'})"
+            )
             proc = subprocess.Popen(
-                [sys.executable, "-m", "asw.cli", "decide", "--squad-dir", str(source),
-                 "--mission-id", "m1", "--role", "lead", "--what", "late-race",
-                 "--why", "should-be-blocked", "--evidence", "", "--result", "aborted"],
+                [sys.executable, "-c", writer_code],
                 cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             writer_proc.append(proc)
@@ -785,7 +789,9 @@ class TestMoveLedger:
         os.symlink(target.resolve(), squad)
 
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root), "--dry-run")
-        assert code != 0 and "without --dry-run" in out["message"]
+        assert code == 0 and out["already_moved"] is True
+        assert str(squad) in out["message"] and str(target.resolve()) in out["message"] and str(backup) in out["message"]
+        assert "git exclude" in out["message"] and "ledger_root" in out["message"]
 
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
         assert code == 0 and out["recovered"] is True and out["moved"] is False
@@ -794,6 +800,66 @@ class TestMoveLedger:
         assert "/.agent-swarm" in exclude_lines
         assert "/.agent-swarm.before-move" in exclude_lines
         assert cli.read_ledger_root() == target_root.resolve()
+
+    def test_search_squad_dir_stops_at_before_move_outside_git(self, tmp_path, monkeypatch, capsys):
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+        parent = tmp_path / "parent"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        # Parent has a real ledger; child has only .agent-swarm.before-move (no .git anywhere).
+        monkeypatch.chdir(parent)
+        code, _ = _run_asw(capsys, "start", "Parent mission", "--done", "done")
+        assert code == 0
+        parent_events_before = LedgerStore(parent / ".agent-swarm").events(
+            (parent / ".agent-swarm" / "current").read_text(encoding="utf-8").strip()
+        )
+        (child / ".agent-swarm.before-move").mkdir()
+        monkeypatch.chdir(child)
+        assert cli._search_squad_dir(None) == (None, (child / ".agent-swarm").resolve())
+        code, out = _run_asw(capsys, "start", "Child mission", "--done", "done")
+        assert code != 0 and "Incomplete move detected:" in out["message"]
+        mission_id = (parent / ".agent-swarm" / "current").read_text(encoding="utf-8").strip()
+        assert len(LedgerStore(parent / ".agent-swarm").events(mission_id)) == len(parent_events_before)
+        target_root = tmp_path / "central"
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and str(child / ".agent-swarm") in out["message"]
+        assert (parent / ".agent-swarm").is_dir() and not (parent / ".agent-swarm").is_symlink()
+
+    def test_move_ledger_dry_run_after_completed_move_and_missing_metadata(self, tmp_path, monkeypatch, capsys):
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = (target_root / "proj").resolve()
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["moved"] is True
+
+        # Completed move: dry-run exits 0, names source, target, backup, and reports nothing pending.
+        for args in (("move-ledger", "--dry-run"), ("move-ledger", "--to", str(target_root), "--dry-run")):
+            code, dry = _run_asw(capsys, *args)
+            assert code == 0 and dry["already_moved"] is True and dry["pending"] == []
+            assert "Incomplete move detected" not in dry["message"]
+            assert "already moved" in dry["message"].lower()
+            assert str(squad) in dry["message"] and str(target) in dry["message"] and str(backup) in dry["message"]
+
+        # Only git exclude missing -> exits 0 and says rerun completes git exclude.
+        exclude = _git_exclude_path(repo)
+        saved_exclude = exclude.read_text(encoding="utf-8")
+        exclude.write_text("", encoding="utf-8")
+        code, dry = _run_asw(capsys, "move-ledger", "--dry-run")
+        assert code == 0 and dry["pending"] == ["git exclude"]
+        assert "git exclude" in dry["message"] and "complete" in dry["message"].lower()
+        exclude.write_text(saved_exclude, encoding="utf-8")
+
+        # Only saved ledger_root missing -> exits 0 and says rerun completes saved ledger_root.
+        cfg = xdg / "agent-swarm" / "config.toml"
+        cfg.unlink()
+        code, dry = _run_asw(capsys, "move-ledger", "--to", str(target_root), "--dry-run")
+        assert code == 0 and dry["pending"] == ["saved ledger_root"]
+        assert "ledger_root" in dry["message"] and "complete" in dry["message"].lower()
 
     def test_dashboard_new_central_project_and_symlink_project(self, tmp_path, monkeypatch):
         import urllib.request
@@ -1294,18 +1360,28 @@ class TestMoveLedger:
         backup = repo / ".agent-swarm.before-move"
         target = target_root / "proj"
 
-        # Case 1: backup holds every event central holds (central is a strict prefix of backup) -> advise mv.
+        # Case 1: central is a strict prefix of backup -> rerun now finishes the move and keeps outdated copy.
         target.mkdir(parents=True)
         cli._copy_ledger_tree(squad, target, str(repo))
         LedgerStore(squad).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "only-in-backup"}})
         squad.rename(backup)
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
-        assert code != 0
-        assert "mv " in out["message"]
-        assert f"DROP TRIGGER IF EXISTS {cli.MOVED_TRIGGER_NAME}" in out["message"]
+        assert code == 0 and out["recovered"] is True
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
+        outdated = Path(out["outdated"])
+        assert outdated.is_dir() and outdated.name == "proj.outdated"
+        assert len(cli._read_snapshot_events(target)) == len(cli._read_snapshot_events(backup))
 
         # Case 2: diverged histories -> name both, say both hold events the other lacks, NO command.
+        squad.unlink()
         LedgerStore(target).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "only-in-central"}})
+        # Ensure backup also has a distinct event after the common prefix.
+        conn = sqlite3.connect(str(backup / DB_NAME), isolation_level=None)
+        try:
+            conn.execute(f"DROP TRIGGER IF EXISTS {cli.MOVED_TRIGGER_NAME}")
+        finally:
+            conn.close()
+        LedgerStore(backup).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "only-in-backup-2"}})
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
         assert code != 0
         msg = out["message"]
@@ -1319,6 +1395,203 @@ class TestMoveLedger:
         code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
         assert code != 0
         assert "mv " not in out["message"] and "DROP TRIGGER" not in out["message"]
+
+    def test_move_ledger_stray_folder(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+
+        target.mkdir(parents=True)
+        cli._copy_ledger_tree(squad, target, str(repo))
+        squad.rename(backup)
+        # Late command recreates .agent-swarm without ledger.db.
+        lock_file = squad / "m1" / ".projections.lock"
+        lock_file.parent.mkdir(parents=True)
+        lock_file.write_text("late\n", encoding="utf-8")
+
+        # Commands that would create a ledger refuse with the same message as a missing link.
+        code, out = _run_asw(capsys, "start", "New mission", "--done", "done")
+        assert code != 0
+        assert out["message"] == (
+            f"Incomplete move detected: {squad} is missing and {backup} exists; "
+            "rerun `asw move-ledger --to ROOT` instead of starting a new ledger"
+        )
+        assert not (squad / DB_NAME).exists()
+
+        # dry-run refuses without moving the stray folder.
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root), "--dry-run")
+        assert code != 0 and "without --dry-run" in out["message"]
+        assert squad.is_dir() and not squad.is_symlink()
+
+        # Real rerun moves the stray folder to .agent-swarm.stray, names it, keeps contents, and recovers.
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["recovered"] is True
+        stray1 = repo / ".agent-swarm.stray"
+        assert Path(out["stray"]) == stray1
+        assert stray1.is_dir() and (stray1 / "m1" / ".projections.lock").read_text(encoding="utf-8") == "late\n"
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
+
+        # Second stray folder gets .agent-swarm.stray-2.
+        squad.unlink()
+        (squad / "m1" / ".projections.lock").parent.mkdir(parents=True)
+        (squad / "m1" / ".projections.lock").write_text("late-2\n", encoding="utf-8")
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["recovered"] is True
+        stray2 = repo / ".agent-swarm.stray-2"
+        assert Path(out["stray"]) == stray2
+        assert (stray1 / "m1" / ".projections.lock").read_text(encoding="utf-8") == "late\n"
+        assert (stray2 / "m1" / ".projections.lock").read_text(encoding="utf-8") == "late-2\n"
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
+
+        # If .agent-swarm DOES hold a ledger.db beside .before-move, refuse as today.
+        squad.unlink()
+        LedgerStore.init(squad).append("m2", EventType.MISSION_INIT)
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "Backup path already exists" in out["message"]
+        assert squad.is_dir() and not squad.is_symlink() and (squad / DB_NAME).is_file()
+
+    def test_move_ledger_outdated_copy(self, tmp_path, monkeypatch, capsys):
+        import shutil
+
+        for sub in ("s2", "s2-ahead", "s3", "s3-link", "s3-mid"):
+            (tmp_path / sub).mkdir()
+        # State 2: source still in place, central copy is a strict prefix of source.
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path / "s2", monkeypatch, capsys)
+        target_root = tmp_path / "s2" / "central"
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = target_root / "proj"
+        target.mkdir(parents=True)
+        cli._copy_ledger_tree(squad, target, str(repo))
+        old_count = len(cli._read_snapshot_events(target))
+        LedgerStore(squad).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "s2-new"}})
+        new_count = len(cli._read_snapshot_events(squad))
+        assert new_count == old_count + 1
+
+        # Verify both paths call the shared _copy_verify_publish helper.
+        called_helpers: list[str] = []
+        real_cvp = cli._copy_verify_publish
+
+        def spy_cvp(*a, **kw):
+            called_helpers.append("cvp")
+            return real_cvp(*a, **kw)
+
+        with patch.object(cli, "_copy_verify_publish", side_effect=spy_cvp):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["moved"] is True
+        assert called_helpers == ["cvp"]
+        outdated1 = target_root / "proj.outdated"
+        assert Path(out["outdated"]) == outdated1
+        assert outdated1.is_dir() and len(cli._read_snapshot_events(outdated1)) == old_count
+        assert len(cli._read_snapshot_events(target)) == new_count
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
+
+        # State 2 negative: central holds an event source lacks -> refuse and change nothing.
+        repo2, _xdg2 = self._setup_repo_with_ledger(tmp_path / "s2-ahead", monkeypatch, capsys)
+        root2 = tmp_path / "s2-ahead" / "central"
+        squad2, target2 = repo2 / ".agent-swarm", root2 / "proj"
+        target2.mkdir(parents=True)
+        cli._copy_ledger_tree(squad2, target2, str(repo2))
+        LedgerStore(target2).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "only-central"}})
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(root2))
+        assert code != 0 and "event rows differ" in out["message"].lower()
+        assert not (root2 / "proj.outdated").exists()
+        assert squad2.is_dir() and not squad2.is_symlink()
+
+        # State 3: source already renamed, central copy is a strict prefix of backup.
+        repo3, _xdg3 = self._setup_repo_with_ledger(tmp_path / "s3", monkeypatch, capsys)
+        root3 = tmp_path / "s3" / "central"
+        squad3, backup3, target3 = repo3 / ".agent-swarm", repo3 / ".agent-swarm.before-move", root3 / "proj"
+        target3.mkdir(parents=True)
+        cli._copy_ledger_tree(squad3, target3, str(repo3))
+        old3 = len(cli._read_snapshot_events(target3))
+        LedgerStore(squad3).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "s3-new"}})
+        new3 = len(cli._read_snapshot_events(squad3))
+        squad3.rename(backup3)
+
+        # Verify write lock held during recopy AND trigger committed before symlink AND shared helper called.
+        lock_blocked: list[bool] = []
+        trigger_before_symlink: list[bool] = []
+        real_symlink = os.symlink
+
+        def spy_cvp3(src, tr, tgt, rk, conn, **kw):
+            called_helpers.append("cvp3")
+            probe = sqlite3.connect(str(backup3 / DB_NAME), timeout=0, isolation_level=None)
+            try:
+                try:
+                    probe.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError:
+                    lock_blocked.append(True)
+                else:
+                    probe.execute("ROLLBACK")
+                    lock_blocked.append(False)
+            finally:
+                probe.close()
+            return real_cvp(src, tr, tgt, rk, conn, **kw)
+
+        def spy_symlink3(src, dst):
+            conn = sqlite3.connect(f"file:{backup3 / DB_NAME}?mode=ro", uri=True)
+            try:
+                triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")]
+            finally:
+                conn.close()
+            trigger_before_symlink.append(cli.MOVED_TRIGGER_NAME in triggers)
+            return real_symlink(src, dst)
+
+        with patch.object(cli, "_copy_verify_publish", side_effect=spy_cvp3), \
+             patch.object(cli.os, "symlink", side_effect=spy_symlink3):
+            code, out = _run_asw(capsys, "move-ledger", "--to", str(root3))
+        assert code == 0 and out["recovered"] is True
+        assert called_helpers == ["cvp", "cvp3"]
+        assert lock_blocked == [True]
+        assert trigger_before_symlink == [True]
+        outdated3 = root3 / "proj.outdated"
+        assert Path(out["outdated"]) == outdated3
+        assert outdated3.is_dir() and len(cli._read_snapshot_events(outdated3)) == old3
+        assert len(cli._read_snapshot_events(target3)) == new3
+        assert squad3.is_symlink() and squad3.resolve() == target3.resolve()
+
+        # State 3 negative: symlink points to central copy -> refuse and change nothing.
+        repo4, _xdg4 = self._setup_repo_with_ledger(tmp_path / "s3-link", monkeypatch, capsys)
+        root4 = tmp_path / "s3-link" / "central"
+        squad4, backup4, target4 = repo4 / ".agent-swarm", repo4 / ".agent-swarm.before-move", root4 / "proj"
+        target4.mkdir(parents=True)
+        cli._copy_ledger_tree(squad4, target4, str(repo4))
+        LedgerStore(squad4).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "s4-new"}})
+        squad4.rename(backup4)
+        os.symlink(target4.resolve(), squad4)
+        with pytest.raises(ValueError, match="symlink"):
+            cli._recover_interrupted_move(squad4, backup4, root4, False)
+        assert not (root4 / "proj.outdated").exists()
+        assert squad4.is_symlink() and squad4.resolve() == target4.resolve()
+
+        # State 3 interrupted right after renaming target -> target.outdated (target missing): rerun finishes.
+        repo5, _xdg5 = self._setup_repo_with_ledger(tmp_path / "s3-mid", monkeypatch, capsys)
+        root5 = tmp_path / "s3-mid" / "central"
+        squad5, backup5, target5 = repo5 / ".agent-swarm", repo5 / ".agent-swarm.before-move", root5 / "proj"
+        outdated5 = root5 / "proj.outdated"
+        outdated5.mkdir(parents=True)
+        cli._copy_ledger_tree(squad5, outdated5, str(repo5))
+        LedgerStore(squad5).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": "s5-new"}})
+        new5 = len(cli._read_snapshot_events(squad5))
+        squad5.rename(backup5)
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(root5))
+        assert code == 0 and out["recovered"] is True
+        assert Path(out["outdated"]) == outdated5 and outdated5.is_dir()
+        assert squad5.is_symlink() and squad5.resolve() == target5.resolve()
+        assert len(cli._read_snapshot_events(target5)) == new5
+
+        # Naming collision: second outdated copy becomes proj.outdated-2.
+        squad5.unlink()
+        shutil.rmtree(target5)
+        target5.mkdir()
+        cli._copy_ledger_tree(outdated5, target5, str(repo5))
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(root5))
+        assert code == 0 and out["recovered"] is True
+        assert Path(out["outdated"]) == root5 / "proj.outdated-2"
+        assert outdated5.is_dir() and (root5 / "proj.outdated-2").is_dir()
 
     def test_move_ledger_concurrent_recoveries_succeed(self, tmp_path, monkeypatch, capsys):
         repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
@@ -1415,9 +1688,30 @@ class TestMoveLedger:
             "squad, backup, target = repo / '.agent-swarm', repo / '.agent-swarm.before-move', root / repo.name\n"
             "def boom():\n"
             "    os.kill(os.getpid(), signal.SIGKILL)\n"
-            "if step == 'mkdtemp':\n"
+            "if step == 'rename_stray':\n"
+            "    orig = os.rename\n"
+            "    def w(s, d):\n"
+            "        res = orig(s, d)\n"
+            "        if Path(s) == squad and Path(d).name.startswith(squad.name + '.stray'):\n"
+            "            boom()\n"
+            "        return res\n"
+            "    cli.os.rename = w\n"
+            "elif step == 'rename_outdated':\n"
+            "    orig = os.rename\n"
+            "    def w(s, d):\n"
+            "        res = orig(s, d)\n"
+            "        if Path(s) == target and Path(d).name.startswith(target.name + '.outdated'):\n"
+            "            boom()\n"
+            "        return res\n"
+            "    cli.os.rename = w\n"
+            "elif step == 'mkdtemp':\n"
             "    orig = tempfile.mkdtemp\n"
-            "    tempfile.mkdtemp = lambda *a, **kw: (res := orig(*a, **kw), boom())[0]\n"
+            "    def w_mk(*a, **kw):\n"
+            "        res = orig(*a, **kw)\n"
+            "        if kw.get('prefix', '').endswith('.move-'):\n"
+            "            boom()\n"
+            "        return res\n"
+            "    tempfile.mkdtemp = w_mk\n"
             "elif step == 'copy_tree':\n"
             "    orig = cli._copy_ledger_tree\n"
             "    cli._copy_ledger_tree = lambda *a, **kw: (res := orig(*a, **kw), boom())[0]\n"
@@ -1465,7 +1759,12 @@ class TestMoveLedger:
             "))\n"
         )
 
-        def _check_invariants(repo: Path, target_root: Path, step: str, mode: str) -> None:
+        def _check_invariants(
+            repo: Path, target_root: Path, step: str, mode: str,
+            *, want_rows: list[tuple] = expected_rows,
+            expect_stray: bool = False,
+            expect_outdated: bool = False,
+        ) -> None:
             squad = repo / ".agent-swarm"
             backup = repo / ".agent-swarm.before-move"
             target = target_root / repo.name
@@ -1475,13 +1774,18 @@ class TestMoveLedger:
             for d in real_dirs:
                 if (d / DB_NAME).is_file() and (d / marker_rel).is_file():
                     if (d / marker_rel).read_text(encoding="utf-8") == "must-survive\n":
-                        if cli._read_snapshot_events(d)[:len(expected_rows)] == expected_rows:
+                        if cli._read_snapshot_events(d)[:len(want_rows)] == want_rows:
                             complete += 1
             assert complete >= 1, f"{step}/{mode}: no complete copy preserved"
 
+            if expect_stray:
+                assert (repo / ".agent-swarm.stray").is_dir(), f"{step}/{mode}: stray deleted"
+            if expect_outdated:
+                assert (target_root / f"{repo.name}.outdated").is_dir(), f"{step}/{mode}: outdated deleted"
+
             # At most one copy accepts an insert through the normal project path.
             accepting = 0
-            if os.path.lexists(squad) and squad.is_dir():
+            if os.path.lexists(squad) and squad.is_dir() and (squad / DB_NAME).is_file():
                 accepting = 1
             assert accepting <= 1
             if squad.is_symlink() and backup.is_dir():
@@ -1497,7 +1801,11 @@ class TestMoveLedger:
             assert code == 0, f"{step}/{mode}: retry failed: {out}"
             assert squad.is_symlink() and squad.resolve() == target.resolve()
             assert (squad / marker_rel).read_text(encoding="utf-8") == "must-survive\n"
-            assert cli._read_snapshot_events(squad)[:len(expected_rows)] == expected_rows
+            assert cli._read_snapshot_events(squad)[:len(want_rows)] == want_rows
+            if expect_stray:
+                assert (repo / ".agent-swarm.stray").is_dir()
+            if expect_outdated:
+                assert (target_root / f"{repo.name}.outdated").is_dir()
             code, _ = _run_asw(
                 capsys, "decide", "--mission-id", "m1", "--role", "lead",
                 "--what", f"after-{step}-{mode}", "--why", "ok", "--evidence", "", "--result", "ok",
@@ -1518,25 +1826,7 @@ class TestMoveLedger:
             monkeypatch.chdir(repo)
             return repo, target_root, home, xdg
 
-        # Pass 1: SIGKILL right after each action in a child process.
-        for step in MOVE_STEPS:
-            repo, target_root, home, xdg = _setup_case(f"kill-{step}")
-            env = {
-                **os.environ,
-                "PYTHONPATH": src_pythonpath,
-                "HOME": str(home),
-                "XDG_CONFIG_HOME": str(xdg),
-                "STEP": step,
-                "REPO": str(repo),
-                "ROOT": str(target_root),
-            }
-            proc = subprocess.run([sys.executable, "-c", child_script], cwd=repo, env=env, timeout=10)
-            assert proc.returncode == -signal.SIGKILL, f"{step}: expected SIGKILL, got {proc.returncode}"
-            _check_invariants(repo, target_root, step, "kill")
-
-        # Pass 2: KeyboardInterrupt right after each action in-process.
-        for step in MOVE_STEPS:
-            repo, target_root, _home, _xdg = _setup_case(f"int-{step}")
+        def _run_interrupt_step(step: str, repo: Path, target_root: Path):
             squad = repo / ".agent-swarm"
             backup = repo / ".agent-swarm.before-move"
             target = target_root / repo.name
@@ -1548,10 +1838,31 @@ class TestMoveLedger:
                 squad_dir=str(squad), squad_dir_explicit=False, to=str(target_root), dry_run=False,
             )
             with pytest.raises(KeyboardInterrupt) as exc_info:
-                if step == "mkdtemp":
+                if step == "rename_stray":
+                    real = os.rename
+                    def w_st(s, d, _r=real, _b=_raise, _sq=squad):
+                        res = _r(s, d)
+                        if Path(s) == _sq and Path(d).name.startswith(_sq.name + ".stray"):
+                            _b()
+                        return res
+                    with patch.object(cli.os, "rename", side_effect=w_st):
+                        cli.cmd_move_ledger(ns)
+                elif step == "rename_outdated":
+                    real = os.rename
+                    def w_od(s, d, _r=real, _b=_raise, _t=target):
+                        res = _r(s, d)
+                        if Path(s) == _t and Path(d).name.startswith(_t.name + ".outdated"):
+                            _b()
+                        return res
+                    with patch.object(cli.os, "rename", side_effect=w_od):
+                        cli.cmd_move_ledger(ns)
+                elif step == "mkdtemp":
                     real = tempfile.mkdtemp
                     def w_mk(*a, _r=real, _b=_raise, **kw):
-                        res = _r(*a, **kw); _b(); return res
+                        res = _r(*a, **kw)
+                        if kw.get("prefix", "").endswith(".move-"):
+                            _b()
+                        return res
                     with patch.object(cli.tempfile, "mkdtemp", side_effect=w_mk):
                         cli.cmd_move_ledger(ns)
                 elif step == "copy_tree":
@@ -1614,7 +1925,31 @@ class TestMoveLedger:
                         res = _r(*a, **kw); _b(); return res
                     with patch.object(cli, "_write_ledger_root", side_effect=w_wr):
                         cli.cmd_move_ledger(ns)
-            msg = str(exc_info.value)
+            return str(exc_info.value)
+
+        # Pass 1: SIGKILL right after each action in a child process (first move).
+        for step in MOVE_STEPS:
+            repo, target_root, home, xdg = _setup_case(f"kill-{step}")
+            env = {
+                **os.environ,
+                "PYTHONPATH": src_pythonpath,
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(xdg),
+                "STEP": step,
+                "REPO": str(repo),
+                "ROOT": str(target_root),
+            }
+            proc = subprocess.run([sys.executable, "-c", child_script], cwd=repo, env=env, timeout=10)
+            assert proc.returncode == -signal.SIGKILL, f"{step}: expected SIGKILL, got {proc.returncode}"
+            _check_invariants(repo, target_root, step, "kill")
+
+        # Pass 2: KeyboardInterrupt right after each action in-process (first move).
+        for step in MOVE_STEPS:
+            repo, target_root, _home, _xdg = _setup_case(f"int-{step}")
+            squad = repo / ".agent-swarm"
+            backup = repo / ".agent-swarm.before-move"
+            target = target_root / repo.name
+            msg = _run_interrupt_step(step, repo, target_root)
             assert f"interrupt after {step}" in msg
             if step in POST_RENAME_STEPS:
                 assert "asw move-ledger --to ROOT" in msg
@@ -1624,4 +1959,374 @@ class TestMoveLedger:
                 assert not os.path.lexists(backup)
                 assert not os.path.lexists(target)
             _check_invariants(repo, target_root, step, "interrupt")
+
+        # Pass 3: New recovery paths (state 2 outdated, state 3 outdated + stray folder).
+        STATE2_STEPS = ("rename_outdated", *MOVE_STEPS)
+        STATE3_STRAY_STEPS = (
+            "rename_stray", "rename_outdated", "mkdtemp", "copy_tree", "rename_target",
+            "add_trigger", "commit", "symlink", "git_exclude", "write_ledger_root",
+        )
+
+        def _prepare_scenario(repo: Path, target_root: Path, scenario: str) -> list[tuple]:
+            squad = repo / ".agent-swarm"
+            backup = repo / ".agent-swarm.before-move"
+            target = target_root / repo.name
+            target.mkdir(parents=True)
+            cli._copy_ledger_tree(squad, target, str(repo))
+            LedgerStore(squad).append("m1", EventType.MISSION_PLAN, {"defaults": {"extra": scenario}})
+            rows = cli._read_snapshot_events(squad)
+            if scenario == "state3-stray":
+                squad.rename(backup)
+                lock = squad / "m1" / ".projections.lock"
+                lock.parent.mkdir(parents=True)
+                lock.write_text("late\n", encoding="utf-8")
+            return rows
+
+        for scenario, steps in (("state2", STATE2_STEPS), ("state3-stray", STATE3_STRAY_STEPS)):
+            for mode in ("kill", "interrupt"):
+                for step in steps:
+                    repo, target_root, home, xdg = _setup_case(f"{scenario}-{mode}-{step}")
+                    want_rows = _prepare_scenario(repo, target_root, scenario)
+                    if mode == "kill":
+                        env = {
+                            **os.environ,
+                            "PYTHONPATH": src_pythonpath,
+                            "HOME": str(home),
+                            "XDG_CONFIG_HOME": str(xdg),
+                            "STEP": step,
+                            "REPO": str(repo),
+                            "ROOT": str(target_root),
+                        }
+                        proc = subprocess.run([sys.executable, "-c", child_script], cwd=repo, env=env, timeout=10)
+                        assert proc.returncode == -signal.SIGKILL, f"{scenario}/{step}: expected SIGKILL, got {proc.returncode}"
+                    else:
+                        msg = _run_interrupt_step(step, repo, target_root)
+                        assert f"interrupt after {step}" in msg
+                    expect_stray = scenario == "state3-stray"
+                    expect_outdated = steps.index(step) >= steps.index("rename_outdated")
+                    _check_invariants(
+                        repo, target_root, f"{scenario}-{step}", mode,
+                        want_rows=want_rows, expect_stray=expect_stray, expect_outdated=expect_outdated,
+                    )
+
+    def _subprocess_env(self, tmp_path: Path, xdg: Path) -> dict[str, str]:
+        return {
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+            "HOME": str(tmp_path / "home"),
+            "XDG_CONFIG_HOME": str(xdg),
+        }
+
+    def test_move_lock_waits_for_move_and_times_out_naming_move(self, tmp_path, monkeypatch, capsys):
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        env = self._subprocess_env(tmp_path, xdg)
+
+        # Hold LOCK_EX on the repo directory in a child process to simulate a running move-ledger.
+        dir_fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = set(repo.iterdir())
+
+            # Command times out waiting for the running move (with shortened wait) and names move-ledger.
+            timeout_script = (
+                "import sys; from asw import cli; "
+                "cli._COMMAND_LOCK_WAIT_S = 0.2; "
+                "raise SystemExit(cli.main(['status']))"
+            )
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                [sys.executable, "-c", timeout_script],
+                cwd=repo, env=env, capture_output=True, text=True, timeout=3,
+            )
+            elapsed = time.monotonic() - t0
+            assert proc.returncode != 0
+            msg = json.loads(proc.stdout)["message"]
+            assert "move-ledger" in msg
+            assert 0.15 <= elapsed < 2.5
+
+            # Command waits for move lock to release, then re-looks for the ledger and succeeds.
+            wait_script = (
+                "import sys; from asw import cli; "
+                "cli._COMMAND_LOCK_WAIT_S = 2.0; "
+                "raise SystemExit(cli.main(['status']))"
+            )
+            waiter = subprocess.Popen(
+                [sys.executable, "-c", wait_script],
+                cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.25)
+            assert waiter.poll() is None, "status did not wait for the exclusive move lock"
+            # No lock file was created in the repository folder.
+            assert set(repo.iterdir()) == before
+
+            # Simulate move publishing central target and linking .agent-swarm before releasing lock.
+            central = target_root / "proj"
+            central.mkdir(parents=True)
+            cli._copy_ledger_tree(repo / ".agent-swarm", central, str(repo))
+            (repo / ".agent-swarm").rename(repo / ".agent-swarm.before-move")
+            os.symlink(central.resolve(), repo / ".agent-swarm")
+            os.close(dir_fd)
+            dir_fd = -1
+
+            out, err = waiter.communicate(timeout=3)
+            assert waiter.returncode == 0, f"waiter failed: {out} {err}"
+            data = json.loads(out)
+            assert data["mission_id"] == "m1"
+        finally:
+            if dir_fd >= 0:
+                os.close(dir_fd)
+
+    def test_move_lock_refuses_while_command_runs_and_dry_run_shared(self, tmp_path, monkeypatch, capsys):
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        env = self._subprocess_env(tmp_path, xdg)
+
+        # Start a real long-running `asw watch --no-render-tui` holding LOCK_SH.
+        holder = subprocess.Popen(
+            [sys.executable, "-m", "asw.cli", "watch", "--no-render-tui", "--interval", "5"],
+            cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            # Wait until holder has actually acquired LOCK_SH (LOCK_EX|LOCK_NB fails with BlockingIOError).
+            fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        break
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("asw watch did not acquire shared lock on repo directory")
+            finally:
+                os.close(fd)
+
+            # Real `asw move-ledger` waits briefly, refuses, changes nothing, and names dashboard/watcher.
+            move_script = (
+                "from asw import cli; "
+                "cli._MOVE_LOCK_WAIT_S = 0.2; "
+                f"raise SystemExit(cli.main(['move-ledger', '--to', {str(target_root)!r}]))"
+            )
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                [sys.executable, "-c", move_script],
+                cwd=repo, env=env, capture_output=True, text=True, timeout=3,
+            )
+            elapsed = time.monotonic() - t0
+            assert proc.returncode != 0
+            msg = json.loads(proc.stdout)["message"].lower()
+            assert "dashboard" in msg and "watcher" in msg and "running asw" in msg
+            assert 0.15 <= elapsed < 2.5
+            assert not (repo / ".agent-swarm").is_symlink()
+            assert not (repo / ".agent-swarm.before-move").exists()
+            assert not target_root.exists()
+
+            # `asw move-ledger --dry-run` needs only LOCK_SH, so it succeeds while watch runs.
+            dry_proc = subprocess.run(
+                [sys.executable, "-m", "asw.cli", "move-ledger", "--to", str(target_root), "--dry-run"],
+                cwd=repo, env=env, capture_output=True, text=True, timeout=3,
+            )
+            assert dry_proc.returncode == 0, f"dry-run failed: {dry_proc.stdout} {dry_proc.stderr}"
+            assert json.loads(dry_proc.stdout)["dry_run"] is True
+        finally:
+            holder.kill()
+            holder.wait(timeout=3)
+
+        # While LOCK_EX is held, `--dry-run` waits and refuses.
+        fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            dry_blocked = (
+                "from asw import cli; "
+                "cli._COMMAND_LOCK_WAIT_S = 0.2; "
+                f"raise SystemExit(cli.main(['move-ledger', '--to', {str(target_root)!r}, '--dry-run']))"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", dry_blocked],
+                cwd=repo, env=env, capture_output=True, text=True, timeout=3,
+            )
+            assert proc.returncode != 0
+            assert "move-ledger" in json.loads(proc.stdout)["message"]
+        finally:
+            os.close(fd)
+
+    def test_move_lock_releases_on_kill_and_not_inherited(self, tmp_path, monkeypatch, capsys):
+        import signal
+
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        env = self._subprocess_env(tmp_path, xdg)
+        grandchild_pid_file = tmp_path / "grandchild.pid"
+
+        # Simulate a command holding the project lock that spawns a long-lived child (worker/dashboard).
+        parent_script = (
+            "import subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "from asw import cli\n"
+            f"pid_file = Path({str(grandchild_pid_file)!r})\n"
+            "def hold(args):\n"
+            "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+            "        start_new_session=True)\n"
+            "    pid_file.write_text(str(child.pid))\n"
+            "    print('READY', flush=True)\n"
+            "    time.sleep(30)\n"
+            "    return 0\n"
+            "orig_bp = cli._build_parser\n"
+            "def patched_bp():\n"
+            "    pa = orig_bp()\n"
+            "    pa._subparsers._group_actions[0].choices['status'].set_defaults(handler=hold)\n"
+            "    return pa\n"
+            "cli._build_parser = patched_bp\n"
+            "raise SystemExit(cli.main(['status']))\n"
+        )
+        parent = subprocess.Popen(
+            [sys.executable, "-c", parent_script],
+            cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        grandchild_pid: int | None = None
+        try:
+            ready = parent.stdout.readline().strip()
+            assert ready == "READY", f"parent failed: {parent.stderr.read()}"
+            grandchild_pid = int(grandchild_pid_file.read_text().strip())
+
+            # Kill the command; its lock must release even while the spawned child keeps running.
+            parent.send_signal(signal.SIGKILL)
+            parent.wait(timeout=3)
+            # Confirm grandchild is still alive.
+            os.kill(grandchild_pid, 0)
+
+            move_script = (
+                "from asw import cli; "
+                "cli._MOVE_LOCK_WAIT_S = 0.5; "
+                f"raise SystemExit(cli.main(['move-ledger', '--to', {str(target_root)!r}]))"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", move_script],
+                cwd=repo, env=env, capture_output=True, text=True, timeout=3,
+            )
+            assert proc.returncode == 0, f"move failed after SIGKILL: {proc.stdout} {proc.stderr}"
+            assert json.loads(proc.stdout)["moved"] is True
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=3)
+            if grandchild_pid is not None:
+                try:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_move_lock_unlockable_folder_and_central_owner(self, tmp_path, monkeypatch, capsys):
+        import errno
+
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+
+        # Unsupported flock (e.g. read-only/network media): read-only status succeeds; move-ledger refuses.
+        real_flock = fcntl.flock
+
+        def no_flock(fd, op):
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+        monkeypatch.setattr(cli.fcntl, "flock", no_flock)
+        code, out = _run_asw(capsys, "status")
+        assert code == 0 and out["mission_id"] == "m1"
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code != 0 and "cannot lock" in out["message"].lower()
+        assert not target_root.exists()
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root), "--dry-run")
+        assert code != 0 and "cannot lock" in out["message"].lower()
+        monkeypatch.setattr(cli.fcntl, "flock", real_flock)
+
+        # Central `--squad-dir` locks the owning project folder (not ledger_root).
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["moved"] is True
+        central = (target_root / "proj").resolve()
+        parser = cli._build_parser()
+        args = parser.parse_args(["watch", "--web", "--squad-dir", str(central)])
+        assert cli._ledger_lock_dir(args) == repo.resolve()
+
+    def test_move_rerun_case2_hashed_folder(self, tmp_path, monkeypatch, capsys):
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+        root = tmp_path / "central"
+
+        repo1 = _init_repo(tmp_path / "a" / "app")
+        repo2 = _init_repo(tmp_path / "b" / "app")
+
+        # Start both missions before ledger_root is saved so both have local .agent-swarm folders.
+        monkeypatch.chdir(repo1)
+        code, out = _start_mission(capsys, repo1, tmp_path / "wt1", "m1")
+        assert code == 0
+        monkeypatch.chdir(repo2)
+        code, out = _start_mission(capsys, repo2, tmp_path / "wt2", "m2")
+        assert code == 0
+
+        monkeypatch.chdir(repo1)
+        code, out1 = _run_asw(capsys, "move-ledger", "--to", str(root))
+        assert code == 0 and Path(out1["target"]) == (root / "app").resolve()
+
+        monkeypatch.chdir(repo2)
+        short = hashlib.sha256(str(repo2.resolve()).encode("utf-8")).hexdigest()[:8]
+        hashed = root / f"app-{short}"
+        hashed.mkdir(parents=True)
+        cli._copy_ledger_tree(repo2 / ".agent-swarm", hashed, str(repo2.resolve()))
+
+        # Dry-run still refuses for an owned hashed target, matching primary-folder rules.
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(root), "--dry-run")
+        assert code != 0 and "belongs to this repository" in out["message"]
+
+        # Rerun finishes the interrupted move reusing the owned hashed folder.
+        code, out2 = _run_asw(capsys, "move-ledger", "--to", str(root))
+        assert code == 0 and out2["moved"] is True
+        assert Path(out2["target"]) == hashed.resolve()
+        assert (repo2 / ".agent-swarm").is_symlink()
+        assert (repo2 / ".agent-swarm").resolve() == hashed.resolve()
+
+    def test_move_rerun_case3_source_file_changed_no_event(self, tmp_path, monkeypatch, capsys):
+        repo, _xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        target_root = tmp_path / "central"
+        squad = repo / ".agent-swarm"
+        target = target_root / "proj"
+        target.mkdir(parents=True)
+        cli._copy_ledger_tree(squad, target, str(repo))
+
+        # Only a non-event file changed in the source (`current`), no new DB event.
+        (squad / "current").write_text("m1-updated\n", encoding="utf-8")
+        assert cli._read_snapshot_events(target) == cli._read_snapshot_events(squad)
+
+        code, out = _run_asw(capsys, "move-ledger", "--to", str(target_root))
+        assert code == 0 and out["moved"] is True
+        outdated = target_root / "proj.outdated"
+        assert Path(out["outdated"]) == outdated and outdated.is_dir()
+        assert (outdated / "current").read_text(encoding="utf-8").strip() == "m1"
+        assert (target / "current").read_text(encoding="utf-8").strip() == "m1-updated"
+        assert squad.is_symlink() and squad.resolve() == target.resolve()
+
+    def test_move_rerun_case4_wrong_configured_root_message(self, tmp_path, monkeypatch, capsys):
+        repo, xdg = self._setup_repo_with_ledger(tmp_path, monkeypatch, capsys)
+        other_root = tmp_path / "configured-root"
+        actual_root = tmp_path / "actual-root"
+        _write_user_config(xdg, f'ledger_root = {json.dumps(str(other_root))}\n')
+
+        squad = repo / ".agent-swarm"
+        backup = repo / ".agent-swarm.before-move"
+        target = actual_root / "proj"
+        target.mkdir(parents=True)
+        cli._copy_ledger_tree(squad, target, str(repo))
+        squad.rename(backup)
+
+        code, out = _run_asw(capsys, "move-ledger")
+        assert code != 0
+        msg = out["message"]
+        assert "asw move-ledger --to ROOT" in msg
+        assert "cancel" in msg.lower()
+        assert "mv " in msg
+        assert msg.index("asw move-ledger --to ROOT") < msg.index("cancel") < msg.index("mv ")
 
