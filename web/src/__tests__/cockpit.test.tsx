@@ -2,44 +2,18 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
-import { ApiError, type ApiClient } from "../api";
+import { ApiError } from "../api";
 import type { WatchSnapshot } from "../types";
 import {
+  createMockClient,
   EMPTY_WATCH,
   WAITING_WATCH,
   makeDiffFixture,
   makeMissionFixture,
-  makeOptionsFixture,
   makeReviewTaskFixture,
   makeRunningTaskFixture,
   makeSetupFixture,
-  makeWorkerDetailFixture,
 } from "./fixtures";
-
-function createMockClient(overrides: Partial<ApiClient> = {}): ApiClient {
-  return {
-    getSetup: vi.fn(async () => makeSetupFixture()),
-    getOptions: vi.fn(async () => makeOptionsFixture()),
-    getWatch: vi.fn(async () => makeMissionFixture()),
-    getWorker: vi.fn(async (params: { readonly mission: string; readonly role: string }) =>
-      makeWorkerDetailFixture({ mission: params.mission, role: params.role }),
-    ),
-    getDiff: vi.fn(async () => makeDiffFixture()),
-    startMission: vi.fn(async () => ({ mission: "web-new-12345678", errors: [] })),
-    approveWorker: vi.fn(async () => ({
-      ok: true as const,
-      merged_sha: "deadbeef123",
-      verified: ["c-auth"],
-      skipped_claims: ["c-doc"],
-      resolved: ["coder-1"],
-    })),
-    requestChanges: vi.fn(async () => ({ ok: true as const, role: "coder-1-r2" })),
-    resolveItem: vi.fn(async () => ({ ok: true as const })),
-    reap: vi.fn(async () => ({ ok: true as const })),
-    finishMission: vi.fn(async () => ({ ok: true as const, gates: {}, result: {} })),
-    ...overrides,
-  };
-}
 
 describe("Cockpit screens and interactions", () => {
   it("explains how to open the private link when no token is present", () => {
