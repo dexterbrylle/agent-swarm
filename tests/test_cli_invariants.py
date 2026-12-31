@@ -188,6 +188,18 @@ def test_i1_parallel_asw_processes_append_without_loss(mission, tmp_path, capsys
     assert code == 0 and len(status["decisions"]) == 8 and status["event_count"] == 10
 
 
+def test_i1_an_ascii_stdout_records_a_decision_once(mission):
+    store, flags = mission
+    done = subprocess.run(
+        [sys.executable, "-m", "asw.cli", "decide", *flags, "--role", "w", "--what", "w", "--why", "café",
+         "--evidence", "e", "--result", "ok"],
+        env={**os.environ, "PYTHONPATH": SRC, "PYTHONIOENCODING": "ascii"}, capture_output=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stdout
+    assert json.loads(done.stdout.decode("ascii"))["event"]["payload"]["why"] == "caf?"
+    assert [e.payload["why"] for e in store.events("m1") if e.event_type is EventType.DECISION] == ["café"]
+
+
 def test_i1_a_second_start_cannot_overwrite_a_mission(mission, tmp_path, capsys):
     store, flags = mission
     code, out = asw(capsys, "start", "other", *flags, "--done", "other", "--base", tmp_path)

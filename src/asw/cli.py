@@ -175,6 +175,12 @@ def _emit(data: Any) -> None:
     print(to_canonical_json(redact_data(to_dict(data))[0]), flush=True)
 
 
+def _replace_unencodable() -> None:
+    """An ASCII or Latin-1 stdout prints "?", so a command cannot fail after it has already recorded."""
+    if reconfigure := getattr(sys.stdout, "reconfigure", None):  # a StringIO has none
+        reconfigure(errors="replace")  # stderr already defaults to backslashreplace
+
+
 class _Parser(argparse.ArgumentParser):
     """Its errors quote the arguments, so they are redacted as well."""
 
@@ -2490,9 +2496,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
             web_kwargs["auto"] = bool(args.auto)
             web_kwargs["lock_held"] = bool(args.lock_held)
         return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval, **web_kwargs)
-    # An ASCII or Latin-1 stdout shows "?" for what it cannot encode. A StringIO has no reconfigure.
-    if reconfigure := getattr(sys.stdout, "reconfigure", None):
-        reconfigure(errors="replace")
     path = Path(args.squad_dir) / DB_NAME
     identity = previous = None
     spellings: list[str] = []
@@ -5382,6 +5385,7 @@ def _project_move_lock(directory: Path, *, exclusive: bool, require_lock: bool, 
 
 
 def main(argv: list[str] | None = None) -> int:
+    _replace_unencodable()
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
@@ -5509,6 +5513,7 @@ def _execute_plan(plan: dict[str, Any]) -> int:
 
 
 def agent_swarm_main(argv: list[str] | None = None) -> int:
+    _replace_unencodable()
     parser = _Parser(prog="agent-swarm", description="Start a lead agent for an agent-swarm mission")
     parser.add_argument("--version", action="version", version=f"%(prog)s {resources.package_version()}")
     parser.add_argument("prompt", nargs="?")
