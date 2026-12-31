@@ -18,6 +18,8 @@ build/
 # Web dashboard build caches & dependencies
 web/node_modules/
 web/.vite/
+web/test-results/
+web/playwright-report/
 
 # macOS
 .DS_Store
