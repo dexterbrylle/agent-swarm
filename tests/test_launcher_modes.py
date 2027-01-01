@@ -61,7 +61,7 @@ def test_launcher_prints_short_watch_hint_when_asw_is_on_path(launch, monkeypatc
     monkeypatch.setattr(cli.os, "execvp", lambda program, argv: None)
     assert cli.agent_swarm_main(["review retries", "--lead", "codex", "--squad-dir", str(squad_dir)]) == 0
     captured = capsys.readouterr()
-    assert shlex.split(captured.err) == ["asw", "watch", "--render-tui", "--squad-dir", str(squad_dir)]
+    assert shlex.split(captured.err) == ["asw", "watch", "--squad-dir", str(squad_dir)]
     assert captured.out == ""
 
 

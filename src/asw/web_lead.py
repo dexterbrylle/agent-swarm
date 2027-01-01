@@ -168,6 +168,11 @@ _COLLECTOR_RETRY_COOLDOWN_S = 5.0
 _START_SPAWN_TIMEOUT = 240.0
 
 
+def _start_timeout(test: str | None, held_out: list[str]) -> float:
+    """``asw start`` with both also runs the test command once, for up to its --test-timeout default."""
+    return _START_SPAWN_TIMEOUT + (120.0 if test is not None and held_out else 0.0)
+
+
 _PROJECT_CONTEXT: ContextVar[Path | None] = ContextVar("asw_web_project", default=None)
 _SQUAD_LINK_CONTEXT: ContextVar[Path | None] = ContextVar("asw_web_squad_link", default=None)
 
@@ -765,7 +770,7 @@ def _launch_lead(
         allowed_prefixes=allowed_prefixes,
     )
     try:
-        run_fn(command_fn(root, mission, "start", *s_args), timeout=_START_SPAWN_TIMEOUT)
+        run_fn(command_fn(root, mission, "start", *s_args), timeout=_start_timeout(test, held_out))
     except (ValueError, OSError) as exc:
         detail = redact_text(str(exc))
         try:

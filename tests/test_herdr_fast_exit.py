@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from _isolation import git_ceiling  # noqa: F401
+from _signals import reset_signals as _reset_signals
 from asw import cli, herdr, logfilter, spawn
 from asw.policy import build_worker_policy
 from asw.redact import REDACTED_SECRET
@@ -147,13 +148,19 @@ def test_pty_keeps_real_terminal_exit_code_signal_and_own_session(tmp_path):
     assert sig_done.returncode == -signal.SIGTERM
 
 
-_DEFAULT_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGTSTP)
-
-
-def _reset_signals() -> None:
-    # A non-job-control POSIX shell runs `cmd &` with SIGINT/SIGQUIT ignored; restore defaults for children.
-    for sig in _DEFAULT_SIGNALS:
-        signal.signal(sig, signal.SIG_DFL)
+def test_pty_output_survives_a_child_that_exits_before_the_filter_resumes(tmp_path):
+    # A loaded machine: the filter is held up after the spawn. macOS discards unread PTY output when the
+    # last slave closes, so the filter must still hold its own end until it has read everything.
+    cmd = logfilter.terminal_log_command([sys.executable, "-c", "print('HELLO'); raise SystemExit(7)"],
+                                         tmp_path / "late.log")
+    cmd[4] = ("import subprocess, time\n"
+              "class Late(subprocess.Popen):\n"
+              "    def __init__(self, *args, **kwargs):\n"
+              "        super().__init__(*args, **kwargs); time.sleep(0.2)\n"
+              "subprocess.Popen = Late\n") + cmd[4]
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=30, start_new_session=True)
+    assert done.returncode == 7 and "HELLO" in done.stdout, (done.stdout, done.stderr)
+    assert "HELLO" in (tmp_path / "late.log").read_text(encoding="utf-8")
 
 
 def _pty_setup() -> None:

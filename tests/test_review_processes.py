@@ -10,12 +10,12 @@ import os
 import signal
 import sqlite3
 import subprocess
-import sys
 import time
 from pathlib import Path
 
 import pytest
 
+from _helpers import gone, no_real_herdr, python  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, herdr, spawn
 from asw.policy import build_worker_policy, load_config
@@ -29,16 +29,6 @@ CONFIG = load_config(REPO / "agentswarm.toml")
 SLEEP = "import time; time.sleep(30)"
 PROCS: list[subprocess.Popen] = []
 GROUPS: list[int] = []
-
-
-def python(script: str) -> list[str]:
-    return [sys.executable, "-c", script]
-
-
-@pytest.fixture(autouse=True)
-def no_real_herdr(monkeypatch):
-    monkeypatch.setattr(herdr, "_RUNNER", lambda *a, **k: pytest.fail("real herdr-core called"))
-    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -93,15 +83,6 @@ def alive(pid: int) -> bool:
         return True
     except ProcessLookupError:
         return False
-
-
-def gone(pgid: int, timeout: float = 3.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while is_group_alive(pgid):
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.01)
-    return True
 
 
 def run_json(capsys, *argv):

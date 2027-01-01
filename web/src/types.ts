@@ -251,7 +251,6 @@ export interface WatchMission {
   readonly kind: "mission";
   readonly mode: "active" | "finished";
   readonly aborted: boolean;
-  readonly reason: string;
   readonly mission_id: string;
   readonly status: string;
   readonly playbook: string;

@@ -1098,38 +1098,6 @@ button:focus-visible,
   margin: 6px 10px;
 }
 
-.timeline-row {
-  width: 100%;
-  border: 0;
-  border-radius: 0;
-  padding: 9px 14px;
-  display: grid;
-  grid-template-columns: minmax(160px, 240px) minmax(110px, 145px) minmax(140px, 1fr) 78px;
-  gap: 10px;
-  align-items: center;
-  text-align: left;
-  font-size: var(--text-base);
-  font-weight: 400;
-  white-space: normal;
-}
-
-.timeline-row-wrap.expanded .timeline-row {
-  padding: 10px 12px 8px;
-}
-
-.timeline-row[aria-current="true"] {
-  background: rgba(255, 255, 255, 0.025);
-}
-
-.timeline-row:hover:not(:disabled) {
-  background: var(--bg-panel-hover);
-  border-color: transparent;
-}
-
-.timeline-row-wrap.expanded .timeline-row:hover:not(:disabled) {
-  background: transparent;
-}
-
 .row-title-col {
   min-width: 0;
   display: flex;
@@ -1829,13 +1797,6 @@ button:focus-visible,
   gap: 10px;
 }
 
-.agent-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .agent-meta-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2034,15 +1995,6 @@ button:focus-visible,
 }
 
 /* DiffDrawer */
-.drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(5, 5, 7, 0.72);
-  display: flex;
-  justify-content: flex-end;
-  z-index: 40;
-}
-
 .drawer-panel {
   width: min(760px, 100vw);
   height: 100dvh;
@@ -2150,16 +2102,6 @@ button:focus-visible,
 }
 
 /* Modal Dialog (NewSwarmDialog) */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(5, 5, 7, 0.76);
-  display: grid;
-  place-items: center;
-  padding: 16px;
-  z-index: 50;
-}
-
 .modal-panel {
   width: min(680px, 100%);
   max-height: 92dvh;

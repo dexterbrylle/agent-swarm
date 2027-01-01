@@ -9,6 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from _helpers import _make_stub  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, verify, web, web_actions
 from asw.fsutil import open_lock, private_mkdir
@@ -29,14 +30,6 @@ def _init_repo(path: Path) -> tuple[Path, str, str]:
     _git(path, "add", "app.txt")
     _git(path, "commit", "-q", "-m", "base")
     return path, _git(path, "rev-parse", "HEAD"), _git(path, "symbolic-ref", "--short", "HEAD")
-
-
-def _make_stub(directory: Path, name: str, script: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / name
-    path.write_text("#!/bin/sh\n" + script)
-    path.chmod(0o755)
-    return path
 
 
 def _make_mission(

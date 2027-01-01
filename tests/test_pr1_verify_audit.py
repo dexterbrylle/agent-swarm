@@ -8,8 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
 
+from _helpers import writable_tmp  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, verify
 from asw.audit import audit_ledger
@@ -17,17 +17,6 @@ from asw.schema import ClaimVerdict, EventType
 from asw.store import LedgerStore
 
 AS_OF = "2027-01-02T00:00:00Z"
-
-
-@pytest.fixture(autouse=True)
-def writable_tmp(tmp_path):
-    yield
-    for directory, _, names in os.walk(tmp_path):
-        os.chmod(directory, 0o755)
-        for name in names:
-            path = Path(directory) / name
-            if not path.is_symlink():
-                path.chmod(0o644)
 
 
 def git_env(tmp_path: Path) -> dict[str, str]:

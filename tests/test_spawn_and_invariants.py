@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import gone, no_real_herdr, python, state_of  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
 
 from asw import cli, herdr, spawn
@@ -38,7 +39,6 @@ from asw.spawn import (
     is_group_alive,
     is_pid_alive,
     kill_process_group,
-    mission_state,
     reap_worker,
     spawn_worker,
     terminate_losers,
@@ -52,17 +52,6 @@ SLEEP = "import time; time.sleep(30)"
 CHILD = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
 SILENT = CHILD + "import time; time.sleep(30)"
 TICKING = CHILD + "import time; [(print('tick', flush=True), time.sleep(0.05)) for _ in range(600)]"
-
-
-def python(script: str) -> list[str]:
-    return [sys.executable, "-c", script]
-
-
-@pytest.fixture(autouse=True)
-def no_real_herdr(monkeypatch):
-    """This shell may sit inside a live Herdr server: never let a test reach it."""
-    monkeypatch.setattr(herdr, "_RUNNER", lambda *a, **k: pytest.fail("real herdr-core called"))
-    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -96,10 +85,6 @@ def start(store, tmp_path, role="scout", script=SLEEP, **kwargs):
     return spawn_worker(store, "m1", policy(role), "brief", tmp_path, command_override=python(script), **kwargs)
 
 
-def state_of(store) -> MissionState:
-    return mission_state(store.events("m1"))
-
-
 def run_json(capsys, *argv):
     code = cli.main(list(argv))
     return code, json.loads(capsys.readouterr().out)
@@ -107,15 +92,6 @@ def run_json(capsys, *argv):
 
 def count(store, kind) -> int:
     return sum(e.event_type is kind for e in store.events("m1"))
-
-
-def gone(pgid: int, timeout: float = 3.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while is_group_alive(pgid):
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.01)
-    return True
 
 
 def complete(store, role, **extra):
@@ -1074,9 +1050,6 @@ class FakeHerdr:
             if self.screens:
                 self.screen = self.screens.pop(0)
             return self.ok({"text": self.screen, "complete": True, "how": "screen"})
-        if verb == "label":
-            terminal["labels"].update(pair.split("=", 1) for pair in rest[1:-1])
-            return self.ok(terminal)
         raise AssertionError(command)
 
     @staticmethod
@@ -1200,7 +1173,7 @@ def test_herdr_run_takes_the_pid_from_get(tmp_path):
     assert out["pid"] == 42
 
 
-def test_herdr_wait_read_label_commands(tmp_path, hc):
+def test_herdr_wait_read_commands(tmp_path, hc):
     in_dir = {"cwd": tmp_path, "mission_id": "m1", "role": "r", "spawn_token": "t", "runner": hc}
     tid = herdr.run_worker_terminal(["p"], **in_dir)["terminal_id"]
     hc.waits = [{"reason": "exit", "exit_code": 3}]  # the CLI's own exit code is the program's
@@ -1209,8 +1182,6 @@ def test_herdr_wait_read_label_commands(tmp_path, hc):
     assert herdr.wait_terminal("t99", runner=hc)["reason"] == "not_found"
     assert herdr.read_terminal(tid, lines=5, runner=hc) == "screen"
     assert hc.calls[-1] == ["read", tid, "--lines", "5", "--json"]
-    assert herdr.label_terminal(tid, {"asw.state": "done"}, runner=hc)["labels"]["asw.state"] == "done"
-    assert hc.calls[-1] == ["label", tid, "asw.state=done", "--json"]
 
 
 def test_herdr_kill_and_remove(tmp_path, hc):

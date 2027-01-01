@@ -7,13 +7,15 @@ import signal
 import subprocess
 import sys
 import time
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from unicodedata import east_asian_width
 
 import pytest
 
 from _isolation import git_ceiling  # noqa: F401
+from _sleep import loop_sleep
+from _signals import reset_signals
 from asw import cli
 from asw.schema import EventType
 from asw.store import DB_NAME, LedgerStore
@@ -53,8 +55,8 @@ def test_w1_terminal_frames(ledger, monkeypatch, tty, once):
         if next(ticks, False) is False:
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli.time, "sleep", tick)
-    assert cli.main(["watch", "--no-render-tui", "--squad-dir", str(ledger.squad_dir),
+    monkeypatch.setattr(cli.time, "sleep", loop_sleep(tick))
+    assert cli.main(["watch", "--squad-dir", str(ledger.squad_dir),
                      *(["--once"] if once else [])]) == 0
     output = out.getvalue()
     if tty and not once:
@@ -67,6 +69,14 @@ def test_w1_terminal_frames(ledger, monkeypatch, tty, once):
     else:
         assert "\x1b" not in output
         assert output.count("asw  m") == (1 if once else 2)
+
+
+def test_w1_unencodable_stdout_replaces(ledger, monkeypatch):
+    ledger.append("m", EventType.MISSION_INIT, {"objective": "café"})
+    raw = BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", TextIOWrapper(raw, encoding="ascii"))
+    assert cli.main(["watch", "--once", "--squad-dir", str(ledger.squad_dir)]) == 0
+    assert b"objective: caf?" in raw.getvalue()
 
 
 @pytest.mark.parametrize("width", [40, 80])
@@ -235,25 +245,21 @@ def _read_pipe_or_pty(fd, buf, predicate, timeout, what):
 
 
 @pytest.mark.parametrize("command", [["watch"], ["status", "--watch"]])
-@pytest.mark.parametrize("flags,out_tty,in_tty,tui", [
-    ([], True, True, True),
-    ([], False, True, False),
-    ([], True, False, False),
-    ([], False, False, False),
-    (["--once"], True, True, False),
-    (["--once"], False, False, False),
-    (["--no-render-tui"], True, True, False),
-    (["--render-tui", "--once"], False, False, True),
+@pytest.mark.parametrize("flags,out_tty,in_tty", [
+    ([], True, True),
+    ([], False, True),
+    ([], True, False),
+    ([], False, False),
+    (["--once"], True, True),
+    (["--once"], False, False),
 ])
-def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tty, in_tty, tui):
+def test_watch_real_processes_pty_and_pipes(ledger, command, flags, out_tty, in_tty):
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(ROOT / "src"), env.get("PYTHONPATH", "")) if p)
-    env["NO_COLOR"] = "1"
-    env["TERM"] = "xterm-256color"
     argv = [sys.executable, "-m", "asw.cli", *command, *flags,
             "--squad-dir", str(ledger.squad_dir), "--interval", "0.05"]
     opened = []
-    master = master_in = master_out = None
+    master_in = master_out = None
     proc = None
     buf = bytearray()
     try:
@@ -261,35 +267,33 @@ def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tt
             master, slave = pty.openpty()
             opened.append(master)
             proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
-                                    env=env, close_fds=True, process_group=0)
+                                    env=env, close_fds=True, process_group=0,
+                                    preexec_fn=reset_signals)
             os.close(slave)
             fd = master
         elif out_tty:
             master_out, slave_out = pty.openpty()
             opened.append(master_out)
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=slave_out, stderr=slave_out,
-                                    env=env, close_fds=True, process_group=0)
+                                    env=env, close_fds=True, process_group=0,
+                                    preexec_fn=reset_signals)
             os.close(slave_out)
             fd = master_out
         elif in_tty:
             master_in, slave_in = pty.openpty()
             opened.append(master_in)
             proc = subprocess.Popen(argv, stdin=slave_in, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    env=env, close_fds=True, process_group=0)
+                                    env=env, close_fds=True, process_group=0,
+                                    preexec_fn=reset_signals)
             os.close(slave_in)
             fd = proc.stdout.fileno()
         else:
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    env=env, close_fds=True, process_group=0)
+                                    env=env, close_fds=True, process_group=0,
+                                    preexec_fn=reset_signals)
             fd = proc.stdout.fileno()
 
-        if tui and "--once" not in flags:
-            _read_pipe_or_pty(fd, buf, lambda b: b"\x1b[?1049h" in b and b"\x1b[?2026l" in b,
-                              5.0, "alternate screen entry")
-            os.write(master, b"q")
-            _read_pipe_or_pty(fd, buf, lambda b: b"\x1b[?1049l" in b, 5.0, "alternate screen leave")
-            assert proc.wait(timeout=5.0) == 0
-        elif tui:
+        if "--once" in flags:
             deadline = time.monotonic() + 5.0
             while proc.poll() is None and time.monotonic() < deadline:
                 ready, _, _ = select.select([fd], [], [], 0.05)
@@ -299,25 +303,11 @@ def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tt
                     except OSError:
                         break
             assert proc.wait(timeout=5.0) == 0
-            assert b"\x1b[?1049h" not in buf
-            assert b"agent-swarm" in buf
-        elif "--once" in flags:
-            deadline = time.monotonic() + 5.0
-            while proc.poll() is None and time.monotonic() < deadline:
-                ready, _, _ = select.select([fd], [], [], 0.05)
-                if ready:
-                    try:
-                        buf.extend(os.read(fd, 65536))
-                    except OSError:
-                        break
-            assert proc.wait(timeout=5.0) == 0
-            assert b"\x1b[?1049h" not in buf
+            assert b"\x1b" not in buf
             assert b"asw  m" in buf and b"Next:" in buf, bytes(buf)
-            assert b"agent-swarm" not in buf and b"elapsed:" not in buf, bytes(buf)
         else:
             _read_pipe_or_pty(fd, buf, lambda b: b"asw  m" in b, 5.0, "plain frame")
-            assert b"\x1b[?1049h" not in buf
-            assert b"agent-swarm" not in buf and b"elapsed:" not in buf
+            assert (b"\x1b[H" in buf) == out_tty  # redraws in place only in a terminal
             os.kill(proc.pid, signal.SIGINT)
             assert proc.wait(timeout=5.0) == 0
     finally:
@@ -335,31 +325,15 @@ def test_tui_real_processes_default_pty_and_pipes(ledger, command, flags, out_tt
 
 
 def test_watch_shows_local_time_with_zone_name(tmp_path):
-    from asw import tui
-
     root = tmp_path / "squad"
     store = LedgerStore.init(root, clock=lambda: "2026-12-19T07:00:05Z")
     store.append("m", EventType.MISSION_INIT, {"objective": "Ship it", "done_predicate": "done"})
     env = {**os.environ, "TZ": "Asia/Tokyo", "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
     done = subprocess.run(
-        [sys.executable, "-m", "asw.cli", "status", "--watch", "--once", "--no-render-tui",
+        [sys.executable, "-m", "asw.cli", "status", "--watch", "--once",
          "--squad-dir", str(root), "--mission-id", "m"],
         capture_output=True, text=True, env=env, timeout=15,
     )
     assert done.returncode == 0, done.stderr
     assert "latest: 2026-12-19 16:00:05 JST mission_init" in done.stdout
     assert "2026-12-19T07:00:05Z" not in done.stdout
-
-    # Check tui.build_snapshot EventLine.timestamp also uses local HH:MM:SS.
-    check_tui = (
-        "from pathlib import Path; from asw.store import LedgerStore; from asw import tui, cli; "
-        f"s = LedgerStore({str(root)!r}); ev = s.events('m'); "
-        "snap = tui.build_snapshot(cli.mission_state(ev), '2026-12-19T07:00:10Z', set(), "
-        "spellings=[], events=ev, result_path=Path('r.json'), "
-        "needs_collect_fn=lambda w, n: False, age_seconds_fn=cli._age_seconds); "
-        "print(snap.events[0].timestamp)"
-    )
-    done_tui = subprocess.run([sys.executable, "-c", check_tui], capture_output=True, text=True, env=env, timeout=15)
-    assert done_tui.returncode == 0, done_tui.stderr
-    assert done_tui.stdout.strip() == "16:00:05"
-

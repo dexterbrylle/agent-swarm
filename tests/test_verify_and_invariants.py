@@ -17,9 +17,11 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import writable_tmp  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
 
 from asw import cli, verify
+from asw.evidence import claim_coverage
 from asw.schema import ClaimRecord, ClaimVerdict, EventType, EvidenceMode, EvidenceRecord, MissionState
 from asw.spawn import mission_state
 from asw.store import LedgerStore, claim_key
@@ -60,18 +62,6 @@ def project(root: Path, calc: str = CALC_OK) -> Path:
         "conftest.py": "# runner config\n",
         "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\ntestpaths = ["tests"]\n',
     })
-
-
-@pytest.fixture(autouse=True)
-def writable_tmp(tmp_path):
-    """Locked bundles are read-only; restore permissions so pytest can clean up."""
-    yield
-    for directory, _, names in os.walk(tmp_path):
-        os.chmod(directory, 0o755)
-        for name in names:
-            path = Path(directory) / name
-            if not path.is_symlink():
-                path.chmod(0o644)
 
 
 @pytest.fixture
@@ -932,3 +922,219 @@ def test_cli_finish_test_flag_without_a_bundle_runs(mission, tmp_path, capsys):
     code, out = run_json(capsys, "finish", *flags, "--base-repo", str(base), "--head", str(head),
                          "--g3-cmd-json", json.dumps(PYTEST))
     assert code == 1 and out["gate_results"]["G3"]["status"] == "FAIL" and status_of(store) == "ACTIVE"
+
+
+# --- I6: a failure on base must not just mean the test is not there yet ------
+
+PYTEST_LINE = f"{PY} -m pytest -q -p no:cacheprovider"
+OLD_TEST = "def test_old():\n    assert True\n"
+HOLLOW_TEST = "def test_hollow():\n    assert True\n"
+REAL_TEST = "from calc import add\n\ndef test_new():\n    assert add(2, 3) == 5\n"
+MOCK_TEST = (
+    "from unittest import mock\nimport calc\n\ndef test_new():\n"
+    "    with mock.patch.object(calc, 'add', return_value=5):\n        assert calc.add(2, 3) == 5\n"
+)
+IMPORT_TEST = "from extra import thing\n\ndef test_new():\n    assert thing\n"
+FIX = {"src/calc.py": CALC_OK}
+
+
+def checkouts(tmp_path, head_files, base_files=None):
+    """Git base (calc broken, one passing test) and a clone of it with ``head_files`` committed."""
+    base = write(tmp_path / "base", {
+        "src/calc.py": CALC_BROKEN, "tests/test_old.py": OLD_TEST,
+        "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\ntestpaths = ["tests"]\n',
+        **(base_files or {}),
+    })
+    for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "base"]):
+        git(tmp_path, base, *args)
+    head = tmp_path / "head"
+    git(tmp_path, tmp_path, "clone", "-q", str(base), str(head))
+    write(head, head_files)
+    git(tmp_path, head, "add", "-A")
+    git(tmp_path, head, "commit", "-qm", "head")
+    return base, head
+
+
+def outcome(tmp_path, head_files, command):
+    base, head = checkouts(tmp_path, head_files)
+    found = replay_code_evidence("c1", "coder", command, base_dir=base, head_dir=head)
+    for directory in (base, head):
+        assert git(tmp_path, directory, "status", "--porcelain").stdout == ""
+    return found
+
+
+@pytest.mark.parametrize("files, select", [
+    ({"tests/test_new.py": HOLLOW_TEST}, "tests/test_new.py"),                  # a new file
+    ({"tests/test_old.py": OLD_TEST + HOLLOW_TEST}, "tests/test_old.py::test_hollow"),  # a new name
+    ({"tests/test_old.py": OLD_TEST + HOLLOW_TEST}, "-k hollow"),
+    ({"tests/test_new.py": MOCK_TEST}, "tests/test_new.py"),                    # mocks the code under test
+])
+def test_i6_a_test_that_passes_on_base_code_is_a_tautology(tmp_path, files, select):
+    found = outcome(tmp_path, {**FIX, **files}, f"{PYTEST_LINE} {select}")
+    assert found.verdict is ClaimVerdict.NOT_VERIFIED
+    assert found.reason == "tautology: head's tests pass on base's code too"
+    assert found.base_exit_code != 0 and found.head_exit_code == 0 and found.overlay_exit_code == 0
+
+
+@pytest.mark.parametrize("select, base_exit", [("tests/test_new.py", 4), ("tests", 0)])  # one file, whole suite
+def test_i6_a_real_fix_is_a_strong_contrast(tmp_path, select, base_exit):
+    found = outcome(tmp_path, {**FIX, "tests/test_new.py": REAL_TEST}, f"{PYTEST_LINE} {select}")
+    assert (found.verdict, found.contrast) == (ClaimVerdict.VERIFIED, "strong")
+    assert (found.base_exit_code, found.head_exit_code, found.overlay_exit_code) == (base_exit, 0, 1)
+
+
+@pytest.mark.parametrize("select, verdict, contrast", [
+    ("tests/test_new.py", ClaimVerdict.VERIFIED, "weak"),     # plain base fails: kept, but weak
+    ("tests", ClaimVerdict.NOT_VERIFIED, None),               # it cannot: still a tautology
+])
+def test_i6_an_import_error_on_base_code_is_not_a_contrast(tmp_path, select, verdict, contrast):
+    files = {"src/extra.py": "thing = 1\n", "tests/test_new.py": IMPORT_TEST}
+    command = f"{PYTEST_LINE} {select}"
+    if select == "tests":  # plain base passes: the new test is not selected there
+        command = f"test ! -f tests/test_new.py || {command}"
+    found = outcome(tmp_path, files, command)
+    assert (found.verdict, found.contrast, found.overlay_exit_code) == (verdict, contrast, 2)
+    if contrast:
+        assert "did not run to a failure" in found.reason and "exit 2" in found.reason
+
+
+@pytest.mark.parametrize("command, verdict", [
+    (f"{PYTEST_LINE} tests/test_new.py", ClaimVerdict.VERIFIED),
+    (f"{PYTEST_LINE} tests", ClaimVerdict.NOT_VERIFIED),
+])
+def test_i6_a_test_only_change_keeps_its_verdict_but_is_weak(tmp_path, command, verdict):
+    found = outcome(tmp_path, {"tests/test_new.py": HOLLOW_TEST}, command)
+    assert (found.verdict, found.contrast) == (verdict, "weak")
+    if verdict is ClaimVerdict.VERIFIED:
+        assert "only test files" in found.reason
+
+
+def test_i6_an_untracked_tool_missing_from_the_scratch_copy_is_weak(tmp_path):
+    base, head = checkouts(tmp_path, {**FIX, "tests/test_new.py": REAL_TEST, ".gitignore": "tool\n"})
+    write(head, {"tool": "#!/bin/sh\nexit 0\n"}).joinpath("tool").chmod(0o755)
+    found = replay_code_evidence("c1", "coder", "./tool", base_dir=base, head_dir=head)
+    assert (found.verdict, found.contrast, found.overlay_exit_code) == (ClaimVerdict.VERIFIED, "weak", 127)
+    assert "could not run (exit 127)" in found.reason
+
+
+def test_i6_a_failed_scratch_copy_is_weak_not_a_crash(tmp_path, monkeypatch):
+    base, head = checkouts(tmp_path, {**FIX, "tests/test_new.py": REAL_TEST})
+
+    def full_disk(*args):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(verify, "_copy_tree", full_disk)
+    found = replay_code_evidence("c1", "coder", f"{PYTEST_LINE} tests/test_new.py", base_dir=base, head_dir=head)
+    assert (found.verdict, found.contrast) == (ClaimVerdict.VERIFIED, "weak")
+    assert "no space left" in found.reason
+
+
+# A test that only flips its own result, next to an unrelated code change: nothing is proven.
+HOLLOW_SHELL = ({"tests/a.sh": "exit 1\n", "m.sh": "old\n"}, {"tests/a.sh": "exit 0\n", "m.sh": "new\n"})
+
+
+@pytest.mark.parametrize("command", [
+    "git merge-base --is-ancestor {sha} HEAD && sh tests/a.sh",  # needs Git history
+    "git log -1 >/dev/null && sh tests/a.sh",
+    "test -f local.cfg && sh tests/a.sh",                        # needs an untracked file; fails silently
+])
+def test_i6_a_failure_from_what_the_scratch_copy_lacks_is_not_strong(tmp_path, command):
+    base, head = checkouts(tmp_path, {**HOLLOW_SHELL[1], ".gitignore": "local.cfg\n"}, HOLLOW_SHELL[0])
+    write(head, {"local.cfg": ""})
+    sha = git(tmp_path, base, "rev-parse", "HEAD").stdout.strip()
+    found = replay_code_evidence("c1", "coder", command.format(sha=sha), base_dir=base, head_dir=head)
+    assert (found.verdict, found.contrast) == (ClaimVerdict.VERIFIED, "weak")
+    assert "also fails on a clean copy of head" in found.reason and found.overlay_exit_code != 0
+
+
+def test_i6_plain_base_passing_and_a_failing_control_is_not_verified(tmp_path):
+    base, head = checkouts(tmp_path, {**HOLLOW_SHELL[1], "tests/new": "", ".gitignore": "local.cfg\n"},
+                           HOLLOW_SHELL[0])
+    write(head, {"local.cfg": ""})
+    command = "test ! -f tests/new || { test -f local.cfg && sh tests/a.sh; }"
+    found = replay_code_evidence("c1", "coder", command, base_dir=base, head_dir=head)
+    assert (found.verdict, found.base_exit_code) == (ClaimVerdict.NOT_VERIFIED, 0)
+
+
+@pytest.mark.parametrize("name, body, runner", [
+    ("tests/check.sh", "grep -qx new answer\n", "sh"),
+    ("tests/check.py", "assert open('answer').read() == 'new\\n'\n", PY),
+])
+def test_i6_a_real_fix_with_a_plain_script_stays_strong(tmp_path, name, body, runner):
+    base, head = checkouts(tmp_path, {"answer": "new\n", name: body}, {"answer": "old\n"})
+    found = replay_code_evidence("c1", "coder", f"{runner} {name}", base_dir=base, head_dir=head)
+    assert (found.verdict, found.contrast, found.overlay_exit_code) == (ClaimVerdict.VERIFIED, "strong", 1)
+
+
+@pytest.mark.parametrize("test_body, runs", [(HOLLOW_TEST, 3), (REAL_TEST, 4)])  # base, head, overlay, control
+def test_i6_the_control_runs_only_when_the_overlay_fails(tmp_path, monkeypatch, test_body, runs):
+    base, head = checkouts(tmp_path, {**FIX, "tests/test_new.py": test_body})
+    seen, real = [], verify._run
+
+    def counting(command, cwd, *args, **kwargs):
+        seen.append(cwd)
+        return real(command, cwd, *args, **kwargs)
+
+    monkeypatch.setattr(verify, "_run", counting)
+    replay_code_evidence("c1", "coder", f"{PYTEST_LINE} tests/test_new.py", base_dir=base, head_dir=head)
+    assert len(seen) == runs
+
+
+def test_i6_without_git_the_contrast_is_as_before(tmp_path):
+    base = write(tmp_path / "base", {"src/calc.py": CALC_BROKEN})
+    head = write(tmp_path / "head", {"src/calc.py": CALC_OK, "tests/test_new.py": HOLLOW_TEST})
+    found = replay_code_evidence("c1", "r", "test -f tests/test_new.py", base_dir=base, head_dir=head)
+    assert (found.verdict, found.contrast, found.overlay_exit_code) == (ClaimVerdict.VERIFIED, "strong", None)
+    assert found.reason == "base-vs-head contrast verified"
+
+
+def test_verify_records_the_contrast_and_finish_warns_about_weak_claims(mission, tmp_path, capsys):
+    store, flags = mission
+    pair = checkouts(tmp_path / "git", {"tests/test_new.py": HOLLOW_TEST})
+    complete(capsys, tmp_path, flags, claim(), {**claim(), "claim_id": "c2"}, {**claim(), "claim_id": "c3"})
+    for claim_id in ("c1", "c2", "c3"):
+        argv = verify_args(flags, pair, f"{PYTEST_LINE} tests/test_new.py", claim_id=claim_id)
+        assert run_json(capsys, *argv)[0] == 0
+    payload = store.events("m1")[-1].payload
+    assert {k: payload[k] for k in ("base_exit_code", "head_exit_code", "overlay_exit_code", "contrast")} == {
+        "base_exit_code": 4, "head_exit_code": 0, "overlay_exit_code": 0, "contrast": "weak"}
+
+    # c2 is verified again, strongly; c3 no longer stands verified: neither may be named.
+    strong = (project(tmp_path / "broken", CALC_BROKEN), project(tmp_path / "fixed", CALC_OK))
+    assert run_json(capsys, *verify_args(flags, strong, check_add(), claim_id="c2"))[0] == 0
+    store.append("m1", EventType.CLAIM_VERIFIED,
+                 {"claim_id": "c3", "verdict": "NOT_VERIFIED", "reason": "r", "contrast": "weak"}, "coder")
+    status = run_json(capsys, "status", *flags)[1]["evidence_coverage"]
+    assert status["weak_claims"] == [{"role": "coder", "claim_id": "c1"}]
+
+    code, out = run_json(capsys, "finish", *flags)
+    assert code == 0, out
+    g3, weak = out["warnings"]
+    assert "G3" in g3
+    assert "coder:c1" in weak and "c2" not in weak and "c3" not in weak
+    assert run_json(capsys, "finish", *flags)[1]["warnings"] == out["warnings"]
+
+
+def test_a_superseded_weak_claim_is_not_listed(mission, tmp_path, capsys):
+    store, flags = mission
+    complete(capsys, tmp_path, flags, claim())
+    store.append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "c1", "verdict": "VERIFIED", "contrast": "weak",
+        "evidence": {"command": "t", "mode": "REPLAY_VERIFIED", "exit_code": 0}}, "coder")
+    assert claim_coverage(store.events("m1"))["weak_claims"] == [{"role": "coder", "claim_id": "c1"}]
+    store.append("m1", EventType.CLAIM_SUPERSEDED, {"by": "coder-r2", "why": "w"}, "coder")
+    assert claim_coverage(store.events("m1"))["weak_claims"] == []
+
+
+def test_a_ledger_without_contrast_keys_still_loads_and_finishes(mission, tmp_path, capsys):
+    store, flags = mission
+    complete(capsys, tmp_path, flags, claim())
+    store.append("m1", EventType.CLAIM_VERIFIED, {
+        "claim_id": "c1", "verdict": "VERIFIED", "reason": "base-vs-head contrast verified",
+        "evidence": {"command": "t", "mode": "REPLAY_VERIFIED", "exit_code": 0}}, "coder")
+    assert run_json(capsys, "status", *flags)[1]["evidence_coverage"]["weak_claims"] == []
+    assert cli.main(["watch", *flags, "--once"]) == 0
+    assert cli.main(["audit", "--squad-dir", flags[-1]]) == 0
+    capsys.readouterr()
+    code, out = run_json(capsys, "finish", *flags)
+    assert code == 0 and len(out["warnings"]) == 1 and "G3" in out["warnings"][0]

@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
 from asw import cli, resources, spawn, web_lead
-from asw.evidence import claim_key, evaluate_claims, replayed_claims, superseded_claims
+from asw.evidence import claim_key, evaluate_claims, replayed_claims
 from asw.logfilter import start_filtered
 from asw.ownership import exclusive
 from asw.policy import build_worker_policy, git_helper_env
@@ -34,7 +34,6 @@ from asw.web_lead import (
     LEAD_PROVIDERS,
     _PROJECT_CONTEXT,
     _SQUAD_LINK_CONTEXT,
-    _lead_identity,
     _lead_running,
     _project_dir,
     _read_lead_json,
@@ -400,7 +399,7 @@ def _command_redacted(cmd: str, raw_cmd: str | None, clean: Callable[[Any], str]
 
 
 def _claim_timeout(state: Any) -> float:
-    """Per-side (base or head) timeout for claim replay: at least 120s, or recorded g3_timeout."""
+    """Per-run timeout for claim replay: at least 120s, or recorded g3_timeout."""
     raw = state.defaults.get("g3_timeout")
     if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0:
         return max(120.0, float(raw))
@@ -408,10 +407,13 @@ def _claim_timeout(state: Any) -> float:
 
 
 def _verify_timeout(state: Any, claim_count: int = 1) -> float:
-    """Outer timeout sized from claim count and ``asw verify`` parallelism so it never fires first."""
-    per_side = _claim_timeout(state)
+    """Outer timeout sized from claim count and ``asw verify`` parallelism so it never fires first.
+
+    A claim takes up to four runs: base, head, head's tests on base, and the control on a copy of head.
+    """
+    per_run = _claim_timeout(state)
     batches = max(1, (max(1, claim_count) + _VERIFY_PARALLELISM - 1) // _VERIFY_PARALLELISM)
-    return batches * 2.0 * per_side + 60.0
+    return batches * 4.0 * per_run + 60.0
 
 
 def _revision_ancestors(events: list[Any], role: str) -> list[str]:
@@ -727,7 +729,7 @@ def _launch_wave(
             allowed_prefixes=allowed_prefixes,
         )
         try:
-            _run(_start_command(root, mission, start_args, squad_link), timeout=_START_SPAWN_TIMEOUT)
+            _run(_start_command(root, mission, start_args, squad_link), timeout=web_lead._start_timeout(test, held_out))
         except (ValueError, OSError) as exc:
             detail = redact_text(str(exc))
             try:

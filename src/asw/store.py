@@ -913,10 +913,6 @@ def _role_spend(
     return out, incomplete
 
 
-def effective_spend_by_role(events: Iterable[LedgerEvent]) -> dict[str, tuple[float | None, int]]:
-    return _role_spend(effective_spend_by_launch(events))[0]
-
-
 def _sum_costs(costs: list[float | None]) -> tuple[float | None, bool]:
     if not costs:
         return 0.0, False

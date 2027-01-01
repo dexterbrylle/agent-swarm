@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import no_real_herdr  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, herdr, ownership, spawn
 from asw.policy import build_worker_policy
@@ -28,12 +29,6 @@ CONFIG = {"roles": {"worker": {"provider_family": "openai", "model": "m"}},
           "domains": {"code": {"read_only": True, "capabilities": ["read"]}}}
 PASS_RESULT = json.dumps({"role": "coder", "status": "PASS", "summary": "done cleanly",
                           "claims": [], "artifacts": [], "blocked_reason": None})
-
-
-@pytest.fixture(autouse=True)
-def no_real_herdr(monkeypatch):
-    monkeypatch.setattr(herdr, "_RUNNER", lambda *a, **k: pytest.fail("real herdr-core called"))
-    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
 
 
 @pytest.fixture(autouse=True)

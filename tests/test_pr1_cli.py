@@ -7,6 +7,7 @@ python commands, and the only secrets are built at run time.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shlex
@@ -17,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import sandbox  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli
 from asw import spawn as spawn_module
@@ -26,14 +28,6 @@ from asw.spawn import mission_state
 from asw.store import LedgerStore
 
 REPO = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture(autouse=True)
-def sandbox(tmp_path, monkeypatch):
-    for name, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "xdg")):
-        (tmp_path / sub).mkdir()
-        monkeypatch.setenv(name, str(tmp_path / sub))
-    monkeypatch.delenv("HC_TERMINAL_SOCKET", raising=False)
 
 
 @pytest.fixture
@@ -248,16 +242,33 @@ def test_p1b_an_unchanged_worker_still_verifies(tmp_path, config, capsys):
 def _race(capsys, monkeypatch, tmp_path, config, flags, specs):
     """Run the given ``cmd_spawn`` argv lists in threads, all held at the point where the old code
     had already read its state, so each one decides on the same stale view."""
-    gate = threading.Barrier(len(specs), timeout=20)
-    real = cli._launch_limits
+    gate = threading.Event()
+    arrived: list[None] = []
+    locked_out: list[None] = []
+    real, real_flock = cli._launch_limits, fcntl.flock
+
+    def release():
+        # Everyone is here, or one is here and the kernel is keeping the other out until it leaves.
+        if len(arrived) == len(specs) or (arrived and locked_out):
+            gate.set()
+
+    def watched_flock(fd, operation):
+        try:
+            return real_flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if operation & fcntl.LOCK_NB:
+                raise
+        locked_out.append(None)
+        release()
+        return real_flock(fd, operation)
 
     def held(*args, **kwargs):
-        try:
-            gate.wait()
-        except threading.BrokenBarrierError:
-            pass
+        arrived.append(None)
+        release()
+        gate.wait(20)
         return real(*args, **kwargs)
 
+    monkeypatch.setattr(fcntl, "flock", watched_flock)
     monkeypatch.setattr(cli, "_launch_limits", held)
     codes = [None] * len(specs)
     outs: list[str] = [""] * len(specs)

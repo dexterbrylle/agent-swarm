@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import stat
 import subprocess
 import sys
@@ -17,6 +16,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from _helpers import _stop_pid  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, spawn, web
 from asw.schema import EventType
@@ -24,26 +24,6 @@ from asw.store import LedgerStore
 
 REPO = Path(__file__).resolve().parents[1]
 PYTHONPATH = str(REPO / "src")
-
-
-def _stop_pid(pid: int | None) -> None:
-    if not pid or pid <= 0:
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return
-        time.sleep(0.05)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
 
 
 def _read_json(path: Path) -> dict:
@@ -142,6 +122,7 @@ def test_start_opens_detached_dashboard_and_protects_token(tmp_path, monkeypatch
 
         # Second start reuses the same dashboard.
         monkeypatch.setattr(cli.webbrowser, "open", lambda u: opened.append(u) or True)
+        monkeypatch.chdir(tmp_path)  # without --base, start takes the cwd's repo
         code = cli.main([
             "start", "Second mission", "--done", "Done",
             "--mission-id", "m2", "--squad-dir", str(squad), "--config", str(cfg),
@@ -158,6 +139,7 @@ def test_start_opens_detached_dashboard_and_protects_token(tmp_path, monkeypatch
 
 
 def test_start_does_not_redact_secret_like_dashboard_token(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)  # without --base, start takes the cwd's repo
     monkeypatch.delenv("ASW_NO_DASHBOARD", raising=False)
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("SSH_CONNECTION", raising=False)
@@ -295,6 +277,7 @@ def test_auto_dashboard_stops_when_idle_and_manual_does_not(tmp_path):
 
 
 def test_off_switches_ci_ssh_amend_and_errors(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)  # without --base, start takes the cwd's repo
     calls: list[str] = []
     opened: list[str] = []
     monkeypatch.setattr(web, "ensure_dashboard", lambda _root: calls.append("start") or {"url": "http://127.0.0.1:9999/#tok", "started": True})

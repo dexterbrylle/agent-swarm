@@ -18,11 +18,12 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import state_of  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401  (suite isolation: git/asw never walk above the temp root)
 
 from asw import cli, spawn
 from asw.schema import EventType, to_canonical_json
-from asw.spawn import is_group_alive, mission_state
+from asw.spawn import is_group_alive
 from asw.store import LedgerStore
 from asw.verify import bundle_digest, lock_held_out_bundle
 
@@ -122,10 +123,6 @@ def complete(capsys, flags, tmp_path, role, **kwargs):
     return out
 
 
-def state_of(store):
-    return mission_state(store.events("m1"))
-
-
 def kinds(store):
     return [e.event_type for e in store.events("m1")]
 
@@ -186,6 +183,18 @@ def test_i1_parallel_asw_processes_append_without_loss(mission, tmp_path, capsys
     assert all(e["payload"]["evidence"] == blob for e in events if e["event_type"] == "decision")
     code, status = asw(capsys, "status", *flags)
     assert code == 0 and len(status["decisions"]) == 8 and status["event_count"] == 10
+
+
+def test_i1_an_ascii_stdout_records_a_decision_once(mission):
+    store, flags = mission
+    done = subprocess.run(
+        [sys.executable, "-m", "asw.cli", "decide", *flags, "--role", "w", "--what", "w", "--why", "café",
+         "--evidence", "e", "--result", "ok"],
+        env={**os.environ, "PYTHONPATH": SRC, "PYTHONIOENCODING": "ascii"}, capture_output=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stdout
+    assert json.loads(done.stdout.decode("ascii"))["event"]["payload"]["why"] == "caf?"
+    assert [e.payload["why"] for e in store.events("m1") if e.event_type is EventType.DECISION] == ["café"]
 
 
 def test_i1_a_second_start_cannot_overwrite_a_mission(mission, tmp_path, capsys):

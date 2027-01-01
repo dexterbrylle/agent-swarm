@@ -19,6 +19,12 @@ make test
 make check-wheel
 ```
 
+`make test` runs the suite in parallel. Use `make test PYTEST_FLAGS=-q` to run it serially.
+
+For dashboard changes, `make web-test` runs the component tests and `make web-e2e` loads the built dashboard in Chromium (run `make web-build` first; install the browser once with `cd web && npx playwright install --no-shell chromium`).
+
+The property tests run the same examples every time. To search with random ones, run `ASW_PROPERTY_EXAMPLES=20000 uv run pytest -q -n auto tests/test_properties.py`.
+
 The offline demo is available only in a checkout, not in the wheel:
 
 ```sh

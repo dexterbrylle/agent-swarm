@@ -769,6 +769,7 @@ def _pump_pty(
     *,
     wake_fd: int | None = None,
     forward_pending: Callable[[], None] = lambda: None,
+    release_slave: Callable[[], None] = lambda: None,
 ) -> None:
     sanitizer = _TerminalSanitizer(secrets)
     os.set_blocking(master_fd, False)
@@ -794,6 +795,7 @@ def _pump_pty(
             ready = selector.select(0.05 if exited else 0.5)
             events_by_fd = {key.fd: events for key, events in ready}
             if exited and not ready and master_fd in open_fds:
+                release_slave()  # drained, so the last close discards nothing and the read below sees EOF
                 events_by_fd[master_fd] = selectors.EVENT_READ
             for fd, events in events_by_fd.items():
                 if fd == wake_fd:
@@ -897,6 +899,12 @@ def pty_main(argv: list[str]) -> int:
     pending_signals: list[int] = []
     winch_pending = False
 
+    def release_slave() -> None:
+        nonlocal slave_fd
+        if slave_fd is not None:
+            os.close(slave_fd)
+            slave_fd = None
+
     def handle_signal(number: int, frame: Any) -> None:
         nonlocal winch_pending
         if number == signal.SIGWINCH:
@@ -969,8 +977,8 @@ def pty_main(argv: list[str]) -> int:
                 except OSError:
                     pass
                 return START_FAILED
-            os.close(slave_fd)
-            slave_fd = None
+            # slave_fd stays open: if the child has already exited, closing the last one here makes macOS
+            # wait for a reader that is not running yet, then throw the child's output away.
             try:
                 watch_r, watch_w = os.pipe()
                 pid = os.fork()
@@ -987,14 +995,14 @@ def pty_main(argv: list[str]) -> int:
                         stderr_fd = None
                     _watch_child(
                         watch_r, proc.pid,
-                        (watch_w, master_fd, stdin_fd, stdout_fd, stderr_fd, wake_r, wake_w,
+                        (watch_w, master_fd, slave_fd, stdin_fd, stdout_fd, stderr_fd, wake_r, wake_w,
                          log._fd if log is not None else None),
                     )
                 os.close(watch_r)
                 watch_pid = pid
             _pump_pty(
                 proc, master_fd, stdin_fd if forward_stdin else None, stdout_fd, log, secrets,
-                wake_fd=wake_r, forward_pending=forward_pending,
+                wake_fd=wake_r, forward_pending=forward_pending, release_slave=release_slave,
             )
     finally:
         signal.set_wakeup_fd(-1)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -16,6 +15,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from _helpers import _stop_pid  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, spawn, web, web_actions, web_lead
 from asw.schema import EventType
@@ -23,26 +23,6 @@ from asw.store import LedgerStore
 
 REPO = Path(__file__).resolve().parents[1]
 PYTHONPATH = str(REPO / "src")
-
-
-def _stop_pid(pid: int | None) -> None:
-    if not pid or pid <= 0:
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return
-        time.sleep(0.05)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
 
 
 def _init_repo(path: Path) -> Path:

@@ -10,7 +10,6 @@ writes the files again from the ledger.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from asw.evidence import claim_coverage

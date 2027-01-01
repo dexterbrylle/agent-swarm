@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import _make_stub  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, spawn, web, web_actions, web_lead
 from asw.schema import EventType
@@ -28,14 +29,6 @@ def _init_repo(path: Path) -> Path:
     cli._git(path, "add", "app.txt")
     cli._git(path, "commit", "-q", "-m", "base")
     return path
-
-
-def _make_stub(directory: Path, name: str, script: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    stub = directory / name
-    stub.write_text("#!/bin/sh\n" + script)
-    stub.chmod(0o755)
-    return stub
 
 
 def test_start_lead_claude_pi_guards_prompt_stdin_and_rollback(tmp_path, monkeypatch):

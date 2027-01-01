@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import _make_stub  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, spawn, web, web_actions, web_lead
 from asw.schema import EventType
@@ -54,14 +55,6 @@ def _init_repo(path: Path) -> tuple[Path, str, str]:
     base = _git(path, "rev-parse", "HEAD")
     main = _git(path, "symbolic-ref", "--short", "HEAD")
     return path, base, main
-
-
-def _make_stub(directory: Path, name: str, script: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    stub = directory / name
-    stub.write_text("#!/bin/sh\n" + script)
-    stub.chmod(0o755)
-    return stub
 
 
 def _worker_stub(directory: Path, name: str = "claude") -> Path:
@@ -478,7 +471,7 @@ def test_approve_verify_failure_timeout_and_retry_without_remerge(tmp_path, monk
         "head_sha": ctx["head_sha"], "claim_commands": {"c1": "grep -q change app.txt"},
     })
     assert code == 422 and "timed out" in body["error"]
-    assert seen_timeouts == [360.0]
+    assert seen_timeouts == [660.0]
     assert (repo / "app.txt").read_text() == "base\n"
 
     # Claim changed during verify -> 409 without merging
@@ -1045,8 +1038,8 @@ def test_verify_sigterm_kills_replay_orphans_and_scales_timeouts(tmp_path, monke
     argv, outer_timeout = captured_argv[0]
     inner_timeout = float(argv[argv.index("--timeout") + 1])
     assert inner_timeout == 120.0
-    assert outer_timeout == 540.0
-    assert 2 * 2 * inner_timeout < outer_timeout
+    assert outer_timeout == 1020.0
+    assert 2 * 4 * inner_timeout < outer_timeout
 
     # Real SIGTERM test: replay fails fast on base and spawns a tagged sleeper on head.
     pid_file = tmp_path / "sleeper.pid"
@@ -1462,7 +1455,7 @@ def test_approve_timeout_scales_with_g3_timeout_and_claim_count(tmp_path, monkey
     argv, outer = captured[0]
     inner = float(argv[argv.index("--timeout") + 1])
     assert inner == 300.0
-    assert outer == 1260.0
+    assert outer == 2460.0
 
 
 def test_failed_or_reaped_revision_returns_original_to_review(tmp_path, monkeypatch):

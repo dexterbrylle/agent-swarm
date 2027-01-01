@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unicodedata
 import webbrowser
 from contextlib import contextmanager, nullcontext, suppress
@@ -36,7 +37,6 @@ from asw.ownership import OwnedDirectory, claimed_directory, exclusive
 from asw.policy import (
     EnvPolicy,
     _canonical_provider as canonical_provider,
-    _load_basic_toml,
     assert_cross_vendor,
     build_shared_prefix,
     build_worker_policy,
@@ -48,7 +48,6 @@ from asw.policy import (
     resolve_harness,
     resolve_role_model,
     strip_vendor_labels,
-    tomllib,
 )
 from asw.projections import publish
 from asw.redact import (
@@ -126,6 +125,7 @@ from asw.store import (
 from asw.verify import (
     DIRTY_REFUSAL,
     bundle_digest,
+    check_held_out_on_base,
     evaluate_all_gates,
     git_head,
     kill_active_replays,
@@ -163,6 +163,7 @@ DEFAULT_SESSION = "agent-swarm"
 
 EXIT_OK, EXIT_GATE_BLOCKED, EXIT_ERROR = 0, 1, 2
 BUNDLE_PIN = "held_out_bundle_sha256"
+BASE_CHECK = "held_out_base_check"
 G3_PERSISTED = (
     "passed", "exit_code", "reason", "tamper_detected", "protected_paths", "manifest_ok", "manifest_sha256",
     "held_out_bundle", "base_sha", "head_sha",
@@ -171,6 +172,12 @@ G3_PERSISTED = (
 
 def _emit(data: Any) -> None:
     print(to_canonical_json(redact_data(to_dict(data))[0]), flush=True)
+
+
+def _replace_unencodable() -> None:
+    """An ASCII or Latin-1 stdout prints "?", so a command cannot fail after it has already recorded."""
+    if reconfigure := getattr(sys.stdout, "reconfigure", None):  # a StringIO has none
+        reconfigure(errors="replace")  # stderr already defaults to backslashreplace
 
 
 class _Parser(argparse.ArgumentParser):
@@ -301,10 +308,6 @@ def user_config_path() -> Path:
     return base / "agent-swarm" / "config.toml"
 
 
-def _parse_toml_text(text: str) -> dict[str, Any]:
-    return tomllib.loads(text) if tomllib is not None else _load_basic_toml(text)
-
-
 def _validate_ledger_root(raw: Any, source: str, *, validate_fs: bool = False) -> Path:
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"ledger_root in {source} must be a non-empty string")
@@ -337,7 +340,7 @@ def _write_ledger_root(cfg_path: Path, root: Path) -> None:
         new_text = new_line
     else:
         existing = cfg_path.read_text(encoding="utf-8")
-        _parse_toml_text(existing)  # never overwrite a malformed config
+        tomllib.loads(existing)  # never overwrite a malformed config
         lines = existing.splitlines(keepends=True)
         table_idx = next(
             (i for i, line in enumerate(lines) if re.match(r"^\s*\[", line)),
@@ -352,7 +355,7 @@ def _write_ledger_root(cfg_path: Path, root: Path) -> None:
         else:
             lines.insert(table_idx, new_line)
         new_text = "".join(lines)
-    parsed = _parse_toml_text(new_text)
+    parsed = tomllib.loads(new_text)
     if parsed.get("ledger_root") != str(root):
         raise ValueError(f"Failed to update ledger_root in {cfg_path}")
     write_private_text(cfg_path, new_text)
@@ -753,6 +756,9 @@ def _resolve_mission_config(
 @contextmanager
 def _sigterm_as_exit(on_signal: Any = None):
     """Turn SIGTERM into SystemExit so finally/rollback blocks clean up child worktrees and replays."""
+    if threading.current_thread() is not threading.main_thread():  # only the main thread gets signals
+        yield
+        return
     previous = signal.getsignal(signal.SIGTERM)
 
     def _handler(signum: int, _frame: Any) -> None:
@@ -868,7 +874,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     base_repo = git_toplevel(Path(args.base or ".").resolve())
     config_path = _start_config_path(args.config, base_repo=base_repo)
     config = _config(config_path)
-    env_policy_from_config(config)
+    env_policy = env_policy_from_config(config)
     root = _worktree_root(config)
     pairs = _parse_pairs(args.pair, config)
     budget = validate_budget({name: value for name in BUDGET_FLAGS if (value := getattr(args, name)) is not None})
@@ -891,7 +897,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             raise ValueError("A base worktree needs [runtime].worktree_root in the config")
         base_sha = _git(base_repo, "rev-parse", "HEAD").stdout.strip()
         _, base_dir = _checked_base_dir(root, mission_id)
-    given_bundle = pin = store = None
+    given_bundle = pin = store = base_check = None
     bundle: OwnedDirectory | None = None
     base: OwnedDirectory | None = None
     try:
@@ -912,6 +918,9 @@ def cmd_start(args: argparse.Namespace) -> int:
                     if not _base_is_below(resolved_root, base.path):
                         raise ValueError(f"Mission worktree directory escapes the worktree root: {base_dir}")
                     base_identity = _path_identity(base_dir)
+            if bundle is not None:
+                base_check = check_held_out_on_base(base_dir, bundle.path, g3_cmd, timeout_s=args.test_timeout,
+                                                    env_policy=env_policy)
 
             defaults = {
                 "config": config_path,
@@ -934,6 +943,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             if pin:
                 plan[BUNDLE_PIN] = pin
                 plan["held_out_bundle_given"] = given_bundle
+                plan[BASE_CHECK] = base_check
             if base_identity is not None:
                 plan["worktree_identities"] = {str(base_dir): base_identity}
             if squad_link is not None:
@@ -964,7 +974,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if open_dashboard is not False and not args.no_dashboard and os.environ.get("ASW_NO_DASHBOARD") != "1":
         dashboard = _open_dashboard(squad)
     payload = {"ok": True, "mission_id": mission_id, "squad_dir": squad.resolve(), "ledger": store.db_path.resolve(),
-               "defaults": defaults, **({BUNDLE_PIN: pin} if pin else {})}
+               "defaults": defaults, **({BUNDLE_PIN: pin, BASE_CHECK: base_check} if pin else {})}
     safe = redact_data(to_dict(payload))[0]
     if dashboard is not None:
         safe["dashboard"] = dashboard
@@ -986,7 +996,7 @@ def _start_amend(args: argparse.Namespace) -> int:
     with _mission_lock(store, mission_id):
         with store.transaction() as tx:
             state = _state_in(tx, mission_id)
-        _, config, _ = _resolve_mission_config(args, state.defaults)
+        _, config, env_policy = _resolve_mission_config(args, state.defaults)
         pairs = _parse_pairs(args.pair, config)
         budget = validate_budget({
             name: value for name in BUDGET_FLAGS if (value := getattr(args, name)) is not None
@@ -1014,6 +1024,14 @@ def _start_amend(args: argparse.Namespace) -> int:
             held_root = (Path(args.held_out_root).resolve() if args.held_out_root
                          else Path(state.defaults.get("base_repo") or Path.cwd()).resolve())
             bundle, pin = _lock_bundle(args.held_out, held_root, Path(given))
+            try:
+                with _sigterm_as_exit():
+                    payload[BASE_CHECK] = check_held_out_on_base(
+                        state.defaults.get("base_dir"), bundle.path, state.defaults.get("g3_cmd"),
+                        timeout_s=state.defaults.get("g3_timeout") or 120.0, env_policy=env_policy)
+            except BaseException:
+                _roll_back(store, mission_id, bundle, None, None)
+                raise
             payload.update({BUNDLE_PIN: pin, "held_out_bundle_given": given,
                             "defaults": {**state.defaults, "held_out_bundle": str(bundle.path)}})
         noop = False
@@ -1055,7 +1073,7 @@ def _start_amend(args: argparse.Namespace) -> int:
             _emit({"ok": True, "mission_id": mission_id, "event": None, "already_applied": True})
             return EXIT_OK
         _emit({"ok": True, "mission_id": mission_id, "event": event,
-               **({BUNDLE_PIN: payload[BUNDLE_PIN]} if BUNDLE_PIN in payload else {})})
+               **({name: payload[name] for name in (BUNDLE_PIN, BASE_CHECK) if name in payload})})
         return EXIT_OK
 
 
@@ -1265,29 +1283,6 @@ def cmd_scrub(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _guarded_result(store: LedgerStore, args: argparse.Namespace) -> tuple[Any, list[str]]:
-    """The worker's result, from ``--result-file`` or from its own output, checked by the guard.
-
-    Tokens and cost are always the host's own observation when the worker's CLI output has
-    any; only a result file with none keeps the file's numbers.
-    """
-    def reject_constant(name: str) -> None:
-        raise ValueError(f"Non-finite number in result file: {name}")
-
-    if args.result_file is None:
-        _, data, _, _ = collect_worker_result(store, args.mission_id, args.role, squad_dir=args.squad_dir)
-    else:
-        data = json.loads(Path(args.result_file).read_text(encoding="utf-8"), parse_constant=reject_constant)
-        tokens, cost = host_usage(store, args.mission_id, args.role)
-        if isinstance(data, dict) and (tokens or cost is not None):
-            data = {**data, "tokens_used": tokens, "cost_usd": cost}
-    result, flags = guard_worker_result(data)
-    if result.role != args.role:
-        raise ValueError(f"Result role {result.role!r} does not match role {args.role!r}")
-    redacted_result, _ = redact_data(result)
-    return redacted_result, flags
-
-
 def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
     """Best effort: the outcome is already recorded, and G1 still sees a survivor. Collecting again retries."""
     details = state.workers.get(role, {}).get("details", {})
@@ -1298,12 +1293,6 @@ def _discard_worker_terminal(state: MissionState, role: str) -> dict[str, Any]:
         return {"herdr_cleanup": herdr.kill_and_remove_terminal(details["terminal_id"], labels=labels)}
     except (herdr.HerdrError, ValueError) as exc:
         return {"herdr_cleanup": {"terminal_id": details["terminal_id"], "error": redact_text(str(exc))}}
-
-
-def _fail_payload(store: LedgerStore, mission_id: str, role: str, reason: str) -> dict[str, Any]:
-    """The failure reason plus any spend the worker's CLI output shows, so failed runs count too."""
-    tokens, cost = host_usage(store, mission_id, role)
-    return {"reason": redact_text(reason), **({"tokens_used": tokens, "cost_usd": cost} if tokens or cost is not None else {})}
 
 
 def _is_managed_base(defaults: Mapping[str, Any], mission_id: str, path: Path) -> bool:
@@ -1942,6 +1931,23 @@ def _capture_cleanup(events: list[LedgerEvent], roles: Iterable[str] | None = No
     return cleanup
 
 
+def _finish_warnings(state: MissionState, events: list[LedgerEvent], coverage: Mapping[str, Any]) -> list[str]:
+    """What passed the gates but should not be taken as proof. All from the ledger, so a retry repeats it."""
+    warnings = []
+    if state.gate_results.get("G3", {}).get("status") == "NOT_CONFIGURED":
+        warnings.append("G3 is not configured: no test command was run on the finished work.")
+    check = next((e.payload[BASE_CHECK] for e in reversed(events)
+                  if e.event_type is EventType.MISSION_PLAN and e.payload.get(BASE_CHECK)), {})
+    if check.get("status") == "passes_on_base":
+        warnings.append("The held-out tests already passed on base, before any work: they may test nothing new.")
+    if weak := coverage["weak_claims"]:
+        names = ", ".join(f"{claim['role']}:{claim['claim_id']}" for claim in weak)
+        more = coverage["weak_claims_truncated"]
+        warnings.append(f"Weak evidence for {names}{f' and {more} more' if more else ''}: "
+                        "each verify reason says why.")
+    return warnings
+
+
 def cmd_finish(args: argparse.Namespace) -> int:
     """Finish the mission once. On a finished one, complete what is left and report the same result."""
     store = LedgerStore(args.squad_dir)
@@ -1964,6 +1970,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
         "status": state.status,
         "gate_results": state.gate_results,
         "evidence_coverage": coverage,
+        "warnings": _finish_warnings(state, events, coverage),
         "artifacts": [out / "result.json", out / "resume.md", out / "decisions.tsv"],
         "pruned": prune_result.removed,
         "prune_errors": prune_result.errors,
@@ -1980,6 +1987,8 @@ def _verdict_payload(claim_id: str, replay: Any, evidence: EvidenceRecord | None
         "claim_id": claim_id,
         "verdict": replay.verdict,
         "reason": replay.reason,
+        **{name: getattr(replay, name, None)
+           for name in ("base_exit_code", "head_exit_code", "overlay_exit_code", "contrast")},
     }
     if evidence is not None:
         payload["evidence"] = evidence
@@ -2436,116 +2445,14 @@ def render_dashboard(
     return "\n".join(_watch_clip(line, width) for line in lines)
 
 
-def _watch_tui(args: argparse.Namespace) -> int:
-    from asw import tui
-
-    path = Path(args.squad_dir) / DB_NAME
-    identity = previous = store = None
-    spellings: list[str] = []
-    cached_mission = cached_state = cached_replayed = None
-    cached_events: list[LedgerEvent] = []
-    shown_mission: str | None = None
-    ignored_current: str | None = None
-
-    def reset() -> None:
-        nonlocal previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
-        previous = None
-        spellings = []
-        cached_mission = cached_state = cached_replayed = None
-        cached_events = []
-
-    def poll_snapshot(pinned: str | None) -> Any:
-        nonlocal identity, store, previous, spellings, cached_mission, cached_state, cached_replayed, cached_events
-        nonlocal shown_mission, ignored_current
-        rendering = False
-        try:
-            stat = path.stat()
-            stamp = (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
-            if identity != stamp:
-                store = LedgerStore(args.squad_dir)
-                identity = stamp
-                reset()
-            requested, sticky, ignored_current = _watch_selection(
-                pinned, args.squad_dir, shown_mission, ignored_current)
-            if requested is not None and requested != cached_mission:
-                reset()
-            try:
-                events = store.status_events(requested, previous)
-            except ValueError as exc:
-                fallback, ignored_current = _watch_recovery(
-                    requested, pinned, sticky, shown_mission, ignored_current, exc)
-                if not fallback:
-                    raise
-                requested = None
-                reset()
-                events = store.status_events(None, previous)
-            if events:
-                mission_id = events[-1].mission_id
-                if mission_id != cached_mission:
-                    reset()
-                state = mission_state(events)
-                replayed = replayed_claims(events)
-                spellings = held_out_redactions(state, events)
-                previous = (state.mission_id, events[-1].seq)
-                cached_mission, cached_state, cached_replayed, cached_events = (
-                    state.mission_id, state, replayed, events)
-                shown_mission = state.mission_id
-            if cached_state is None:
-                return tui.waiting_snapshot("no mission events")
-            rendering = True
-            result_path = Path(args.squad_dir) / cached_state.mission_id / "result.json"
-            return tui.build_snapshot(
-                cached_state, utc_now(), cached_replayed, spellings=spellings, events=cached_events,
-                result_path=result_path, needs_collect_fn=_needs_collect, age_seconds_fn=_age_seconds,
-            )
-        except (OSError, ValueError, sqlite3.DatabaseError, AttributeError, KeyError, TypeError) as exc:
-            message = str(exc)
-            if isinstance(exc, FileNotFoundError):
-                reason = "no ledger yet"
-            elif message.startswith("Unknown mission:"):
-                reason = "Unknown mission"
-                shown_mission = None
-            elif message == "No mission in this ledger":
-                reason = message
-            elif rendering:
-                secrets = (*sensitive_env_values(), *spellings)
-                reason = one_line(redact_held_out(redact_output(message, secrets), spellings))
-            else:
-                reason = "cannot read ledger"
-            identity = None
-            reset()
-            return tui.waiting_snapshot(reason)
-
-    def read_log(index: int) -> tuple[str, ...]:
-        from asw.watch_log import worker_tail
-
-        state = cached_state
-        roles = sorted(state.workers) if state is not None else []
-        if not 0 <= index < len(roles):
-            return ()
-        # build_snapshot uses this same role order, before display redaction.
-        role = roles[index]
-        details = state.workers[role].get("details") or {}
-        return worker_tail(Path(args.squad_dir), state.mission_id, role, details, spellings)
-
-    return tui.run_tui(
-        log_fn=read_log,
-        squad_dir=args.squad_dir,
-        mission_id=args.mission_id,
-        interval=args.interval,
-        once=args.once,
-        poll_fn=poll_snapshot,
-    )
-
-
 def cmd_watch(args: argparse.Namespace) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise ValueError("--interval must be positive and finite")
     if getattr(args, "web", False):
         from asw.web import serve
 
-        if args.once or args.render_tui is not None:
-            raise ValueError("--web cannot be combined with --once or --[no-]render-tui")
+        if args.once:
+            raise ValueError("--web cannot be combined with --once")
         web_kwargs: dict[str, Any] = {}
         if getattr(args, "project_dir", None):
             web_kwargs["project"] = Path(args.project_dir)
@@ -2555,11 +2462,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
             web_kwargs["auto"] = bool(args.auto)
             web_kwargs["lock_held"] = bool(args.lock_held)
         return serve(Path(args.squad_dir).absolute(), args.mission_id, args.interval, **web_kwargs)
-    tui = args.render_tui
-    if tui is None:  # pipes and --once keep the plain text that scripts read
-        tui = not args.once and sys.stdin.isatty() and sys.stdout.isatty()
-    if tui:
-        return _watch_tui(args)
     path = Path(args.squad_dir) / DB_NAME
     identity = previous = None
     spellings: list[str] = []
@@ -5294,8 +5196,6 @@ def _build_parser() -> argparse.ArgumentParser:
     status.add_argument("--watch", action="store_true", help="a live dashboard")
     status.add_argument("--interval", type=float, default=1.0)
     status.add_argument("--once", action="store_true")
-    status.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
-                        help="with --watch, use the animated TUI (default in a terminal)")
     status.add_argument("--write-resume", action="store_true")
     status.add_argument("--full", action="store_true", help="print full text without the default caps")
     status.add_argument("--inline-caps", action="store_true",
@@ -5340,8 +5240,6 @@ def _build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--web", action="store_true", help="serve a local dashboard with swarm launch controls")
     watch.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     watch.add_argument("--lock-held", action="store_true", help=argparse.SUPPRESS)
-    watch.add_argument("--render-tui", action=argparse.BooleanOptionalAction,
-                       help="interactive dashboard (default in a terminal). Use Up/Down to select a worker and Enter for logs")
 
     move = add("move-ledger", cmd_move_ledger, "move the ledger into the central folder", mission="none",
                squad="lenient")
@@ -5453,6 +5351,7 @@ def _project_move_lock(directory: Path, *, exclusive: bool, require_lock: bool, 
 
 
 def main(argv: list[str] | None = None) -> int:
+    _replace_unencodable()
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
@@ -5478,19 +5377,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # --- agent-swarm launcher ---------------------------------------------------
-
-
-def _runtime_config(cwd: Path) -> dict[str, str]:
-    """``[runtime]`` from agentswarm.toml in ``cwd`` (else the bundled defaults), over defaults.
-
-    Read with ``load_config``, so it also works on Python 3.10, which has no TOML module.
-    """
-    local = Path(cwd) / "agentswarm.toml"
-    try:
-        runtime = load_config(local if local.is_file() else None).get("runtime", {})
-    except (OSError, ValueError):
-        runtime = {}
-    return _launch_runtime(runtime)
 
 
 def _launch_runtime(runtime: dict[str, Any]) -> dict[str, str]:
@@ -5531,7 +5417,6 @@ def build_launch_plan(
         "-m",
         "asw.cli",
         "watch",
-        "--render-tui",
         "--squad-dir",
         squad_path,
     ]
@@ -5581,6 +5466,7 @@ def _execute_plan(plan: dict[str, Any]) -> int:
 
 
 def agent_swarm_main(argv: list[str] | None = None) -> int:
+    _replace_unencodable()
     parser = _Parser(prog="agent-swarm", description="Start a lead agent for an agent-swarm mission")
     parser.add_argument("--version", action="version", version=f"%(prog)s {resources.package_version()}")
     parser.add_argument("prompt", nargs="?")

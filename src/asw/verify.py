@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -23,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Callable, Iterable
 
@@ -47,6 +49,11 @@ RUNNER_FILES = frozenset(
     {"conftest.py", "pytest.py", "pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg",
      "sitecustomize.py", "usercustomize.py"}
 )
+# Head's versions of these are what `replay_code_evidence` runs on base's code.
+TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec"})
+TEST_NAMES = ("test_*.py", "*_test.*", "*.test.*", "*.spec.*", "conftest.py")
+_PYTEST_COMMAND = re.compile(r"(?:^|[\s/;&|])(?:pytest|py\.test)(?=$|[\s;&|])")
+_LOAD_FAILURE = re.compile(r"ModuleNotFoundError|ImportError|Cannot find module|Failed to resolve import")
 PIN_MISMATCH = "manifest_sha256 mismatch against pre-dispatch pin"
 SCRUBBED_ENV = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 
@@ -61,6 +68,8 @@ class ReplayResult:
     head_exit_code: int | None
     artifact_hash: str | None
     reason: str
+    contrast: str | None = None  # "strong", or "weak" when the contrast proves little
+    overlay_exit_code: int | None = None  # head's test files run on base's code
 
 
 # --- running commands -------------------------------------------------------
@@ -158,11 +167,18 @@ def replay_code_evidence(
     timeout_s: float = 60.0,
     env_policy: EnvPolicy | None = None,
 ) -> ReplayResult:
-    """VERIFIED only when the command fails on base and passes on head."""
+    """VERIFIED only when the command fails on base and passes on head.
 
-    def result(verdict: ClaimVerdict, reason: str, base: int | None = None, head: int | None = None):
+    A failure on plain base may only mean that the test is not there yet, so when test files differ
+    between the two Git checkouts, head's tests are also run on base's code, and must fail there.
+    That failure counts in full only if the command passes on an equally bare copy of head.
+    """
+
+    def result(verdict: ClaimVerdict, reason: str, base: int | None = None, head: int | None = None,
+               contrast: str | None = None, overlay: int | None = None):
         return ReplayResult(
             claim_id, role, verdict, EvidenceMode.REPLAY_VERIFIED, base, head, None, redact_text(reason),
+            contrast, overlay,
         )
 
     if not (command and (command.strip() if isinstance(command, str) else True)):
@@ -239,10 +255,93 @@ def replay_code_evidence(
     if head_code != 0:
         return result(ClaimVerdict.NOT_VERIFIED, f"head command failed with exit {head_code}",
                       base_code, head_code)
-    if base_code == 0:
+    overlay = (_run_head_tests_on_base(command, base_dir, head_dir, timeout_s, env_policy)
+               if git_dirs["base"] and git_dirs["head"] else None)
+    only_tests, overlay_code, unproven = overlay or (False, None, None)
+    weak = ("head changes only test files, so there is no code change to contrast" if only_tests else unproven)
+    if overlay is not None and not weak and overlay_code == 0:
+        return result(ClaimVerdict.NOT_VERIFIED, "tautology: head's tests pass on base's code too",
+                      base_code, head_code, None, overlay_code)
+    # Head's tests failing on base's code is a contrast even when plain base passed, lacking them.
+    if base_code == 0 and (overlay is None or weak):
         return result(ClaimVerdict.NOT_VERIFIED, "tautology: command passes on both base and head",
-                      base_code, head_code)
-    return result(ClaimVerdict.VERIFIED, "base-vs-head contrast verified", base_code, head_code)
+                      base_code, head_code, "weak" if only_tests else None, overlay_code)
+    reason = f"weak contrast: {weak}" if weak else "base-vs-head contrast verified"
+    return result(ClaimVerdict.VERIFIED, reason, base_code, head_code, "weak" if weak else "strong", overlay_code)
+
+
+def _is_test_path(name: str) -> bool:
+    path = PurePosixPath(name)
+    return (bool(TEST_DIRS.intersection(path.parts[:-1]))
+            or any(fnmatchcase(path.name, pattern) for pattern in TEST_NAMES))
+
+
+def _could_not_run(command: list[str] | str, code: int | None, stdout: str, stderr: str) -> str | None:
+    """Why a failed run says nothing about the code under test, or None when its tests ran and failed."""
+    text = command if isinstance(command, str) else " ".join(command)
+    if code is None:
+        return "it timed out"
+    if code < 0 or code in (126, 127):
+        return f"the command could not run (exit {code})"
+    if code != 1 and _PYTEST_COMMAND.search(text):
+        return f"pytest ended with exit {code}, not with failed tests"
+    if _LOAD_FAILURE.search(stdout) or _LOAD_FAILURE.search(stderr):
+        return "a module or import could not be loaded"
+    return None
+
+
+def _passes_on_copy(
+    command: list[str] | str, root: Path, files: dict[str, tuple[str, str]], timeout_s: float,
+    env_policy: EnvPolicy | None,
+) -> bool:
+    try:
+        with tempfile.TemporaryDirectory(prefix="asw-control-") as scratch:
+            _copy_tree(root, files, Path(scratch))
+            return _run(command, Path(scratch), timeout_s, env_policy=env_policy)[0] == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _run_head_tests_on_base(
+    command: list[str] | str, base_dir: Path, head_dir: Path, timeout_s: float, env_policy: EnvPolicy | None,
+) -> tuple[bool, int | None, str | None] | None:
+    """Run the command on a scratch copy of base that has head's test files.
+
+    None when no test file differs, else ``(head changes only tests, exit code, why the run proves
+    nothing or None)``. Neither checkout is written to.
+    """
+    only_tests = False
+    try:
+        # Tracked files only: both checkouts were clean, and parallel replays leave files behind.
+        base_files = _list_tree(base_dir, tracked_only=True)
+        head_files = _list_tree(head_dir, tracked_only=True)
+        changed = {name for name in base_files.keys() | head_files.keys()
+                   if base_files.get(name) != head_files.get(name)}
+        tests = {name for name in changed if _is_test_path(name)}
+        if not tests:
+            return None
+        only_tests = tests == changed
+        applied = {name: head_files[name] for name in tests if name in head_files}
+        if any(kind == "link" for kind, _ in applied.values()):  # it could lead back to head's code
+            return only_tests, None, "head's changed test files include a symlink"
+        with tempfile.TemporaryDirectory(prefix="asw-overlay-") as scratch:
+            clean = Path(scratch)
+            _copy_tree(base_dir, base_files, clean)
+            for name in tests - applied.keys():  # deletions first, so a file can become a directory
+                _clear_for(clean, name)
+            _copy_tree(head_dir, applied, clean)
+            code, stdout, stderr = _run(command, clean, timeout_s, env_policy=env_policy)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return only_tests, None, f"head's tests could not be run on base's code: {type(exc).__name__}: {exc}"
+    if code == 0:
+        return only_tests, code, None
+    if why := _could_not_run(command, code, stdout, stderr):
+        return only_tests, code, f"head's tests did not run to a failure on base's code: {why}"
+    # The control: a scratch copy also lacks Git history and untracked files, which can fail the command by itself.
+    if not only_tests and not _passes_on_copy(command, head_dir, head_files, timeout_s, env_policy):
+        return only_tests, code, ("the command also fails on a clean copy of head, "
+                                  "so it needs something outside the tracked files")
+    return only_tests, code, None
 
 
 def verify_query_evidence(
@@ -830,14 +929,14 @@ def verify_base_worktree(base_dir: Path, base_sha: str, *, managed: bool) -> tup
     return True, True, f"Restored managed base worktree {path} to {base_sha[:12]}"
 
 
-def _list_tree(root: Path) -> dict[str, tuple[str, str]]:
+def _list_tree(root: Path, *, tracked_only: bool = False) -> dict[str, tuple[str, str]]:
     """``{path: (kind, fingerprint)}``; one listing rule for both base and head."""
     root = Path(root)
     if (root / ".git").exists():
         env = {k: v for k, v in git_helper_env().items() if not k.startswith("GIT_") or k == "GIT_CEILING_DIRECTORIES"}
         output = subprocess.run(
-            ["git", "-C", str(root), "-c", "core.fsmonitor=false", "ls-files", "-z", "-co",
-             "--exclude-standard"],
+            ["git", "-C", str(root), "-c", "core.fsmonitor=false", "ls-files", "-z",
+             *(() if tracked_only else ("-co", "--exclude-standard"))],
             capture_output=True, check=True, timeout=60, env=env,
         ).stdout
         names: Iterable[str] = {os.fsdecode(item) for item in output.split(b"\0") if item}
@@ -891,6 +990,55 @@ def _clear_for(tree: Path, relative: str) -> Path:
     elif target.is_dir():
         shutil.rmtree(target)
     return target
+
+
+def _copy_tree(root: Path, files: dict[str, tuple[str, str]], clean: Path) -> None:
+    """Put the listed ``files`` of ``root`` into the scratch tree ``clean``."""
+    for name, (kind, fingerprint) in sorted(files.items()):
+        target = _clear_for(clean, name)
+        if kind == "link":
+            os.symlink(fingerprint, target)
+        else:
+            _copy_listed_file(root / name, target, fingerprint)
+
+
+def check_held_out_on_base(
+    base_dir: Path | None,
+    bundle_dir: Path,
+    command: list[str] | None,
+    *,
+    timeout_s: float,
+    env_policy: EnvPolicy | None = None,
+) -> dict[str, Any]:
+    """Whether the test command fails on base plus the held-out bundle, as tests of new work should.
+
+    Workers read the ledger this goes into: a status and an exit code, never a path, a name or output.
+    """
+    if (base_dir is None or not Path(base_dir).is_dir() or not command
+            or command_has_secret(command) or unusable_command(" ".join(command))):
+        return {"status": "not_run", "exit_code": None}
+    base = Path(base_dir)
+    reset_replay_cancel()
+    try:
+        problems, held_out, _ = _load_bundle(bundle_dir)
+        if problems:
+            raise ValueError("bundle not intact")
+        with tempfile.TemporaryDirectory(prefix="asw-g3-") as scratch:
+            clean = Path(scratch)
+            _copy_tree(base, _list_tree(base), clean)
+            for name, data in sorted(held_out.items()):
+                _clear_for(clean, name).write_bytes(data)
+            try:
+                code, stdout, stderr = _run(command, clean, timeout_s, env_policy=env_policy)
+            except OSError:
+                return {"status": "inconclusive", "exit_code": None}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # `from None`: the cause could name a held-out file.
+        raise ValueError("The held-out base check could not prepare its scratch copy") from None
+    if code == 0:
+        return {"status": "passes_on_base", "exit_code": code}
+    status = "inconclusive" if _could_not_run(command, code, stdout, stderr) else "fails_on_base"
+    return {"status": status, "exit_code": code}
 
 
 def _allowed_paths(
@@ -997,12 +1145,7 @@ def run_clean_base_g3(
     with tempfile.TemporaryDirectory(prefix="asw-g3-") as scratch:
         clean = Path(scratch)
         try:
-            for name, (kind, fingerprint) in sorted(base_files.items()):
-                target = _clear_for(clean, name)
-                if kind == "link":
-                    os.symlink(fingerprint, target)
-                else:
-                    _copy_listed_file(base / name, target, fingerprint)
+            _copy_tree(base, base_files, clean)
         except (OSError, ValueError) as exc:
             return refused(f"cannot copy listed base files: {exc}", manifest_ok=True)
 

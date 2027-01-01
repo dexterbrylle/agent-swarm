@@ -6,13 +6,9 @@ import os
 import tomllib
 from collections.abc import Mapping
 from importlib import metadata, resources
+from importlib.resources.abc import Traversable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-
-try:  # importlib.resources is not a package before 3.11
-    from importlib.resources.abc import Traversable
-except ImportError:  # pragma: no cover - Python 3.10
-    from importlib.abc import Traversable
 
 _PACKAGE = "asw"
 _CACHE = Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser() / "agent-swarm" / "data"

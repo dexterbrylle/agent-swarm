@@ -10,68 +10,18 @@ import contextlib
 import io
 import json
 import os
-import subprocess
-import sys
 import threading
 from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
+from _helpers import git, make_repo, quick, run, sandbox, write_config  # noqa: F401
 from _isolation import git_ceiling  # noqa: F401
 from asw import cli, schema, spawn
 from asw.schema import EventType, MissionState
 from asw.spawn import mission_state
 from asw.store import LedgerStore
-
-
-@pytest.fixture(autouse=True)
-def sandbox(tmp_path, monkeypatch):
-    for name, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "xdg")):
-        (tmp_path / sub).mkdir()
-        monkeypatch.setenv(name, str(tmp_path / sub))
-    monkeypatch.delenv("HC_TERMINAL_SOCKET", raising=False)
-
-
-def git(repo: Path, *args: str) -> str:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
-               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
-               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
-    done = subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True, text=True)
-    return done.stdout.strip()
-
-
-def make_repo(path: Path) -> Path:
-    path.mkdir()
-    git(path, "init", "-q", "-b", "main")
-    (path / "held.txt").write_text("held\n", encoding="utf-8")
-    git(path, "add", ".")
-    git(path, "commit", "-qm", "init")
-    return path
-
-
-def write_config(tmp_path: Path, worktree_root: Path) -> Path:
-    config = tmp_path / "asw.toml"
-    config.write_text(
-        f'[runtime]\nworktree_root = "{worktree_root}"\n'
-        '[roles.worker]\nprovider_family = "anthropic"\nmodel = "m"\n'
-        '[domains.codebase_write]\nread_only = false\n'
-        'capabilities = ["read", "search", "write_owned_source", "run_sandboxed_checks"]\n'
-        '[domains.codebase_readonly]\nread_only = true\ncapabilities = ["read", "search"]\n',
-        encoding="utf-8",
-    )
-    return config
-
-
-def run(capsys, *argv):
-    code = cli.main([str(a) for a in argv])
-    out = capsys.readouterr().out
-    return code, json.loads(out) if out.strip() else None
-
-
-def quick():
-    return json.dumps([sys.executable, "-c", "pass"])
 
 
 def start_mission(capsys, tmp_path, repo, config, objective="obj", done="d", *extra):

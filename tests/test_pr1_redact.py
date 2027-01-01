@@ -189,6 +189,18 @@ def test_curl_user_without_a_password_is_not_a_secret(command):
     assert not command_has_secret(command)
 
 
+@pytest.mark.parametrize("command", ["curl -u bob:'' https://h", ["curl", "-u", "bob:''"],
+                                     ["curl", '--user=bob:""']])
+def test_curl_empty_password_is_not_a_secret(command):
+    assert not command_has_secret(command)
+
+
+def test_a_json_string_ending_in_a_key_does_not_pair_with_the_next_string():
+    secret = synthetic()
+    text = json.dumps({"a": "password='", "b": f"token={secret}", "c": "'"})
+    assert json.loads(redact_output(text, ())) == {"a": "password='", "b": f"token={REDACTED_SECRET}", "c": "'"}
+
+
 # --- end to end ---------------------------------------------------------------------------------
 
 def config(tmp_path: Path) -> Path:
@@ -684,3 +696,40 @@ def test_spawn_token_other_value_is_redacted_everywhere(key, value):
     for entry, out in outputs(line):
         assert value not in out, (entry, out)
         assert REDACTED_SECRET in out, (entry, out)
+
+
+# --- key: value text inside a JSON string, as harness logs carry tool output ---------------------
+
+@pytest.mark.parametrize("line", [
+    "password: {}", "db_password={}", "client_secret: '{}'", 'password = "{}"', 'password: "{}"  # set by ops',
+    "starting\n  api_key: {}\ndone", "password: {}[x]!", "password: ab<c>{}",
+])
+def test_key_value_secret_inside_a_json_string_is_redacted(line):
+    secret = synthetic()
+    text_with_secret = line.format(secret)
+    for document in ({"content": text_with_secret}, {"a": [{"b": [1, text_with_secret]}], "n": 1.5},
+                     {"stdout": json.dumps({"content": text_with_secret})}):
+        expected = redact_data(document)[0]
+        assert secret not in json.dumps(expected)
+        for entry, out in outputs(json.dumps(document)):
+            assert json.loads(out) == expected, (entry, out)
+
+
+@pytest.mark.parametrize("code", [
+    "token = get_token()", "def login(user: str, password: str) -> None:", 'api_key=os.environ["X"]',
+    "password: Optional[str] = None", 'token = data["token"]', "token = tokens[0]",
+    "password = request.form['password']", "secret: Record<string, string>", "let token: Option<String> = None;",
+    "password: &str,", "self.password = password", "password: required", "Enter password: ", "key: value",
+    "-password = old_password\n+password = new_password", "the secret: nobody knows", "const apiKey = await getKey();",
+    "secrets: tuple[str, ...]", "secrets: dict[str, int] = {}", "def f(secrets: dict[str, list[int]]) -> None:",
+])
+def test_source_code_inside_a_json_string_is_left_byte_for_byte(code):
+    text = json.dumps({"content": code, "note": "password and token docs"}, separators=(", ", " : "))
+    for entry, out in outputs(text):
+        assert out == text, (entry, out)
+
+
+@pytest.mark.parametrize("tail", ["[x]!qq", "[x,qq]", "[x, 9qq]", "[x, qq!9]", "[x, ...qq"])
+def test_a_password_that_only_starts_like_a_subscript_is_redacted(tail):
+    secret = "Zq9" + "abcdef123456"  # an identifier, as the part before a subscript's [ is
+    assert secret not in redact_output(json.dumps({"content": f"password: {secret}{tail}"}), ())

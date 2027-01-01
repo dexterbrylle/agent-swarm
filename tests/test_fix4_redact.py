@@ -34,7 +34,7 @@ def filters(text: str):
         yield f"stream_{size}", (out + sanitizer.finish()).decode().rstrip("\n")
 
 
-@pytest.mark.parametrize("separator", [",", ";", " ", "\n", "\r\n"])
+@pytest.mark.parametrize("separator", [",", ";", " ", "\n", "\r\n", "\v", "\f", "\u00a0", ",\v", ";\f"])
 @pytest.mark.parametrize("first_kind", ["standin", "bearer", "basic"])
 def test_adjacent_authorization_headers_redact_the_second_credential(separator, first_kind):
     second = "ABCD" + "EFGHIJKLMN"
@@ -68,31 +68,6 @@ def test_adjacent_authorization_header_with_basic_second_value():
         assert first not in out, (entry, out)
         assert second not in out, (entry, out)
         assert out.count(REDACTED_SECRET) == 2, (entry, out)
-
-
-@pytest.mark.parametrize("separator", ["\v", "\f", "\u00a0", ",\v", ";\f"])
-@pytest.mark.parametrize("first_kind", ["standin", "bearer", "basic"])
-def test_adjacent_authorization_headers_all_whitespace_separators(separator, first_kind):
-    second = "ABCD" + "EFGHIJKLMN"
-    first = synthetic("R7m")
-    if first_kind == "standin":
-        prefix = "Authorization: Bearer $TOKEN"
-    elif first_kind == "bearer":
-        prefix = f"Authorization: Bearer {first}"
-    else:
-        first = "Ym9i" + "OnB3"
-        prefix = f"Authorization: Basic {first}"
-    text = prefix + separator + f"Proxy-Authorization: Bearer {second}"
-
-    assert command_has_secret(text, env={})
-    for entry, out in filters(text):
-        assert second not in out, (entry, out)
-        assert REDACTED_SECRET in out, (entry, out)
-        assert "Proxy-Authorization: Bearer " in out, (entry, out)
-        if first_kind == "standin":
-            assert "$TOKEN" in out, (entry, out)
-        else:
-            assert first not in out, (entry, out)
 
 
 def test_adjacent_empty_literal_before_bare_identifier_stays_unredacted():
@@ -144,21 +119,29 @@ def test_leading_plus_followed_by_a_quote_stays_unredacted():
         assert out == text, (entry, out)
 
 
-def _median_seconds(lines: int) -> float:
-    text = "\n".join(f"Authorization: Bearer {synthetic()}" for _ in range(lines))
-    samples = []
-    for _ in range(5):
-        started = time.process_time()
-        redact_output(text, ())
-        samples.append(time.process_time() - started)
-    return statistics.median(samples)
+def _seconds_per_call(sizes: tuple[int, ...]) -> dict[int, float]:
+    """Median CPU seconds of one call for each size.
+
+    Every sample does the same work, because on a loaded machine a short sample gets a fast core more often than a long
+    one. The sizes take turns, so a change of load reaches all of them.
+    """
+    texts = {lines: "\n".join(f"Authorization: Bearer {synthetic()}" for _ in range(lines)) for lines in sizes}
+    samples: dict[int, list[float]] = {lines: [] for lines in sizes}
+    for _ in range(7):
+        for lines, text in texts.items():
+            calls = max(sizes) // lines
+            started = time.process_time()
+            for _ in range(calls):
+                redact_output(text, ())
+            samples[lines].append((time.process_time() - started) / calls)
+    return {lines: statistics.median(taken) for lines, taken in samples.items()}
 
 
 def test_header_range_lookup_scales_linearly():
     redact_output("Authorization: Bearer " + synthetic(), ())
-    medians = {lines: _median_seconds(lines) for lines in (2000, 4000, 8000)}
-    assert medians[4000] <= 2.5 * medians[2000], medians
-    assert medians[8000] <= 2.5 * medians[4000], medians
+    seconds = _seconds_per_call((2000, 4000, 8000))
+    assert seconds[4000] <= 2.5 * seconds[2000], seconds
+    assert seconds[8000] <= 2.5 * seconds[4000], seconds
 
 
 @pytest.mark.parametrize("separator", [",", ";", " ", "\n", "\r\n", "\v", "\f", ",\t", ";\v"])

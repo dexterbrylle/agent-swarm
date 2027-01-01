@@ -15,7 +15,7 @@ from _isolation import git_ceiling  # noqa: F401
 from asw import cli
 from asw import fsutil
 from asw.audit import LIST_CAP
-from asw.fsutil import fix_permissions, private_mkdir, scan_permissions, validate_remediation_scope
+from asw.fsutil import fix_permissions, private_mkdir, scan_permissions
 from asw.schema import EventType
 from asw.store import LedgerStore
 
@@ -307,7 +307,6 @@ def test_a_symlinked_target_is_refused_and_a_symlinked_parent_is_resolved(tmp_pa
         fix_permissions(tmp_path / "link")
     assert scan_permissions(tmp_path / "link")["ok"] is False and mode(root) == 0o755
     (tmp_path / "alias").symlink_to(tmp_path / "real")
-    assert validate_remediation_scope(tmp_path / "alias" / ".agent-swarm") == root.resolve()
     assert fix_permissions(tmp_path / "alias" / ".agent-swarm")["complete"] is True and mode(root) == 0o700
 
 

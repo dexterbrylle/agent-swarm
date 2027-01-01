@@ -83,6 +83,19 @@ def test_s8_waiting_frame_redacts_multiline_error_and_bundle_path(tmp_path, caps
     assert all(fragment not in out for fragment in (*secret.splitlines(), bundle, "\x1b"))
 
 
+def test_s8_finished_result_path_is_redacted_and_printable(tmp_path, monkeypatch):
+    secret = "oneLine99\nnextLine88"
+    monkeypatch.setenv("WATCH_API_KEY", secret)
+    store = LedgerStore.init(tmp_path)
+    store.append("m1", EventType.MISSION_INIT)
+    store.append("m1", EventType.MISSION_FINISH)
+    result_path = tmp_path / f"{secret}\x1b[2J\x1b]0;title\x07\r" / "result.json"
+    out = cli.render_dashboard(cli.mission_state(store.events("m1")), NOW, width=200, result_path=result_path)
+    assert out.startswith("Next: FINISHED ") and "result.json" in out.splitlines()[0]
+    assert all(part not in out for part in secret.splitlines())
+    assert all(c.isprintable() or c == "\n" for c in out)
+
+
 def test_s2_watch_marks_only_the_exited_running_worker(tmp_path, capsys, monkeypatch):
     store = LedgerStore.init(tmp_path)
     store.append("m1", EventType.MISSION_INIT)
