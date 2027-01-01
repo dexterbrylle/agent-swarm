@@ -398,6 +398,12 @@ _BARE_NON_STRING = re.compile(
 )
 _BARE_WORD = re.compile(r"[a-z_][a-z_.]*")
 _BARE_CALL = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*\(")
+# Code that the end of a bare value cuts short: data[ before a quote, tokens[0 or Optional[str before ], Record<str
+# before a comma, tuple[str before ", ...]" and dict[str before ", int]", Option<String>, &str.
+_BARE_CODE = re.compile(
+    r"&str(?![A-Za-z0-9_])|[A-Za-z_][A-Za-z0-9_.]*(?:\[(?=[\"'])|\[[A-Za-z0-9_]*(?=\](?![A-Za-z0-9!#$%^&*_+-]))"
+    r"|\[[A-Za-z_][A-Za-z0-9_.]*(?=, (?:\.\.\.\]|[A-Za-z_][A-Za-z0-9_.]*(?:[\],\[]| \|)))"
+    r"|<[A-Za-z0-9_]*(?:>|(?=,)))")
 _ESCAPE = re.compile(r"\\.")
 # Inside a JSON string, a command at the start of a line reads as ``ncurl``: only the decoded string shows ``curl``.
 _ESCAPED_COMMAND = re.compile(r"\\[nrtbf](?:curl|wget)")
@@ -656,6 +662,7 @@ def _line_spans(text: str) -> Iterator[tuple[int, int]]:
             value = m["bare"]
             if (_literal(m["sep"], value) and not _BARE_NON_STRING.fullmatch(value) and not _MASK.fullmatch(value)
                     and not _BARE_CALL.match(value) and not _is_identifier_value(key, value)
+                    and not ((code := _BARE_CODE.match(text, m.start("bare"))) and code.end() == m.end("bare"))
                     and not (m["sep"] == "=" and _BARE_WORD.fullmatch(value))):
                 yield m.span("bare")
 
@@ -834,7 +841,7 @@ def _load_redacted(text: str, secrets: tuple[str, ...]) -> tuple[Any, bool]:
 
 def _redact_document(value: Any, secrets: tuple[str, ...]) -> Any:
     if isinstance(value, str):
-        return _redact_json_text(value, secrets)
+        return redact_output(value, secrets)  # the rules redact_data applies to the decoded string
     if isinstance(value, list):
         out = []
         for item in value:

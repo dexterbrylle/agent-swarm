@@ -11,7 +11,7 @@ import os
 import re
 import string
 
-from hypothesis import HealthCheck, example, given, settings
+from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 
 from asw.evidence import claim_key, evaluate_claims
@@ -19,6 +19,7 @@ from asw.logfilter import StreamSanitizer, _TerminalSanitizer
 from asw.redact import (
     REDACTED_SECRET,
     command_has_secret,
+    contains_secret,
     redact_data,
     redact_output,
     redact_text,
@@ -92,23 +93,21 @@ noise = st.lists(st.sampled_from(_FRAGMENTS) | st.text(max_size=8), max_size=6).
 # A known token format must not continue a longer word; these are what may stand beside one.
 separators = st.sampled_from([" ", "\n", '"', "'", "=", ":", "(", ",", "é", "日", "\\n", "\x1b[31m", "\t", "/"])
 LAYOUTS = [
-    "password: {}", "db_password={}", 'API_KEY = "{}"', "  client_secret: '{}'", "export AUTH_TOKEN={}",
+    "password: {}", "db_password={}", 'API_KEY = "{}"', 'password = "{}"', "  client_secret: '{}'",
+    "export AUTH_TOKEN={}",
     '{{"password": "{}"}}', '{{\n  "api_key":\n    "{}"\n}}', "Authorization: Bearer {}",
     'curl -H "Authorization: Token {}" https://h', "curl -u alice:{} https://h", "wget --user=alice:{} https://h",
     "postgres://alice:{}@db.local/x",
 ]
-# Known limit: the text and stream filters do not find these once the text is itself inside a JSON string, as in
-# {"content": "password: <secret>"}. redact_data does, because it sees the decoded string.
-NOT_FOUND_IN_A_JSON_STRING = ("password: {}", "db_password={}", "  client_secret: '{}'")
 
 
 @st.composite
-def planted(draw) -> tuple[str, str, dict[str, str], bool]:
-    """``(text, secret, env, embedded)``: a supported secret somewhere in generated text, which is then
-    possibly ``embedded`` as a string in a JSON line, as harness logs carry it."""
+def planted(draw) -> tuple[str, str, dict[str, str], int]:
+    """``(text, secret, env, depth)``: a supported secret somewhere in generated text, which is then put
+    ``depth`` times inside a string of a JSON line, as harness logs carry tool output."""
     before, after = draw(noise), draw(noise)
     how = draw(st.sampled_from(["token", "env", "layout"]))
-    embedded, env = draw(st.booleans()), {}
+    depth, env = draw(st.integers(0, 2)), {}
     if how == "env":
         secret = draw(env_secrets)
         text, env = before + secret + after, env_of(secret)
@@ -117,11 +116,10 @@ def planted(draw) -> tuple[str, str, dict[str, str], bool]:
         text = before + draw(separators) + secret + draw(separators) + after
     else:
         secret = draw(opaque)
-        layouts = [line for line in LAYOUTS if not (embedded and line in NOT_FOUND_IN_A_JSON_STRING)]
-        text = f"{before}\n{draw(st.sampled_from(layouts)).format(secret)}\n{after}"
-    if embedded:
-        text = json.dumps({"content": text}, ensure_ascii=False)
-    return text, secret, env, embedded
+        text = f"{before}\n{draw(st.sampled_from(LAYOUTS)).format(secret)}\n{after}"
+    for _ in range(depth):
+        text = json.dumps({"content": [text]}, ensure_ascii=False)
+    return text, secret, env, depth
 
 
 def stream(sanitizer, raw: bytes, cuts: list[int]) -> str:
@@ -138,14 +136,15 @@ cut_points = st.lists(st.integers(min_value=0, max_value=10_000), max_size=12)
 
 @PROPERTY
 @given(planted(), cut_points)
-@example((json.dumps({"content": "\ncurl -u alice:Zq9000000000 https://h"}), "Zq9000000000", {}, True), [])
+@example((json.dumps({"content": ["\ncurl -u alice:Zq9000000000 https://h"]}), "Zq9000000000", {}, 1), [])
 def test_a_planted_secret_never_appears_in_redacted_output(case, cuts):
-    text, secret, env, embedded = case
+    text, secret, env, depth = case
     for out in (redact_text(text, env=env), redact_data({"stdout": [text]}, env=env)[0]["stdout"][0],
                 stream(StreamSanitizer(sensitive_env_values(env)), text.encode(), cuts)):
         assert secret not in out
-        if embedded:
-            assert secret not in json.loads(out)["content"]
+        for _ in range(depth):
+            out = json.loads(out)["content"][0]
+            assert secret not in out
 
 
 @PROPERTY
@@ -155,6 +154,20 @@ def test_redacting_twice_equals_redacting_once(case):
     text, _, env, _ = case
     once = redact_text(text, env=env)
     assert redact_text(once, env=env) == once
+
+
+# Log content: the fragments, and the assignments, code and values that the line rule decides on.
+log_text = st.lists(st.sampled_from(_FRAGMENTS + [
+    "password: ", "token = ", "client_secret: '", "Zq9abcdef1234", 'data["token"]', "get_token()", "x[0]", "<str>",
+    '{"content":', ': "', '"}']) | st.text(max_size=4), max_size=14).map("".join)
+
+
+@PROPERTY
+@given(log_text)
+def test_a_string_in_a_json_line_is_redacted_like_the_decoded_string(content):
+    line = json.dumps({"content": content})
+    assume(not contains_secret(line, env={}))  # the scan of the line itself can only add to it
+    assert json.loads(redact_output(line, ()))["content"] == redact_data(content, env={})[0]
 
 
 @PROPERTY

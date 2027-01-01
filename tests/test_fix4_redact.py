@@ -119,21 +119,29 @@ def test_leading_plus_followed_by_a_quote_stays_unredacted():
         assert out == text, (entry, out)
 
 
-def _median_seconds(lines: int) -> float:
-    text = "\n".join(f"Authorization: Bearer {synthetic()}" for _ in range(lines))
-    samples = []
-    for _ in range(5):
-        started = time.process_time()
-        redact_output(text, ())
-        samples.append(time.process_time() - started)
-    return statistics.median(samples)
+def _seconds_per_call(sizes: tuple[int, ...]) -> dict[int, float]:
+    """Median CPU seconds of one call for each size.
+
+    Every sample does the same work, because on a loaded machine a short sample gets a fast core more often than a long
+    one. The sizes take turns, so a change of load reaches all of them.
+    """
+    texts = {lines: "\n".join(f"Authorization: Bearer {synthetic()}" for _ in range(lines)) for lines in sizes}
+    samples: dict[int, list[float]] = {lines: [] for lines in sizes}
+    for _ in range(7):
+        for lines, text in texts.items():
+            calls = max(sizes) // lines
+            started = time.process_time()
+            for _ in range(calls):
+                redact_output(text, ())
+            samples[lines].append((time.process_time() - started) / calls)
+    return {lines: statistics.median(taken) for lines, taken in samples.items()}
 
 
 def test_header_range_lookup_scales_linearly():
     redact_output("Authorization: Bearer " + synthetic(), ())
-    medians = {lines: _median_seconds(lines) for lines in (2000, 4000, 8000)}
-    assert medians[4000] <= 2.5 * medians[2000], medians
-    assert medians[8000] <= 2.5 * medians[4000], medians
+    seconds = _seconds_per_call((2000, 4000, 8000))
+    assert seconds[4000] <= 2.5 * seconds[2000], seconds
+    assert seconds[8000] <= 2.5 * seconds[4000], seconds
 
 
 @pytest.mark.parametrize("separator", [",", ";", " ", "\n", "\r\n", "\v", "\f", ",\t", ";\v"])
